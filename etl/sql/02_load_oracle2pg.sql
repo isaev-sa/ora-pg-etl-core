@@ -1,5 +1,72 @@
 SET ROLE :"etl_owner";
 
+-- Имена сервера и доверенной схемы задаёт установщик, не вызывающая роль.
+-- У фильтра должна быть хотя бы одна зависимость от таблицы и все они ведут
+-- прямо к источникам настроенного сервера чтения.
+CREATE OR REPLACE VIEW etl.oracle_sources AS
+WITH sources AS (
+    SELECT f.ftrelid AS oid
+    FROM pg_foreign_table f
+    JOIN pg_foreign_server s ON s.oid = f.ftserver
+    JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+    WHERE w.fdwname = 'oracle_fdw' AND s.srvname = :'rs'
+)
+SELECT oid FROM sources
+UNION ALL
+SELECT c.oid
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_rewrite r ON r.ev_class = c.oid AND r.rulename = '_RETURN'
+JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> c.oid
+LEFT JOIN sources s ON s.oid = d.refobjid
+WHERE c.relkind = 'v' AND n.nspname = :'filt'
+GROUP BY c.oid HAVING bool_and(s.oid IS NOT NULL);
+
+-- Проверяем объекты и перед ожиданием, и под блокировками после него.
+CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF p_config.direction = 'oracle2pg' THEN
+        IF NOT EXISTS (SELECT FROM pg_class WHERE oid = p_config.target AND relkind = 'r')
+           OR NOT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = p_config.source) THEN
+            RAISE EXCEPTION 'Поток %: ожидаются источник oracle_fdw и локальный приёмник', p_config.id;
+        END IF;
+    ELSE
+        PERFORM etl.validate_pg2oracle(p_config);
+    END IF;
+    IF EXISTS (SELECT FROM pg_inherits WHERE inhparent = p_config.target) THEN
+        RAISE EXCEPTION 'Поток %: приёмник с наследованием не поддерживается', p_config.id;
+    END IF;
+END;
+$$;
+
+-- Advisory lock сериализует потоки, но сам по себе не мешает DDL.
+CREATE OR REPLACE FUNCTION etl.lock_relation(p_relation regclass, p_target boolean)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_name text;
+    v_kind "char";
+BEGIN
+    SELECT format('%I.%I', n.nspname, c.relname), c.relkind INTO STRICT v_name, v_kind
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = p_relation;
+
+    IF v_kind = 'f' THEN
+        -- LOCK TABLE недоступен для foreign table. Планирование без выполнения
+        -- удерживает AccessShareLock на локальном определении до конца транзакции.
+        EXECUTE format('EXPLAIN SELECT FROM ONLY %s', v_name);
+    ELSIF p_target THEN
+        -- Блокируем также присоединение потомка, сохраняя обычное чтение.
+        EXECUTE format('LOCK TABLE ONLY %s IN SHARE ROW EXCLUSIVE MODE', v_name);
+    ELSE
+        EXECUTE format('LOCK TABLE %s IN ACCESS SHARE MODE', v_name);
+    END IF;
+    IF to_regclass(v_name) IS DISTINCT FROM p_relation THEN
+        RAISE EXCEPTION 'Объект % изменился при блокировке (OID %)', v_name, p_relation::oid;
+    END IF;
+END;
+$$;
+
 -- Переносимые поля в порядке load_cols, по умолчанию в порядке приёмника.
 -- В динамический SQL попадают только имена из каталога, каждое экранировано отдельно.
 CREATE OR REPLACE FUNCTION etl.load_columns(p_config etl.table_config)
@@ -47,7 +114,11 @@ BEGIN
 
     EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s',
                    v_stage, p_columns, v_source);
-    EXECUTE format('DELETE FROM %s', v_target);
+    IF to_regclass(v_source) IS DISTINCT FROM p_config.source
+       OR to_regclass(v_target) IS DISTINCT FROM p_config.target THEN
+        RAISE EXCEPTION 'Поток %: изменилось имя источника или приёмника', p_config.id;
+    END IF;
+    EXECUTE format('DELETE FROM ONLY %s', v_target);
     GET DIAGNOSTICS p_deleted = ROW_COUNT;
     EXECUTE format('INSERT INTO %s (%s) SELECT %s FROM pg_temp.%I',
                    v_target, p_columns, p_columns, v_stage);
@@ -86,18 +157,15 @@ BEGIN
             v_config.write_mode, v_config.delete_check_mode;
     END IF;
 
-    IF v_config.direction = 'oracle2pg' THEN
-        IF NOT EXISTS (SELECT FROM pg_class WHERE oid = v_config.target AND relkind = 'r')
-           OR NOT EXISTS (SELECT FROM pg_class WHERE oid = v_config.source AND relkind IN ('v', 'f')) THEN
-            RAISE EXCEPTION 'Поток %: ожидаются view/foreign table и локальный приёмник', p_id;
-        END IF;
-    ELSE
-        PERFORM etl.validate_pg2oracle(v_config);
-    END IF;
-    v_columns := etl.load_columns(v_config);
+    PERFORM etl.validate_relations(v_config);
+    PERFORM etl.load_columns(v_config);
 
     -- Первый ключ резервирует пространство ETL, второй содержит OID общей таблицы.
     PERFORM pg_advisory_xact_lock(4543564, v_config.target::oid::int);
+    PERFORM etl.lock_relation(v_config.target, true);
+    PERFORM etl.lock_relation(v_config.source, false);
+    PERFORM etl.validate_relations(v_config);
+    v_columns := etl.load_columns(v_config);
     SELECT * INTO v_state FROM etl.table_state WHERE id = p_id;
     INSERT INTO etl.run_log (id, profile, direction, started_at, status)
     VALUES (p_id, v_config.profile, v_config.direction, v_started, 'running')

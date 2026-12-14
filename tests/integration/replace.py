@@ -20,12 +20,15 @@ def execute(service, *args, sql="", failure=False):
     return (result.stdout + result.stderr if failure else result.stdout).strip()
 
 
-def pg(sql, failure=False):
-    return execute("postgres", "bash", "-ec", """
+PG_COMMAND = ["postgres", "bash", "-ec", """
         psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
           -v app="$APP_SCHEMA" -v runner="$ETL_RUNNER" -v owner="$ETL_OWNER" \
-          -v src="$READ_SCHEMA" -v dst="$WRITE_SCHEMA"
-    """, sql=sql, failure=failure)
+          -v src="$READ_SCHEMA" -v dst="$WRITE_SCHEMA" -v filt="$FILTER_SCHEMA"
+    """]
+
+
+def pg(sql, failure=False):
+    return execute(*PG_COMMAND, sql=sql, failure=failure)
 
 
 def oracle(sql):
