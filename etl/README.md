@@ -13,16 +13,19 @@
 cd docker
 docker login container-registry.oracle.com
 export COMPOSE_PROJECT_NAME=etl19
+export LAB_IMAGE=container-registry.oracle.com/database/enterprise:19.3.0.0
+export LAB_PDB=ORCLPDB1 LAB_SETUP=/opt/oracle/scripts/setup
 docker compose config -q
 docker compose up -d --build
 docker compose ps
 ```
 
 Для отдельного прогона на XE 21c используйте другой проект и тома. Ниже приведён
-проверенный вариант из корня проекта. Сохраняйте переменные в той же сессии для всех
-команд. Одновременно запускать проекты можно только с разными портами.
+проверенный вариант из корня проекта. Откройте отдельную оболочку Bash для XE
+и закройте её после проверки. Одновременно запускать проекты можно только с разными портами.
 
 ```bash
+bash
 cd docker
 set -a
 . ./xe.env.example
@@ -48,14 +51,19 @@ READ_SERVER и WRITE_SERVER. AF_USER и WEB_USER задают пользоват
 ## Проверка и повторная инициализация
 
 Из каталога `docker/` на выделенном тестовом контуре выполните команду ниже.
-Нужен Python 3, дополнительные пакеты на хосте не требуются. Тест перезаписывает
+Нужен Python без оптимизации, дополнительные пакеты на хосте не требуются.
+До первого вызова тест проверяет версию Oracle, сверяет SHA-256 смонтированных файлов
+с рабочей копией и применяет оба init. Тест перезаписывает
 оба демонстрационных `catalog_dst` и оставляет их пустыми. Он сверяет полный набор
 после каждого вызова, запускает две ожидаемо падающие задачи через `airflow tasks test`,
 повторяет init обеих баз и проверяет сохранность результатов. Тестовый DAG находится
 в `tests/integration` и не планируется scheduler.
 
 ```bash
+# Для Oracle 19c
 python3 -u ../tests/integration/replace.py
+# Для XE 21c в отдельной оболочке
+python3 -u ../tests/integration/replace.py --xe
 ```
 
 Для ручного повтора init выполните команду Oracle для выбранной версии и затем команду

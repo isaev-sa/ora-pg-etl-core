@@ -1,7 +1,13 @@
 """Запуск из docker/ на выделенном контуре. Перезаписывает оба тестовых catalog_dst."""
 
+import argparse
+from hashlib import sha256
 import json
+from pathlib import Path
 import subprocess
+
+if not __debug__:
+    raise SystemExit("Проверки требуют Python без -O и PYTHONOPTIMIZE")
 
 
 def execute(service, *args, sql="", failure=False):
@@ -111,9 +117,50 @@ def check_contract():
     print("permissions, validation and fixtures OK")
 
 
+def verify_mounts(setup):
+    """Отклоняет контейнеры с файлами другой рабочей копии до изменения данных."""
+    root = Path(__file__).resolve().parents[2]
+    for service, local, remote, names in [
+        ("oracle", "docker/oracle/init", setup, ("01_lab.sh", "lab.sql.in")),
+        ("postgres", "docker/postgres/init", "/docker-entrypoint-initdb.d",
+         ("01_lab.sh", "sql/lab.sql")),
+        ("postgres", "etl/sql", "/etl",
+         ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql")),
+        ("airflow", "tests/integration", "/opt/airflow/tests", ("failure_dag.py",)),
+    ]:
+        for name in names:
+            digest = sha256((root / local / name).read_bytes()).hexdigest()
+            mounted = execute(service, "sha256sum", f"{remote}/{name}").split()[0]
+            if digest != mounted:
+                raise AssertionError(f"{service}: отличается {remote}/{name}")
+
+
+def initialize(setup):
+    """Повторяет установку с проверенных монтируемых каталогов обеих СУБД."""
+    execute("oracle", "bash", f"{setup}/01_lab.sh")
+    execute("postgres", "bash", "/docker-entrypoint-initdb.d/01_lab.sh")
+
+
+def prepare(xe):
+    """Проверяет версию СУБД и применяет текущий SQL даже на сохранённом томе."""
+    version = oracle("select version_full from product_component_version "
+                     "where product like 'Oracle Database%';")
+    major = "21" if xe else "19"
+    if not version.startswith(major + "."):
+        raise AssertionError(f"Ожидается Oracle {major}, получено {version!r}")
+    print("Oracle", version)
+    setup = "/container-entrypoint-initdb.d" if xe else "/opt/oracle/scripts/setup"
+    verify_mounts(setup)
+    initialize(setup)
+    check_contract()
+    return setup
+
+
 def main():
     """Проверяет снимки, счётчики и повторный init. Ошибка любой проверки прерывает прогон."""
-    check_contract()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--xe", action="store_true", help="дополнительный прогон на XE 21c")
+    setup = prepare(parser.parse_args().xe)
     pg("""
         DELETE FROM :"app".catalog_dst;
         INSERT INTO :"app".catalog_dst VALUES (80,'old');
@@ -141,13 +188,7 @@ def main():
         SELECT row_to_json(a) FROM :"src".catalog_src a ORDER BY id;
     """
     before = pg(metadata)
-    execute("oracle", "bash", "-ec", """
-        for path in /opt/oracle/scripts/setup /container-entrypoint-initdb.d; do
-            if test -f "$path/01_lab.sh"; then exec bash "$path/01_lab.sh"; fi
-        done
-        exit 1
-    """)
-    execute("postgres", "bash", "/docker-entrypoint-initdb.d/01_lab.sh")
+    initialize(setup)
     assert before == pg(metadata) and target("in") == target("out") == []
     print("repeat init OK")
 
