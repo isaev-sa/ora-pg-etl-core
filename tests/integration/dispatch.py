@@ -1,4 +1,4 @@
-"""Проверки диспетчера Р5.1 на выделенном контуре. Запуск из docker/."""
+"""Проверки диспетчера на выделенном контуре. Запуск из docker/."""
 
 import argparse
 
@@ -7,14 +7,18 @@ from lab import pg, prepare
 
 def check_overrides():
     """Проверяет имена и порядок параметров, эффективные оси и неизменность конфига."""
-    for flow, direction, other, call in [
-        ("in", "oracle2pg", "pg2oracle",
+    for flow, profile, inserted, direction, other, call in [
+        ("in", "State-replace", 2, "oracle2pg", "pg2oracle",
          "p_direction => 'oracle2pg', p_id => 'in', p_delete_check => 'none', p_load_mode => 'full'"),
-        ("out", "pg2oracle", "oracle2pg", "'out', 'full', 'none', 'pg2oracle'"),
+        ("out", "State-replace", 2, "pg2oracle", "oracle2pg", "'out', 'full', 'none', 'pg2oracle'"),
+        ("in_full", "State-full", 10000, "oracle2pg", "pg2oracle",
+         "'in_full', 'full', 'none', 'oracle2pg'"),
     ]:
+        setup = 'DELETE FROM :"app".state_dst;' if flow == "in_full" else ""
         result = pg(rf"""
             BEGIN;
-            UPDATE etl.table_config SET direction='{other}', load_mode='incremental',
+            {setup}
+            UPDATE etl.table_config SET enabled=true, direction='{other}', load_mode='incremental',
                 delete_check_mode='by_hash' WHERE id='{flow}';
             SELECT to_jsonb(c) AS saved_config FROM etl.table_config c WHERE id='{flow}' \gset
             DELETE FROM etl.table_state WHERE id='{flow}';
@@ -28,7 +32,7 @@ def check_overrides():
             WHERE c.id='{flow}';
             ROLLBACK;
         """)
-        assert result == f"t|State-replace|{direction}|ok|2|0|0|t", result
+        assert result == f"t|{profile}|{direction}|ok|{inserted}|0|0|t", result
     print("named and positional overrides OK")
 
 
@@ -40,7 +44,11 @@ def check_rejections():
     cases = [
         ("in", "oracle2pg", "State-incremental", "incremental", "upsert", "none", "full"),
         ("out", "pg2oracle", "State-full", "full", "upsert", "none", "incremental"),
-        ("in", "oracle2pg", "State-full", "full", "upsert", "none", None),
+        ("out", "pg2oracle", "State-full", "full", "upsert", "none", None),
+        ("in", "oracle2pg", "State-full", "full", "upsert", "none", "incremental"),
+        ("in", "oracle2pg", "State-full", "full", "upsert", "by_hash", None),
+        ("in", "oracle2pg", "State-incremental", "incremental", "upsert", "none", None),
+        ("in", "oracle2pg", "Event-append", "incremental", "append_only", "none", None),
         ("out", "pg2oracle", "State-incremental", "incremental", "upsert", "none", None),
         ("out", "pg2oracle", "Event-append", "incremental", "append_only", "none", None),
         ("in", "oracle2pg", "Event-append", "incremental", "append_only", "none", "full"),
