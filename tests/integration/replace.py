@@ -148,6 +148,27 @@ def check_columns():
     print("column selection OK")
 
 
+def check_date_style():
+    """Формирование границы дельты не должно менять формат дат в полном снимке."""
+    result = pg("""
+        BEGIN;
+        SET LOCAL DateStyle='SQL, DMY';
+        SET LOCAL ROLE :"owner";
+        CREATE VIEW :"filt".as_text AS
+            SELECT id,changed_at::text AS label FROM :"src".state_src WHERE id=10;
+        CREATE TEMP TABLE probe_style(id int, label text);
+        UPDATE etl.table_config SET source=format('%I.as_text', :'filt')::regclass,
+            target='pg_temp.probe_style' WHERE id='in';
+        SET LOCAL ROLE :"runner";
+        CALL etl.load('in');
+        SET LOCAL ROLE :"owner";
+        TABLE pg_temp.probe_style;
+        ROLLBACK;
+    """)
+    assert result == "10|01/01/2025 00:00:10", result
+    print("full snapshot DateStyle OK")
+
+
 def check_init(setup):
     """Сравнивает обе цели, источники, все четыре таблицы метаданных и журнал."""
     metadata = """
@@ -175,6 +196,7 @@ def main():
     setup = prepare(parser.parse_args().xe)
     check_contract()
     check_columns()
+    check_date_style()
     # После принудительной остановки предыдущий finally мог не выполниться.
     cleanup = """DELETE FROM :"app".catalog
                  WHERE id=23 AND label='marker' AND private_note='cr_init';"""

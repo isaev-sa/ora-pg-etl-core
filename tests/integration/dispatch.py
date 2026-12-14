@@ -2,11 +2,13 @@
 
 import argparse
 
-from lab import pg, prepare
+from lab import oracle, pg, prepare
 
 
 def check_overrides():
     """Проверяет имена и порядок параметров, эффективные оси и неизменность конфига."""
+    # Даже при заполненной state_dst обе версии должны соответствовать одному новому ключу.
+    free_id = int(oracle("select nvl(max(id),0)+1 from state_dst;"))
     for flow, profile, inserted, direction, other, call in [
         ("in", "State-replace", 2, "oracle2pg", "pg2oracle",
          "p_direction => 'oracle2pg', p_id => 'in', p_delete_check => 'none', p_load_mode => 'full'"),
@@ -15,15 +17,30 @@ def check_overrides():
          "'in_full', 'full', 'none', 'oracle2pg'"),
         ("out_case_full", "State-full", 0, "pg2oracle", "oracle2pg",
          "p_id => 'out_case_full', p_direction => 'pg2oracle', p_load_mode => 'full', p_delete_check => 'none'"),
+        ("in_versions", "State-incremental", 1, "oracle2pg", "pg2oracle",
+         "'in_versions', 'incremental', 'none', 'oracle2pg'"),
+        ("out_versions", "State-incremental", 1, "pg2oracle", "oracle2pg",
+         "p_direction => 'pg2oracle', p_load_mode => 'incremental', p_id => 'out_versions', p_delete_check => 'none'"),
+        ("in_event", "Event-append", 3, "oracle2pg", "pg2oracle",
+         "p_id => 'in_event', p_direction => 'oracle2pg', p_load_mode => 'incremental', p_delete_check => 'none'"),
+        ("out_event", "Event-append", 3, "pg2oracle", "oracle2pg",
+         "'out_event', 'incremental', 'none', 'pg2oracle'"),
     ]:
+        watermark = {
+            "Event-append": "2025-01-01 00:00:03",
+            "State-incremental": "2025-01-01 02:46:40",
+        }.get(profile, "")
+        mode = "full" if profile in ("Event-append", "State-incremental") else "incremental"
         setup = {
             "in_full": 'DELETE FROM :"app".state_dst;',
+            "in_versions": 'DELETE FROM :"app".state_dst;',
+            "out_versions": f'UPDATE :"app".versions_src SET id={free_id};',
             "out_case_full": 'DELETE FROM :"app".case_src;',
         }.get(flow, "")
         result = pg(rf"""
             BEGIN;
             {setup}
-            UPDATE etl.table_config SET enabled=true, direction='{other}', load_mode='incremental',
+            UPDATE etl.table_config SET enabled=true, direction='{other}', load_mode='{mode}',
                 delete_check_mode='by_hash' WHERE id='{flow}';
             SELECT to_jsonb(c) AS saved_config FROM etl.table_config c WHERE id='{flow}' \gset
             DELETE FROM etl.table_state WHERE id='{flow}';
@@ -31,13 +48,14 @@ def check_overrides():
             CALL etl.load({call});
             RESET ROLE;
             SELECT to_jsonb(c) = :'saved_config'::jsonb, r.profile, r.direction,
-                   r.status, r.inserted, r.updated, r.new_versions, s.last_watermark IS NULL
+                   r.status, r.inserted, r.updated, r.new_versions, s.last_watermark
             FROM etl.table_config c JOIN etl.table_state s USING (id)
             JOIN etl.run_log r ON r.run_id=s.last_run_id AND r.id=c.id
             WHERE c.id='{flow}';
             ROLLBACK;
         """)
-        assert result == f"t|{profile}|{direction}|ok|{inserted}|0|0|t", result
+        assert result == f"t|{profile}|{direction}|ok|{inserted}|0|0|{watermark}", result
+        print(flow, result)
     print("named and positional overrides OK")
 
 
@@ -55,12 +73,17 @@ def check_rejections():
         ("out", "invalid", "State-full", "full", "upsert", "none", None),
         ("in", "oracle2pg", "State-full", "full", "upsert", "none", "incremental"),
         ("in", "oracle2pg", "State-full", "full", "upsert", "by_hash", None),
-        ("in", "oracle2pg", "State-incremental", "incremental", "upsert", "none", None),
-        ("in", "oracle2pg", "Event-append", "incremental", "append_only", "none", None),
-        ("out", "pg2oracle", "State-incremental", "incremental", "upsert", "none", None),
-        ("out", "pg2oracle", "Event-append", "incremental", "append_only", "none", None),
+        ("in", "oracle2pg", "State-incremental", "incremental", "append_only", "none", None),
+        ("out", "pg2oracle", "State-incremental", "incremental", "upsert", "by_hash", None),
+        ("in", "invalid", "State-incremental", "incremental", "upsert", "none", None),
         ("in", "oracle2pg", "Event-append", "incremental", "append_only", "none", "full"),
+        ("out", "pg2oracle", "Event-append", "incremental", "append_only", "none", "full"),
+        ("in", "oracle2pg", "Event-append", "incremental", "upsert", "none", None),
+        ("out", "pg2oracle", "Event-append", "incremental", "append_only", "by_hash", None),
+        ("in", "invalid", "Event-append", "incremental", "append_only", "none", None),
         ("in", "oracle2pg", "History-diff", "full", "diff_append", "by_hash", None),
+        ("out", "pg2oracle", "History-diff", "full", "diff_append", "by_hash", None),
+        ("in", "oracle2pg", "History-generation", "full", "generation", "generation", None),
         ("out", "pg2oracle", "History-generation", "full", "generation", "generation", None),
         ("in", "oracle2pg", "State-full", "full", "replace", "none", None),
         ("out", "pg2oracle", "State-replace", "full", "upsert", "none", None),
@@ -78,8 +101,20 @@ def check_rejections():
         """, failure=True)
         axes = f"{direction}, {profile}, {override or mode}, {write}, {check}"
         assert f"Поток {flow}: неподдерживаемые параметры {axes}" in error, (axes, error)
+    overrides = [
+        ("in_case", "p_delete_check => 'by_hash'", "oracle2pg, State-incremental, incremental, upsert, by_hash"),
+        ("out_case", "p_direction => 'invalid'", "invalid, State-incremental, incremental, upsert, none"),
+    ]
+    for flow, argument, axes in overrides:
+        error = pg(f"""
+            BEGIN;
+            UPDATE etl.table_config SET enabled=true WHERE id='{flow}';
+            SET LOCAL ROLE :"runner";
+            CALL etl.load('{flow}', {argument});
+        """, failure=True)
+        assert f"Поток {flow}: неподдерживаемые параметры {axes}" in error, error
     assert pg(sequence) == before, "проверка профиля выполнена после создания записи running"
-    print("rejected before running", len(cases))
+    print("rejected before running", len(cases) + len(overrides))
 
 
 def check_key_requirement():

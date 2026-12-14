@@ -35,11 +35,34 @@ $$;
 REVOKE EXECUTE ON FUNCTION etl.validate_pg2oracle(etl.table_config), etl.oracle_key(text[])
     FROM PUBLIC, :"etl_runner";
 
+-- Oracle преобразует пустую строку в NULL. Пробелы сохраняют значение.
+CREATE OR REPLACE FUNCTION etl.check_oracle_values(p_id text, p_stage text)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_column name;
+    v_empty boolean;
+BEGIN
+    FOR v_column IN
+        SELECT a.attname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+        WHERE a.attrelid = format('pg_temp.%I', p_stage)::regclass AND a.attnum > 0
+          AND t.typcategory = 'S'
+    LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM pg_temp.%I WHERE octet_length(%I) = 0)',
+                       p_stage, v_column) INTO v_empty;
+        IF v_empty THEN
+            RAISE EXCEPTION 'Поток %: пустая строка в колонке % не представима в Oracle',
+                p_id, v_column;
+        END IF;
+    END LOOP;
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION etl.check_oracle_values(text,text) FROM PUBLIC, :"etl_runner";
+
 -- Возвращаем логические счётчики. Ошибка любой из физических операций
 -- прерывает общую транзакцию до обновления состояния и журнала.
 CREATE OR REPLACE PROCEDURE etl.upsert_oracle(
-    p_config etl.table_config, p_columns text, p_run_id bigint,
-    OUT p_inserted bigint, OUT p_updated bigint
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
 )
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -49,8 +72,8 @@ DECLARE
     v_actual bigint;
     v_mismatch boolean;
 BEGIN
-    CALL etl.prepare_full_upsert(p_config, p_columns, p_run_id, v_target, v_changes,
-                                 v_keys, p_inserted, p_updated);
+    CALL etl.prepare_upsert(p_config, p_columns, p_run_id, p_state, v_target, v_changes,
+                            v_keys, p_inserted, p_updated, p_candidate);
     IF p_inserted + p_updated = 0 THEN
         RETURN;
     END IF;
@@ -104,6 +127,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON PROCEDURE etl.upsert_oracle(etl.table_config,text,bigint)
+REVOKE EXECUTE ON PROCEDURE etl.upsert_oracle(etl.table_config,text,bigint,etl.table_state)
     FROM PUBLIC, :"etl_runner";
 RESET ROLE;

@@ -17,7 +17,15 @@ PostgreSQL-приёмников с профилем upsert.
 и `State-replace` в обоих направлениях. Р5.4–Р5.5 добавили двусторонний `State-full`.
 Результаты [замены](tests/acceptance/stage1.md) и полного upsert
 [в PostgreSQL](tests/acceptance/full_pg.md) и [в Oracle](tests/acceptance/full_oracle.md)
-на Oracle XE записаны отдельно от приёмки на 19c. Остальные профили, retention, YAML и DAG factory
+на Oracle XE записаны отдельно от приёмки на 19c. В Р5.6 проверены
+[внутреннее чтение дельты и pushdown](tests/acceptance/delta.md).
+В Р5.7 доступен [Event-append](tests/acceptance/events.md) в обоих направлениях.
+Он переносит события из источников, которые только добавляют строки.
+Повторная доставка в пределах лага создаёт дубли.
+В Р5.8 [State-incremental](tests/acceptance/incremental.md) выбирает свежую версию
+каждого ключа в дельте и применяет upsert в PostgreSQL или Oracle. Разные данные
+на одной максимальной метке ключа прерывают загрузку до записи в приёмник.
+История, retention, YAML и DAG factory
 относятся к следующим этапам [плана](docs/implementation-plan.md).
 
 ## Стек по ТЗ
