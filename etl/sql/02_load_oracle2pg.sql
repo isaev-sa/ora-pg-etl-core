@@ -74,11 +74,18 @@ RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_columns text;
     v_count int;
+    v_keys smallint[];
+    v_usable boolean;
 BEGIN
+    IF array_ndims(p_config.load_cols) > 1 THEN
+        RAISE EXCEPTION 'Поток %: ожидается одномерный load_cols', p_config.id;
+    END IF;
+    -- Каждое имя встречается в проекции ровно один раз. Номера ключевых
+    -- колонок собираем из того же пересечения, до экранирования имён.
     SELECT string_agg(format('%I', t.attname), ', ' ORDER BY
                array_position(p_config.load_cols, t.attname::text), t.attnum),
-           count(*)
-      INTO v_columns, v_count
+           count(*), array_agg(t.attnum) FILTER (WHERE t.attname::text = ANY(p_config.key_cols))
+      INTO v_columns, v_count, v_keys
       FROM pg_attribute t
       JOIN pg_attribute s ON s.attrelid = p_config.source AND s.attname = t.attname
      WHERE t.attrelid = p_config.target
@@ -91,42 +98,70 @@ BEGIN
         RAISE EXCEPTION 'Поток %: нет общих колонок, повтор или неизвестная колонка в load_cols (%)',
             p_config.id, p_config.load_cols;
     END IF;
+    IF p_config.write_mode = 'upsert' THEN
+        IF array_ndims(p_config.key_cols) IS DISTINCT FROM 1 OR v_keys IS NULL
+           OR cardinality(v_keys) <> cardinality(p_config.key_cols) THEN
+            RAISE EXCEPTION 'Поток %: требуется непустой список key_cols из переносимых колонок без NULL и повторов, получено %',
+                p_config.id, p_config.key_cols;
+        END IF;
+
+        IF p_config.direction = 'oracle2pg' THEN
+            -- indkey начинается с нуля. INCLUDE за пределами indnkeyatts.
+            -- ON CONFLICT по именам выбирает все подходящие индексы, поэтому
+            -- даже второй, откладываемый UNIQUE делает такую запись невозможной.
+            SELECT bool_or(c.oid IS NOT NULL AND NOT c.condeferrable AND c.convalidated
+                           AND cardinality(c.conkey) = cardinality(v_keys) AND c.conkey @> v_keys)
+                   AND bool_and(i.indimmediate)
+              INTO v_usable
+              FROM pg_index i
+              LEFT JOIN pg_constraint c ON c.conrelid = i.indrelid AND c.conindid = i.indexrelid
+                                       AND c.contype IN ('p', 'u')
+             WHERE i.indrelid = p_config.target AND i.indisunique AND NOT i.indisexclusion
+               AND i.indisvalid AND i.indisready AND i.indislive
+               AND i.indpred IS NULL AND i.indexprs IS NULL
+               AND i.indnkeyatts = cardinality(v_keys)
+               AND i.indkey[0:i.indnkeyatts-1] @> v_keys;
+            IF v_usable IS NOT TRUE THEN
+                RAISE EXCEPTION 'Поток %: для % требуется PK или UNIQUE по key_cols (%), пригодный для ON CONFLICT',
+                    p_config.id, p_config.target, p_config.key_cols;
+            END IF;
+        END IF;
+    END IF;
     RETURN v_columns;
 END;
 $$;
+REVOKE EXECUTE ON FUNCTION etl.load_columns(etl.table_config) FROM :"etl_runner";
 
--- Один путь замены для обоих направлений. Никогда не переиспользуем
--- временную таблицу вызывающей роли.
-CREATE OR REPLACE PROCEDURE etl.replace_snapshot(
+-- Полный снимок для обоих направлений и способов записи. При совпадении
+-- имени с объектом вызывающей роли CREATE должен завершиться ошибкой.
+CREATE OR REPLACE PROCEDURE etl.stage_snapshot(
     p_config etl.table_config, p_columns text, p_run_id bigint,
-    OUT p_deleted bigint, OUT p_inserted bigint
+    OUT p_stage text, OUT p_target text, OUT p_expected bigint
 )
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_stage text := format('etl_snapshot_%s', p_run_id);
     v_source text;
-    v_target text;
-    v_expected bigint;
     v_mismatch boolean;
     v_column name;
 BEGIN
+    p_stage := format('etl_snapshot_%s', p_run_id);
     SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT v_source
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = p_config.source;
-    SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT v_target
+    SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT p_target
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = p_config.target;
 
     EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s',
-                   v_stage, p_columns, v_source);
-    GET DIAGNOSTICS v_expected = ROW_COUNT;
+                   p_stage, p_columns, v_source);
+    GET DIAGNOSTICS p_expected = ROW_COUNT;
     IF p_config.direction = 'pg2oracle' THEN
         -- Oracle преобразует пустую строку в NULL. Пробелы сохраняют значение.
         FOR v_column IN
             SELECT a.attname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-            WHERE a.attrelid = format('pg_temp.%I', v_stage)::regclass AND a.attnum > 0
+            WHERE a.attrelid = format('pg_temp.%I', p_stage)::regclass AND a.attnum > 0
               AND t.typcategory = 'S'
         LOOP
             EXECUTE format('SELECT EXISTS (SELECT FROM pg_temp.%I WHERE octet_length(%I) = 0)',
-                           v_stage, v_column) INTO v_mismatch;
+                           p_stage, v_column) INTO v_mismatch;
             IF v_mismatch THEN
                 RAISE EXCEPTION 'Поток %: пустая строка в колонке % не представима в Oracle',
                     p_config.id, v_column;
@@ -139,13 +174,33 @@ BEGIN
     IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = p_config.target
                AND tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')
        OR EXISTS (SELECT FROM pg_rewrite WHERE ev_class = p_config.target
-                  AND ev_type IN ('3','4') AND ev_enabled <> 'D') THEN
+                  AND ev_enabled <> 'D' AND (ev_type = '3'
+                      OR (ev_type = '2' AND p_config.write_mode = 'upsert'
+                          AND p_config.direction = 'oracle2pg')
+                      OR (ev_type = '4' AND (p_config.write_mode = 'replace'
+                          OR p_config.direction = 'pg2oracle')))) THEN
         RAISE EXCEPTION 'Поток %: отложенный триггер или правило записи на приёмнике', p_config.id;
     END IF;
     IF to_regclass(v_source) IS DISTINCT FROM p_config.source
-       OR to_regclass(v_target) IS DISTINCT FROM p_config.target THEN
+       OR to_regclass(p_target) IS DISTINCT FROM p_config.target THEN
         RAISE EXCEPTION 'Поток %: изменилось имя источника или приёмника', p_config.id;
     END IF;
+END;
+$$;
+
+-- Один путь замены для обоих направлений.
+CREATE OR REPLACE PROCEDURE etl.replace_snapshot(
+    p_config etl.table_config, p_columns text, p_run_id bigint,
+    OUT p_deleted bigint, OUT p_inserted bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_stage text;
+    v_target text;
+    v_expected bigint;
+    v_mismatch boolean;
+BEGIN
+    CALL etl.stage_snapshot(p_config, p_columns, p_run_id, v_stage, v_target, v_expected);
     EXECUTE format('DELETE FROM ONLY %s', v_target);
     GET DIAGNOSTICS p_deleted = ROW_COUNT;
     EXECUTE format('SELECT EXISTS (SELECT FROM ONLY %s)', v_target) INTO v_mismatch;
@@ -173,6 +228,143 @@ BEGIN
     END IF;
 END;
 $$;
+
+-- У полного снимка нет основания выбирать одну из версий ключа.
+-- Проверяем даже полностью совпавшие строки до сравнения с приёмником.
+CREATE OR REPLACE PROCEDURE etl.prepare_full_upsert(
+    p_config etl.table_config, p_columns text, p_run_id bigint,
+    OUT p_target text, OUT p_changes text, OUT p_keys text,
+    OUT p_inserted bigint, OUT p_updated bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_stage text;
+    v_rows bigint;
+    v_nulls text;
+    v_has_null boolean;
+    v_bad_key text;
+    v_diff text;
+    v_replacement text;
+    v_first_key text := p_config.key_cols[array_lower(p_config.key_cols, 1)];
+BEGIN
+    CALL etl.stage_snapshot(p_config, p_columns, p_run_id, v_stage, p_target, v_rows);
+    SELECT string_agg(format('%I', k), ', ' ORDER BY n),
+           string_agg(format('%I IS NULL', k), ' OR ' ORDER BY n)
+      INTO p_keys, v_nulls FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
+    EXECUTE format('
+        SELECT row_to_json(bad.*)::text, %1$s
+        FROM (SELECT %2$s FROM pg_temp.%3$I GROUP BY %2$s
+              HAVING %1$s OR count(*) > 1 LIMIT 1) bad',
+        v_nulls, p_keys, v_stage) INTO v_bad_key, v_has_null;
+    IF v_bad_key IS NOT NULL THEN
+        RAISE EXCEPTION 'Поток %: % полного снимка, ключ %', p_config.id,
+            CASE WHEN v_has_null THEN 'NULL в ключе' ELSE 'повтор ключа' END, v_bad_key;
+    END IF;
+
+    -- Состав проекции уже проверен. Берём имена из снимка, чтобы не разбирать
+    -- SQL-список с кавычками и запятыми. Пустой массив допустим для одних ключей.
+    SELECT string_agg(format('CASE WHEN s.%1$I IS DISTINCT FROM t.%1$I THEN %1$L END',
+                             attname), ', ' ORDER BY attnum)
+      INTO v_diff FROM pg_attribute
+     WHERE attrelid = format('pg_temp.%I', v_stage)::regclass AND attnum > 0
+       AND attname::text <> ALL(p_config.key_cols);
+
+    IF p_config.direction = 'pg2oracle' THEN
+        -- После DELETE прежняя строка недоступна. Собираем её замену в порядке
+        -- foreign table из снимка и всех оставшихся полей цели, включая PK.
+        SELECT string_agg(CASE WHEN s.attnum IS NULL THEN format('t.%I', t.attname)
+                               ELSE format('s.%I', s.attname) END, ', ' ORDER BY t.attnum)
+          INTO v_replacement
+          FROM pg_attribute t LEFT JOIN pg_attribute s
+            ON s.attrelid = format('pg_temp.%I', v_stage)::regclass AND s.attname = t.attname
+         WHERE t.attrelid = p_config.target AND t.attnum > 0 AND NOT t.attisdropped;
+        v_replacement := format(', CASE WHEN t.%I IS NOT NULL THEN ROW(%s)::%s END AS replacement',
+                                v_first_key, v_replacement, p_target);
+    END IF;
+
+    -- При совпадении по всему ключу ни одна его часть не может быть NULL.
+    -- Составное значение отделяет поля потока от служебных полей набора изменений.
+    p_changes := format('etl_changes_%s', p_run_id);
+    EXECUTE format('
+        CREATE TEMP TABLE %I ON COMMIT DROP AS
+        SELECT * FROM (
+            SELECT ROW(s.*)::pg_temp.%I AS incoming,
+                   CASE WHEN t.%I IS NULL THEN ARRAY[]::text[]
+                        ELSE array_remove(ARRAY[%s]::text[], NULL) END AS changed,
+                   t.%I IS NULL AS is_new %s
+            FROM pg_temp.%I s LEFT JOIN ONLY %s t USING (%s)
+        ) d WHERE is_new OR cardinality(changed) > 0',
+        p_changes, v_stage, v_first_key, v_diff, v_first_key, v_replacement,
+        v_stage, p_target, p_keys);
+    EXECUTE format('SELECT count(*) FILTER (WHERE is_new), count(*) FILTER (WHERE NOT is_new)
+                    FROM pg_temp.%I', p_changes) INTO p_inserted, p_updated;
+    IF p_inserted + p_updated > v_rows THEN
+        RAISE EXCEPTION 'Поток %: число изменений больше размера снимка %', p_config.id, v_rows;
+    END IF;
+END;
+$$;
+
+-- SET действует на весь оператор, в том числе для триггеров UPDATE OF.
+-- Группируем строки по полям, которые действительно нужно записать.
+CREATE OR REPLACE PROCEDURE etl.upsert_pg(
+    p_config etl.table_config, p_columns text, p_run_id bigint,
+    OUT p_inserted bigint, OUT p_updated bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_target text;
+    v_changes text;
+    v_keys text;
+    v_group record;
+    v_action text;
+    v_actual bigint;
+    v_mismatch boolean;
+BEGIN
+    CALL etl.prepare_full_upsert(p_config, p_columns, p_run_id, v_target, v_changes,
+                                 v_keys, p_inserted, p_updated);
+    IF p_inserted + p_updated = 0 THEN
+        RETURN;
+    END IF;
+    -- При множестве комбинаций SET избегаем полного прохода для каждой группы.
+    IF p_updated > 0 THEN
+        EXECUTE format('CREATE INDEX ON pg_temp.%I USING hash (changed)', v_changes);
+    END IF;
+    FOR v_group IN EXECUTE format('SELECT changed, count(*) AS expected
+                                   FROM pg_temp.%I GROUP BY changed', v_changes)
+    LOOP
+        IF cardinality(v_group.changed) = 0 THEN
+            -- Для новых строк (включая проекцию из одних ключей) конфликт
+            -- неожиданен. Пропуск обнаружится по числу записанных строк.
+            v_action := 'NOTHING';
+        ELSE
+            SELECT format('UPDATE SET %s', string_agg(format('%1$I = excluded.%1$I', col), ', '))
+              INTO v_action FROM unnest(v_group.changed) col;
+        END IF;
+        -- Псевдоним оставляет имя excluded доступным при любом имени цели.
+        EXECUTE format('INSERT INTO %s AS dst (%s)
+                        SELECT (d.incoming).* FROM pg_temp.%I d WHERE d.changed = $1
+                        ON CONFLICT (%s) DO %s',
+                       v_target, p_columns, v_changes, v_keys, v_action) USING v_group.changed;
+        GET DIAGNOSTICS v_actual = ROW_COUNT;
+        IF v_actual <> v_group.expected THEN
+            RAISE EXCEPTION 'Поток %: ожидалось строк upsert %, записано %',
+                p_config.id, v_group.expected, v_actual;
+        END IF;
+    END LOOP;
+
+    -- Сверяем значения после триггеров. Дополнительные строки цели допустимы.
+    EXECUTE format('SELECT EXISTS (
+                        SELECT (d.incoming).* FROM pg_temp.%I d
+                        EXCEPT ALL SELECT %s FROM ONLY %s
+                    )', v_changes, p_columns, v_target) INTO v_mismatch;
+    IF v_mismatch THEN
+        RAISE EXCEPTION 'Поток %: результат upsert не соответствует набору изменений', p_config.id;
+    END IF;
+END;
+$$;
+REVOKE EXECUTE ON PROCEDURE etl.stage_snapshot(etl.table_config,text,bigint),
+    etl.prepare_full_upsert(etl.table_config,text,bigint),
+    etl.upsert_pg(etl.table_config,text,bigint) FROM :"etl_runner";
 
 -- NULL в кандидате означает, что профиль не продвигает watermark.
 DO $$
@@ -286,6 +478,17 @@ BEGIN
             CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
             CALL etl.replace_snapshot(v_config, v_columns, v_run_id, v_result.deleted, v_result.inserted);
             v_result.updated := 0;
+            v_result.new_versions := 0;
+        WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
+             AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
+                 = ('State-full', 'full', 'upsert', 'none') THEN
+            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
+            IF v_config.direction = 'oracle2pg' THEN
+                CALL etl.upsert_pg(v_config, v_columns, v_run_id, v_result.inserted, v_result.updated);
+            ELSE
+                CALL etl.upsert_oracle(v_config, v_columns, v_run_id, v_result.inserted, v_result.updated);
+            END IF;
+            v_result.deleted := 0;
             v_result.new_versions := 0;
         ELSE
             RAISE EXCEPTION 'Поток %: неподдерживаемые параметры %, %, %, %, %',
