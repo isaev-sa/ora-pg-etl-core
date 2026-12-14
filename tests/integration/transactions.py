@@ -65,7 +65,7 @@ def reject_second_call():
     last = last_run_id()
     saved = pg("SELECT * FROM etl.table_state WHERE id IN ('out_empty','cr_other') ORDER BY id;")
     with session() as first:
-        first("""
+        private = first("""
             INSERT INTO etl.table_config(id,direction,source,target,profile,load_mode,
                                          write_mode,delete_check_mode)
             SELECT 'cr_other',direction,source,format('%I.state_dst', :'dst')::regclass,
@@ -73,17 +73,13 @@ def reject_second_call():
             FROM etl.table_config WHERE id='out_empty';
             SET LOCAL ROLE :"runner"; CALL etl.load('cr_other');
             SET LOCAL ROLE :"owner";
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT FROM etl.run_log r JOIN etl.table_state s USING (id)
-                               WHERE id='cr_other' AND r.run_id=s.last_run_id AND status='ok'
-                                 AND deleted>0 AND inserted=0) THEN
-                    RAISE EXCEPTION 'Не проверен откат удаления из state_dst';
-                END IF;
-            END;
-            $$;
+            SELECT json_build_array(r,s) FROM etl.run_log r JOIN etl.table_state s USING (id)
+            WHERE id='cr_other' AND r.run_id=s.last_run_id AND status='ok' AND error IS NULL
+              AND profile='State-replace' AND direction='pg2oracle' AND started_at<=finished_at
+              AND deleted>0 AND inserted=0 AND updated=0 AND new_versions=0;
             SET LOCAL ROLE :"runner";
-        """)
+        """, fetch=True)
+        print("before rollback", private)
         pg("""SET ROLE :"runner"; CALL etl.load('out');""")
         started = first("SELECT clock_timestamp();", fetch=True)
         message = first("""

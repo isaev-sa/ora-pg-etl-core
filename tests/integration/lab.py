@@ -84,6 +84,36 @@ def check_log(last, flow, profile, direction, counts, message=None):
     return log
 
 
+def full_probe(flow, profile, direction, counts, *, setup, readback):
+    """Возвращает строки пробы полного профиля. Сверяет результат до отката и сохранность после."""
+    before, last = state(flow), last_run_id()
+    output = pg(f"""
+        BEGIN;
+        {setup}
+        SET LOCAL ROLE :"runner";
+        CALL etl.load('{flow}');
+        RESET ROLE;
+        SELECT json_build_array(r,s) FROM etl.run_log r JOIN etl.table_state s USING (id)
+        WHERE r.id='{flow}' AND r.run_id=s.last_run_id AND r.run_id>{last}
+          AND r.started_at <= r.finished_at;
+        {readback}
+        ROLLBACK;
+    """)
+    record, _, rows = output.partition("\n")
+    log, after = json.loads(record)
+    assert (log["profile"], log["direction"], log["status"], log["error"]) == (
+        profile, direction, "ok", None
+    ), log
+    assert tuple(log[k] for k in ("inserted", "updated", "deleted", "new_versions")) == counts, log
+    previous = before or {}
+    assert after["last_watermark"] == previous.get("last_watermark"), after
+    assert after["last_load_id"] == previous.get("last_load_id"), after
+    assert after["updated_at"] != previous.get("updated_at"), after
+    assert state(flow) == before and last_run_id() == last
+    print("rolled back", log, before, after)
+    return rows
+
+
 def verify_mounts(setup):
     """Отклоняет контейнеры с файлами другой рабочей копии до изменения данных."""
     root = Path(__file__).resolve().parents[2]
