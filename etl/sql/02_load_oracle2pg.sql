@@ -174,7 +174,76 @@ BEGIN
 END;
 $$;
 
--- Одна попытка в транзакции вызывающего. Ошибки чтения и DML уходят без подмены.
+-- NULL в кандидате означает, что профиль не продвигает watermark.
+DO $$
+BEGIN
+    IF to_regtype('etl.load_result') IS NULL THEN
+        CREATE TYPE etl.load_result AS (
+            inserted bigint, updated bigint, deleted bigint, new_versions bigint,
+            watermark_candidate timestamp
+        );
+    END IF;
+END;
+$$;
+REVOKE USAGE ON TYPE etl.load_result FROM PUBLIC;
+
+-- Все ветки получают колонки и состояние только после ожидания общей цели.
+CREATE OR REPLACE PROCEDURE etl.begin_load(
+    p_config etl.table_config, p_started timestamptz,
+    OUT p_columns text, OUT p_state etl.table_state, OUT p_run_id bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    PERFORM etl.validate_relations(p_config);
+    PERFORM etl.load_columns(p_config);
+
+    -- Первый ключ резервирует пространство ETL, второй содержит OID общей таблицы.
+    PERFORM pg_advisory_xact_lock(4543564, p_config.target::oid::int);
+    -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
+    -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
+    -- отказ расширения при незавершённой записи в Oracle.
+    PERFORM public.oracle_close_connections();
+    PERFORM etl.lock_relation(p_config.target, true);
+    PERFORM etl.lock_relation(p_config.source, false);
+    PERFORM etl.validate_relations(p_config);
+    p_columns := etl.load_columns(p_config);
+    SELECT * INTO p_state FROM etl.table_state WHERE id = p_config.id;
+    INSERT INTO etl.run_log (id, profile, direction, started_at, status)
+    VALUES (p_config.id, p_config.profile, p_config.direction, p_started, 'running')
+    RETURNING run_id INTO p_run_id;
+END;
+$$;
+
+-- Счётчики задаёт ветка загрузки. Отсутствие результата не равнозначно нулю.
+CREATE OR REPLACE PROCEDURE etl.finish_load(p_id text, p_run_id bigint, p_result etl.load_result)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF num_nulls(p_result.inserted, p_result.updated, p_result.deleted, p_result.new_versions) > 0 THEN
+        RAISE EXCEPTION 'Запуск %: не заданы все счётчики загрузки', p_run_id;
+    END IF;
+
+    INSERT INTO etl.table_state (id, last_run_id, updated_at)
+    VALUES (p_id, p_run_id, clock_timestamp())
+    ON CONFLICT (id) DO UPDATE SET last_run_id = excluded.last_run_id, updated_at = excluded.updated_at;
+    IF p_result.watermark_candidate IS NOT NULL THEN
+        UPDATE etl.table_state
+           SET last_watermark = p_result.watermark_candidate
+         WHERE id = p_id AND (last_watermark IS NULL OR last_watermark < p_result.watermark_candidate);
+    END IF;
+
+    UPDATE etl.run_log
+       SET status = 'ok', finished_at = clock_timestamp(),
+           inserted = p_result.inserted, updated = p_result.updated,
+           deleted = p_result.deleted, new_versions = p_result.new_versions
+     WHERE run_id = p_run_id AND id = p_id AND status = 'running';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Поток %: нет активного запуска %', p_id, p_run_id;
+    END IF;
+END;
+$$;
+
+-- Одна попытка в транзакции вызывающего. Успех сохраняет состояние и журнал,
+-- ошибки валидации, чтения и DML уходят вызывающему для отката без подмены.
 CREATE OR REPLACE PROCEDURE etl.load(
     p_id text, p_load_mode text DEFAULT NULL, p_delete_check text DEFAULT NULL,
     p_direction text DEFAULT NULL
@@ -187,8 +256,7 @@ DECLARE
     v_state etl.table_state;
     v_columns text;
     v_run_id bigint;
-    v_deleted bigint;
-    v_inserted bigint;
+    v_result etl.load_result;
 BEGIN
     -- Только в READ COMMITTED оператор после ожидания получит свежий снимок.
     IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -209,44 +277,22 @@ BEGIN
     v_config.load_mode := coalesce(p_load_mode, v_config.load_mode);
     v_config.delete_check_mode := coalesce(p_delete_check, v_config.delete_check_mode);
 
-    IF v_config.direction NOT IN ('oracle2pg', 'pg2oracle')
-       OR (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
-          <> ('State-replace', 'full', 'replace', 'none') THEN
-        RAISE EXCEPTION 'Поток %: неподдерживаемые параметры %, %, %, %, %',
-            p_id, v_config.direction, v_config.profile, v_config.load_mode,
-            v_config.write_mode, v_config.delete_check_mode;
-    END IF;
-
-    PERFORM etl.validate_relations(v_config);
-    PERFORM etl.load_columns(v_config);
-
-    -- Первый ключ резервирует пространство ETL, второй содержит OID общей таблицы.
-    PERFORM pg_advisory_xact_lock(4543564, v_config.target::oid::int);
-    -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
-    -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
-    -- отказ расширения при незавершённой записи в Oracle.
-    PERFORM public.oracle_close_connections();
-    PERFORM etl.lock_relation(v_config.target, true);
-    PERFORM etl.lock_relation(v_config.source, false);
-    PERFORM etl.validate_relations(v_config);
-    v_columns := etl.load_columns(v_config);
-    SELECT * INTO v_state FROM etl.table_state WHERE id = p_id;
-    INSERT INTO etl.run_log (id, profile, direction, started_at, status)
-    VALUES (p_id, v_config.profile, v_config.direction, v_started, 'running')
-    RETURNING run_id INTO v_run_id;
-
-    CASE v_config.profile
-        WHEN 'State-replace' THEN
-            CALL etl.replace_snapshot(v_config, v_columns, v_run_id, v_deleted, v_inserted);
+    -- Оверрайды меняют оси, но не профиль. Разрешаем только реализованные
+    -- сочетания прямо в диспетчере, до блокировок и записи running.
+    CASE
+        WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
+             AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
+                 = ('State-replace', 'full', 'replace', 'none') THEN
+            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.replace_snapshot(v_config, v_columns, v_run_id, v_result.deleted, v_result.inserted);
+            v_result.updated := 0;
+            v_result.new_versions := 0;
+        ELSE
+            RAISE EXCEPTION 'Поток %: неподдерживаемые параметры %, %, %, %, %',
+                p_id, v_config.direction, v_config.profile, v_config.load_mode,
+                v_config.write_mode, v_config.delete_check_mode;
     END CASE;
-
-    INSERT INTO etl.table_state (id, last_run_id, updated_at)
-    VALUES (p_id, v_run_id, clock_timestamp())
-    ON CONFLICT (id) DO UPDATE SET last_run_id = excluded.last_run_id, updated_at = excluded.updated_at;
-    UPDATE etl.run_log
-       SET status = 'ok', finished_at = clock_timestamp(), inserted = v_inserted,
-           deleted = v_deleted, updated = 0, new_versions = 0
-     WHERE run_id = v_run_id;
+    CALL etl.finish_load(p_id, v_run_id, v_result);
 END;
 $$;
 
