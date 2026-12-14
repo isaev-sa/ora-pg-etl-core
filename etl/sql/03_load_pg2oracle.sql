@@ -13,7 +13,8 @@ BEGIN
        ) THEN
         RAISE EXCEPTION 'Поток %: требуются локальный источник и приёмник oracle_fdw', p_config.id;
     END IF;
-    IF NOT EXISTS (
+    -- Идентификация строки нужна только способам записи с DELETE.
+    IF p_config.write_mode IN ('replace', 'upsert') AND NOT EXISTS (
         SELECT FROM pg_attribute a
         WHERE a.attrelid = p_config.target AND NOT a.attisdropped AND a.attnum > 0
           AND 'key=true' = ANY(a.attfdwoptions)

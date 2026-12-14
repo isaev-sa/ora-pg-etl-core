@@ -1,7 +1,8 @@
-# Ядро ETL · первый этап
+# Ядро ETL · State-replace и диспетчер Р5.1
 
 Реализован `State-replace` в двух направлениях. [Чек-лист](../docs/implementation-plan.md)
-и [протокол проверки на Oracle XE](../tests/acceptance/stage1.md) описывают границы проверки.
+и протоколы [первого этапа](../tests/acceptance/stage1.md) и [Р5.1](../tests/acceptance/dispatch.md)
+описывают результаты проверки на Oracle XE.
 
 ## Запуск
 
@@ -90,6 +91,20 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 `CALL etl.load('in')` переносит справочник из Oracle, `CALL etl.load('out')` — в Oracle.
 Суффиксы `_empty` и `_bad` задают отдельные потоки с пустым и ошибочным снимками.
 У каждого направления общий приёмник. Другие профили пока отклоняются.
+
+Разовые параметры `p_load_mode`, `p_delete_check` и `p_direction` заменяют соответствующие
+значения только на время вызова. Профиль остаётся заданным в конфигурации. Диспетчер
+проверяет итоговые параметры до блокировки и создания записи `running`. Например,
+`CALL etl.load('in', p_load_mode => 'incremental')` завершится ошибкой, поскольку
+`State-replace` допускает только `full`, `replace` и `none`.
+
+Внутренние процедуры `etl.begin_load` и `etl.finish_load` отвечают за подготовку
+и завершение попытки в одной транзакции. Ветка передаёт четыре счётчика и
+необязательный кандидат watermark через `etl.load_result`. При замене
+`updated` и `new_versions` равны нулю, `last_watermark` и `last_load_id` сохраняются.
+Для проверки диспетчера из `docker/` выполните `python3 -u ../tests/integration/dispatch.py`
+(для XE добавьте `--xe`). Используйте выделенный контур без параллельных загрузок,
+так как тест проверяет, выделялся ли номер запуска при отказе.
 
 [Метаданные](sql/01_schema.sql), [общий вход и замена](sql/02_load_oracle2pg.sql)
 и [проверки pg2oracle](sql/03_load_pg2oracle.sql) применяются одной сессией psql

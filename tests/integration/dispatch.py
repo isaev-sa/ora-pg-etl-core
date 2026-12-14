@@ -1,0 +1,124 @@
+"""Проверки диспетчера Р5.1 на выделенном контуре. Запуск из docker/."""
+
+import argparse
+
+from replace import pg, prepare
+
+
+def check_overrides():
+    """Проверяет имена и порядок параметров, эффективные оси и неизменность конфига."""
+    for flow, direction, other, call in [
+        ("in", "oracle2pg", "pg2oracle",
+         "p_direction => 'oracle2pg', p_id => 'in', p_delete_check => 'none', p_load_mode => 'full'"),
+        ("out", "pg2oracle", "oracle2pg", "'out', 'full', 'none', 'pg2oracle'"),
+    ]:
+        result = pg(rf"""
+            BEGIN;
+            UPDATE etl.table_config SET direction='{other}', load_mode='incremental',
+                delete_check_mode='by_hash' WHERE id='{flow}';
+            SELECT to_jsonb(c) AS saved_config FROM etl.table_config c WHERE id='{flow}' \gset
+            DELETE FROM etl.table_state WHERE id='{flow}';
+            SET LOCAL ROLE :"runner";
+            CALL etl.load({call});
+            RESET ROLE;
+            SELECT to_jsonb(c) = :'saved_config'::jsonb, r.profile, r.direction,
+                   r.status, r.inserted, r.updated, r.new_versions, s.last_watermark IS NULL
+            FROM etl.table_config c JOIN etl.table_state s USING (id)
+            JOIN etl.run_log r ON r.run_id=s.last_run_id AND r.id=c.id
+            WHERE c.id='{flow}';
+            ROLLBACK;
+        """)
+        assert result == f"t|State-replace|{direction}|ok|2|0|0|t", result
+    print("named and positional overrides OK")
+
+
+def check_rejections():
+    """Даже при откате nextval оставил бы след ранней записи running."""
+    sequence = "SELECT last_value, is_called FROM etl.run_log_run_id_seq;"
+    before = pg(sequence)
+    # Исходный профиль должен остаться в диагностике даже при смене режима.
+    cases = [
+        ("in", "oracle2pg", "State-incremental", "incremental", "upsert", "none", "full"),
+        ("out", "pg2oracle", "State-full", "full", "upsert", "none", "incremental"),
+        ("in", "oracle2pg", "State-full", "full", "upsert", "none", None),
+        ("out", "pg2oracle", "State-incremental", "incremental", "upsert", "none", None),
+        ("out", "pg2oracle", "Event-append", "incremental", "append_only", "none", None),
+        ("in", "oracle2pg", "Event-append", "incremental", "append_only", "none", "full"),
+        ("in", "oracle2pg", "History-diff", "full", "diff_append", "by_hash", None),
+        ("out", "pg2oracle", "History-generation", "full", "generation", "generation", None),
+        ("in", "oracle2pg", "State-full", "full", "replace", "none", None),
+        ("out", "pg2oracle", "State-replace", "full", "upsert", "none", None),
+        ("in", "invalid", "State-replace", "full", "replace", "none", None),
+    ]
+    for flow, direction, profile, mode, write, check, override in cases:
+        argument = "NULL" if override is None else f"'{override}'"
+        error = pg(f"""
+            BEGIN;
+            UPDATE etl.table_config SET direction='{direction}', profile='{profile}',
+                load_mode='{mode}', write_mode='{write}', delete_check_mode='{check}' WHERE id='{flow}';
+            SET LOCAL ROLE :"runner";
+            CALL etl.load('{flow}', {argument});
+            ROLLBACK;
+        """, failure=True)
+        axes = f"{direction}, {profile}, {override or mode}, {write}, {check}"
+        assert f"Поток {flow}: неподдерживаемые параметры {axes}" in error, (axes, error)
+    assert pg(sequence) == before, "проверка профиля выполнена после создания записи running"
+    print("rejected before running", len(cases))
+
+
+def check_key_requirement():
+    """Изолирует проверку способа записи от доступности профиля в диспетчере."""
+    setup = """
+        BEGIN;
+        SET LOCAL ROLE :"owner";
+        UPDATE etl.table_config SET target=format('%I.event_dst', :'dst')::regclass,
+            write_mode='{mode}' WHERE id='out';
+        SELECT etl.validate_pg2oracle(c) FROM etl.table_config c WHERE id='out';
+        ROLLBACK;
+    """
+    for mode in ("replace", "upsert"):
+        error = pg(setup.format(mode=mode), failure=True)
+        assert "не задан key=true" in error, error
+    pg(setup.format(mode="append_only"))
+    print("Oracle key requirement OK")
+
+
+def check_result():
+    """Проверяет общий выход на ненулевых счётчиках без добавления тестового профиля."""
+    sql = """
+        BEGIN;
+        SET LOCAL ROLE :"owner";
+        DELETE FROM etl.table_state WHERE id='dispatch_probe';
+    """
+    for candidate in ("2025-02-01", "2025-01-01", "2025-03-01"):
+        sql += rf"""
+            INSERT INTO etl.run_log(id,status) VALUES ('dispatch_probe','running') RETURNING run_id \gset
+            CALL etl.finish_load('dispatch_probe', :run_id,
+                ROW(11,22,33,44,timestamp '{candidate}')::etl.load_result);
+            SELECT r.status,r.inserted,r.updated,r.deleted,r.new_versions,
+                   r.finished_at IS NOT NULL,s.last_watermark
+            FROM etl.run_log r JOIN etl.table_state s ON s.last_run_id=r.run_id AND s.id=r.id
+            WHERE r.run_id=:run_id;
+        """
+    results = pg(sql + "ROLLBACK;").splitlines()
+    assert results == [
+        "ok|11|22|33|44|t|2025-02-01 00:00:00",
+        "ok|11|22|33|44|t|2025-02-01 00:00:00",
+        "ok|11|22|33|44|t|2025-03-01 00:00:00",
+    ], results
+    error = pg("""
+        SET ROLE :"owner";
+        CALL etl.finish_load('dispatch_probe', -1, ROW(1,NULL,3,4,NULL)::etl.load_result);
+    """, failure=True)
+    assert "не заданы все счётчики" in error, error
+    print("four counters and watermark candidate OK")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--xe", action="store_true")
+    prepare(parser.parse_args().xe)
+    check_overrides()
+    check_rejections()
+    check_key_requirement()
+    check_result()
