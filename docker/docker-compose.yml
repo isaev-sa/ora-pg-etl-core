@@ -1,0 +1,95 @@
+version: "3.8"
+# Все пароли этого контура тестовые. Сервисы доступны только с локального хоста.
+x-oracle: &oracle
+  LAB_PDB: ${LAB_PDB:-ORCLPDB1}
+  LAB_OWNER: ${LAB_OWNER:-DEMO_DATA}
+  LAB_READER: ${LAB_READER:-DEMO_READER}
+  LAB_WRITER: ${LAB_WRITER:-DEMO_WRITER}
+  READ_PASS: TestRead421
+  WRITE_PASS: TestWrite421
+
+x-postgres: &postgres
+  ETL_OWNER: ${ETL_OWNER:-etl_owner}
+  ETL_RUNNER: ${ETL_RUNNER:-etl_runner}
+  RUNNER_PASS: TestRun421
+  APP_OWNER: ${APP_OWNER:-app_owner}
+  APP_SCHEMA: ${APP_SCHEMA:-app_schema}
+  READ_SCHEMA: ${READ_SCHEMA:-oracle_read}
+  WRITE_SCHEMA: ${WRITE_SCHEMA:-oracle_write}
+  FILTER_SCHEMA: ${FILTER_SCHEMA:-oracle_filt}
+  READ_SERVER: ${READ_SERVER:-demo_read}
+  WRITE_SERVER: ${WRITE_SERVER:-demo_write}
+  AF_USER: ${AF_USER:-airflow}
+  AF_PASS: TestFlow421
+
+services:
+  oracle:
+    image: ${LAB_IMAGE:-container-registry.oracle.com/database/enterprise:19.3.0.0}
+    environment:
+      <<: *oracle
+      ORACLE_PDB: ${LAB_PDB:-ORCLPDB1}
+      ORACLE_PWD: TestOracle421
+      ORACLE_PASSWORD: TestOracle421
+    ports: ["127.0.0.1:${ORA_PORT:-1521}:1521"]
+    volumes:
+      - ora-data:/opt/oracle/oradata
+      - ./oracle/init:${LAB_SETUP:-/opt/oracle/scripts/setup}:ro
+    healthcheck:
+      test: ["CMD-SHELL", "echo 'select count(*) from '$$LAB_OWNER'.catalog_src;' | sqlplus -s -L $$LAB_READER/$$READ_PASS@//localhost:1521/$$LAB_PDB | grep -Eq '^[[:space:]]*[0-9]+[[:space:]]*$$'"]
+      interval: 10s
+      timeout: 8s
+      retries: 90
+
+  postgres:
+    image: ora-pg-etl-postgres:17.5
+    build:
+      context: .
+      dockerfile: Dockerfile.pg
+    environment:
+      <<: [*postgres, *oracle]
+      POSTGRES_DB: lab
+      POSTGRES_USER: ${PG_ADMIN:-postgres}
+      POSTGRES_PASSWORD: TestPg421
+    depends_on:
+      oracle:
+        condition: service_healthy
+    ports: ["127.0.0.1:${PG_PORT:-5432}:5432"]
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - ../etl/sql:/etl:ro
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$RUNNER_PASS psql -h localhost -U $$ETL_RUNNER -d lab -Atc \"select 'etl.load(text,text,text,text)'::regprocedure\" | grep -q load"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+
+  airflow:
+    image: apache/airflow:2.9.3-python3.11
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *postgres
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AF_USER:-airflow}:TestFlow421@postgres/airflow
+      AIRFLOW_CONN_LAB: postgres://${ETL_RUNNER:-etl_runner}:TestRun421@postgres/lab
+      WEB_USER: ${WEB_USER:-lab}
+      WEB_PASS: TestWeb421
+    volumes:
+      - ../etl/dags:/opt/airflow/dags:ro
+      - ./airflow.sh:/opt/airflow/lab.sh:ro
+      - ../tests/integration:/opt/airflow/tests:ro
+    command: ["bash", "/opt/airflow/lab.sh"]
+    ports: ["127.0.0.1:${AF_PORT:-18080}:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS localhost:8080/health && airflow jobs check --job-type SchedulerJob --local"]
+      interval: 20s
+      timeout: 15s
+      retries: 15
+
+volumes:
+  ora-data:
+  pg-data:
