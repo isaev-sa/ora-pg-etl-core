@@ -464,6 +464,37 @@ END;
 $$;
 REVOKE USAGE ON TYPE etl.load_result FROM PUBLIC;
 
+-- События из перекрытия доставляются повторно. Приёмник может не иметь
+-- ключа и прав на чтение, поэтому записываем всю дельту без сопоставления.
+CREATE OR REPLACE PROCEDURE etl.append_events(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_result etl.load_result
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_stage text;
+    v_target text;
+    v_expected bigint;
+    v_candidate timestamp;
+    v_inserted bigint := 0;
+BEGIN
+    CALL etl.stage_source(p_config, p_columns, p_run_id, p_state,
+                          v_stage, v_target, v_expected, v_candidate);
+    IF v_expected > 0 THEN
+        EXECUTE format('INSERT INTO %s (%s) SELECT %s FROM pg_temp.%I',
+                       v_target, p_columns, p_columns, v_stage);
+        GET DIAGNOSTICS v_inserted = ROW_COUNT;
+        IF v_inserted <> v_expected THEN
+            RAISE EXCEPTION 'Поток %: ожидалось % событий, вставлено %',
+                p_config.id, v_expected, v_inserted;
+        END IF;
+    END IF;
+    p_result := ROW(v_inserted, 0, 0, 0, v_candidate);
+END;
+$$;
+REVOKE EXECUTE ON PROCEDURE etl.append_events(etl.table_config,text,bigint,etl.table_state)
+    FROM PUBLIC, :"etl_runner";
+
 -- Все ветки получают колонки и состояние только после ожидания общей цели.
 CREATE OR REPLACE PROCEDURE etl.begin_load(
     p_config etl.table_config, p_started timestamptz,
@@ -575,6 +606,11 @@ BEGIN
             END IF;
             v_result.deleted := 0;
             v_result.new_versions := 0;
+        WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
+             AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
+                 = ('Event-append', 'incremental', 'append_only', 'none') THEN
+            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.append_events(v_config, v_columns, v_run_id, v_state, v_result);
         ELSE
             RAISE EXCEPTION 'Поток %: неподдерживаемые параметры %, %, %, %, %',
                 p_id, v_config.direction, v_config.profile, v_config.load_mode,

@@ -19,7 +19,10 @@ PostgreSQL-приёмников с профилем upsert.
 [в PostgreSQL](tests/acceptance/full_pg.md) и [в Oracle](tests/acceptance/full_oracle.md)
 на Oracle XE записаны отдельно от приёмки на 19c. В Р5.6 проверены
 [внутреннее чтение дельты и pushdown](tests/acceptance/delta.md).
-Инкрементальные профили через `etl.load` пока недоступны. Остальные профили, retention, YAML и DAG factory
+В Р5.7 доступен [Event-append](tests/acceptance/events.md) в обоих направлениях.
+Он переносит события из источников, которые только добавляют строки.
+Повторная доставка в пределах лага создаёт дубли.
+`State-incremental`, история, retention, YAML и DAG factory
 относятся к следующим этапам [плана](docs/implementation-plan.md).
 
 ## Стек по ТЗ
