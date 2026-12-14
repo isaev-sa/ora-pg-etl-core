@@ -13,8 +13,10 @@ PostgreSQL-приёмников с профилем upsert.
 
 ## Текущий статус
 
-Подготовлен каркас репозитория. SQL-ядро, Python-обвязка, DAG, Docker-контур
-и автоматические тесты ещё не реализованы. Команд запуска пока нет.
+Первый этап включает [тестовый контур и команды запуска](etl/README.md), метаданные
+и `State-replace` в обоих направлениях. [Результаты на Oracle XE](tests/acceptance/stage1.md)
+записаны отдельно от приёмки на 19c. Остальные профили, retention, YAML и DAG factory
+относятся к следующим этапам [плана](docs/implementation-plan.md).
 
 ## Стек по ТЗ
 
@@ -27,8 +29,8 @@ Airflow 2.9 с LocalExecutor, Python 3.11+, PL/pgSQL, YAML, Docker Compose с с
 | --- | --- |
 | `specs/` | Техническое задание |
 | [etl/](etl/README.md) | SQL-ядро, Python-скрипты, конфигурация и DAG |
-| [docker/](docker/README.md) | Будущий локальный тестовый контур |
-| [tests/](tests/README.md) | Будущие модульные, интеграционные и приёмочные проверки |
+| [docker/](docker/README.md) | Локальный тестовый контур |
+| [tests/](tests/README.md) | Интеграционные проверки и приёмка |
 | `docs/rules/` | Правила GitHub Flow и создания PR |
 | `docs/templates/` | Шаблоны задач и ошибок |
 

@@ -1,0 +1,95 @@
+-- Отдельная база метаданных Airflow, без прав на данные ETL.
+SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'af_user', :'af_pass')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'af_user')
+\gexec
+SELECT format('CREATE DATABASE airflow OWNER %I', :'af_user')
+WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'airflow')
+\gexec
+
+BEGIN;
+\i /etl/01_schema.sql
+\i /etl/02_load_oracle2pg.sql
+\i /etl/03_load_pg2oracle.sql
+ALTER ROLE :"etl_runner" LOGIN PASSWORD :'runner_pass';
+SELECT format('CREATE ROLE %I NOLOGIN', :'app_owner')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_owner')
+\gexec
+CREATE SCHEMA IF NOT EXISTS :"app" AUTHORIZATION :"app_owner";
+CREATE SCHEMA IF NOT EXISTS :"src" AUTHORIZATION :"etl_owner";
+CREATE SCHEMA IF NOT EXISTS :"dst" AUTHORIZATION :"etl_owner";
+CREATE SCHEMA IF NOT EXISTS :"filt" AUTHORIZATION :"etl_owner";
+CREATE EXTENSION IF NOT EXISTS oracle_fdw;
+-- По умолчанию функции расширения исполнимы для PUBLIC, включая oracle_execute.
+SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', d.objid::regprocedure)
+FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+WHERE d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
+  AND e.extname = 'oracle_fdw' AND d.deptype = 'e'
+\gexec
+CREATE SERVER IF NOT EXISTS :"rs" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+CREATE SERVER IF NOT EXISTS :"ws" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+GRANT USAGE ON FOREIGN SERVER :"rs", :"ws" TO :"etl_owner";
+CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"rs" OPTIONS (user :'reader', password :'read_pass');
+CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"ws" OPTIONS (user :'writer', password :'write_pass');
+
+SET LOCAL ROLE :"etl_owner";
+CREATE FOREIGN TABLE IF NOT EXISTS :"src".state_src (id int, label text, changed_at timestamp)
+    SERVER :"rs" OPTIONS (schema :'ora', table 'STATE_SRC');
+CREATE FOREIGN TABLE IF NOT EXISTS :"src".versions_src (id int, label text, changed_at timestamp)
+    SERVER :"rs" OPTIONS (schema :'ora', table 'VERSIONS_SRC');
+CREATE FOREIGN TABLE IF NOT EXISTS :"src".history_src (label text)
+    SERVER :"rs" OPTIONS (schema :'ora', table 'HISTORY_SRC');
+CREATE FOREIGN TABLE IF NOT EXISTS :"src".event_src (label text, changed_at timestamp)
+    SERVER :"rs" OPTIONS (schema :'ora', table 'EVENT_SRC');
+CREATE FOREIGN TABLE IF NOT EXISTS :"src".catalog_src (id int, label text, variant int)
+    SERVER :"rs" OPTIONS (schema :'ora', table 'CATALOG_SRC');
+CREATE FOREIGN TABLE IF NOT EXISTS :"dst".state_dst (
+    id int OPTIONS (key 'true'), label text, changed_at timestamp
+) SERVER :"ws" OPTIONS (schema :'ora', table 'STATE_DST');
+CREATE FOREIGN TABLE IF NOT EXISTS :"dst".event_dst (label text, changed_at timestamp)
+    SERVER :"ws" OPTIONS (schema :'ora', table 'EVENT_DST');
+CREATE FOREIGN TABLE IF NOT EXISTS :"dst".catalog_dst (id int OPTIONS (key 'true'), label text)
+    SERVER :"ws" OPTIONS (schema :'ora', table 'CATALOG_DST');
+
+CREATE OR REPLACE VIEW :"filt".active_state AS SELECT * FROM :"src".state_src WHERE id > 50;
+CREATE OR REPLACE VIEW :"filt".catalog AS SELECT id, label FROM :"src".catalog_src WHERE variant = 1;
+CREATE OR REPLACE VIEW :"filt".catalog_empty AS SELECT id, label FROM :"src".catalog_src WHERE variant = 0;
+CREATE OR REPLACE VIEW :"filt".catalog_bad AS SELECT id, label FROM :"src".catalog_src WHERE variant = 2;
+
+SET LOCAL ROLE :"app_owner";
+CREATE TABLE IF NOT EXISTS :"app".catalog_dst (id int CONSTRAINT positive_id CHECK (id > 0), label text);
+CREATE TABLE IF NOT EXISTS :"app".catalog (id int PRIMARY KEY, label text, private_note text);
+CREATE TABLE IF NOT EXISTS :"app".catalog_empty (LIKE :"app".catalog INCLUDING ALL);
+CREATE TABLE IF NOT EXISTS :"app".catalog_bad (LIKE :"app".catalog INCLUDING ALL);
+CREATE TABLE IF NOT EXISTS :"app".state_src (id int PRIMARY KEY, label text, changed_at timestamp);
+CREATE TABLE IF NOT EXISTS :"app".versions_src (LIKE :"app".state_src);
+CREATE TABLE IF NOT EXISTS :"app".event_src (label text, changed_at timestamp);
+GRANT USAGE ON SCHEMA :"app" TO :"etl_owner";
+GRANT SELECT, INSERT, DELETE ON :"app".catalog_dst TO :"etl_owner";
+GRANT SELECT ON :"app".catalog, :"app".catalog_empty, :"app".catalog_bad,
+    :"app".state_src, :"app".versions_src, :"app".event_src TO :"etl_owner";
+
+-- Повторный init не восстанавливает удалённые строки.
+CREATE TABLE IF NOT EXISTS :"app".lab_seed (id int PRIMARY KEY);
+SELECT NOT EXISTS (SELECT FROM :"app".lab_seed WHERE id=1) AS seed \gset
+\if :seed
+  INSERT INTO :"app".catalog_dst VALUES (80, 'old');
+  INSERT INTO :"app".catalog VALUES (21, 'pine', 'local'), (22, NULL, 'local');
+  INSERT INTO :"app".catalog_bad VALUES (-1, 'invalid', NULL);
+  INSERT INTO :"app".state_src
+    SELECT i, 'sample-' || i, timestamp '2025-01-01' + i * interval '1 second'
+    FROM generate_series(1,10000) AS i;
+  INSERT INTO :"app".versions_src SELECT * FROM :"app".state_src WHERE id = 10000;
+  INSERT INTO :"app".versions_src VALUES (10000, 'earlier', '2025-01-01 02:45:00');
+  INSERT INTO :"app".event_src SELECT label, changed_at FROM :"app".state_src WHERE id <= 3;
+  INSERT INTO :"app".lab_seed VALUES (1);
+\endif
+
+RESET ROLE;
+INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode, delete_check_mode, load_cols)
+SELECT prefix || suffix, direction, format('%I.%I', source_schema, 'catalog' || suffix)::regclass,
+       format('%I.catalog_dst', target_schema)::regclass, 'State-replace', 'full', 'replace', 'none', cols
+FROM (VALUES ('in', 'oracle2pg', :'filt', :'app', NULL::text[]),
+             ('out', 'pg2oracle', :'app', :'dst', ARRAY['label','id'])) AS f(prefix, direction, source_schema, target_schema, cols)
+CROSS JOIN (VALUES (''), ('_empty'), ('_bad')) AS variants(suffix)
+ON CONFLICT (id) DO NOTHING;
+COMMIT;

@@ -1,0 +1,22 @@
+FROM postgres:17.5 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential postgresql-server-dev-17 curl ca-certificates unzip libaio1t64
+WORKDIR /opt/oracle
+RUN for package in basiclite sdk; do \
+      curl -fsSL --retry 3 "https://download.oracle.com/otn_software/linux/instantclient/2113000/instantclient-${package}-linux.x64-21.13.0.0.0dbru.zip" -o client.zip \
+      && unzip -oq client.zip || exit 1; \
+    done
+RUN ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+ENV ORACLE_HOME=/opt/oracle/instantclient_21_13
+RUN curl -fsSL --retry 3 https://codeload.github.com/laurenz/oracle_fdw/tar.gz/refs/tags/ORACLE_FDW_2_7_0 -o fdw.tar.gz \
+    && mkdir fdw && tar xzf fdw.tar.gz --strip-components=1 -C fdw \
+    && make -C fdw PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config \
+    && make -C fdw PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config DESTDIR=/install install \
+    && rm -r "$ORACLE_HOME/sdk"
+
+FROM postgres:17.5
+RUN apt-get update && apt-get install -y --no-install-recommends libaio1t64 && rm -rf /var/lib/apt/lists/*
+RUN ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+COPY --from=build /opt/oracle/instantclient_21_13 /opt/oracle/instantclient_21_13
+COPY --from=build /install/ /
+ENV LD_LIBRARY_PATH=/opt/oracle/instantclient_21_13
