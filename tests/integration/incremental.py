@@ -5,10 +5,11 @@ from collections import Counter
 import json
 import re
 
-from delta import check_explain, seed_state, source_scan
-from fixtures import CASES, seed_rows
+from delta import check_explain, seed_state
+from fixtures import CASES, oracle_audit, seed_rows
 from full_oracle import target as oracle_target
-from lab import PG_COMMAND, check_log, execute, last_run_id, oracle, pg, prepare, state
+from lab import check_log, last_run_id, oracle, pg, prepare, state
+from load_trace import TRACE, source_scan, traced_pg
 
 
 FLOWS = {"in_case": ("oracle2pg", "app"), "out_case": ("pg2oracle", "dst")}
@@ -18,14 +19,6 @@ BEFORE = [
     (3, 1, "old", OLD, "keep", 42),
     (9, 9, "outside", "2030-01-01 00:00:00.000000", "stay", 23),
 ]
-TRACE = """
-    LOAD 'auto_explain';
-    SET LOCAL auto_explain.log_level=notice;
-    SET LOCAL auto_explain.log_analyze=on;
-    SET LOCAL auto_explain.log_nested_statements=on;
-    SET LOCAL auto_explain.log_format=json;
-    SET LOCAL auto_explain.log_min_duration=0;
-"""
 
 
 def target(flow):
@@ -114,7 +107,7 @@ def success(flow, source_count, expected, watermark, options):
         DROP TRIGGER writes ON {table};
         DROP TRIGGER operations ON {table};
     """
-    trace = execute(*PG_COMMAND[:-1], "exec 2>&1\n" + PG_COMMAND[-1], sql=attempt(flow, setup, cleanup))
+    _, trace = traced_pg(attempt(flow, setup, cleanup))
     counts = (len(added), len(changed), 0, 0)
     log = check_log(last, flow, "State-incremental", direction, counts)
     _, scan = source_scan(trace, log["run_id"], "case_src", source_count)
@@ -184,10 +177,13 @@ def check_versions():
             (*epoch[2], "auto", 17))
     versions = [(3, 1, "B", NEW), (3, 2, "A", NEW), (3, 1, "A", OLD), (3, 2, "A", NEW)]
     anchor = "2025-02-01T10:05:00"
-    deliver(versions, 4, anchor, (3, 1, "B", NEW, "keep", 42), (3, 2, "A", NEW, "auto", 17))
-    # Без изменения источника и настроек метка 10:00 уже на границе.
-    for flow in FLOWS:
-        success(flow, 3, list(expected.values()), anchor, "")
+    with oracle_audit("keyed_dst") as audit:
+        deliver(versions, 4, anchor, (3, 1, "B", NEW, "keep", 42), (3, 2, "A", NEW, "auto", 17))
+        audit(inserted=2, deleted=1)
+        # Без изменения источника и настроек метка 10:00 уже на границе.
+        for flow in FLOWS:
+            success(flow, 3, list(expected.values()), anchor, "")
+        audit(inserted=0)
     # Расширяем окно, чтобы проверить обратный порядок всех четырёх строк.
     deliver(reversed(versions), 4, anchor, options="safety_lag='6 minutes', key_cols=ARRAY['id','region_id']")
     deliver([], 0, anchor)
@@ -252,10 +248,10 @@ def check_plan():
         SELECT 'row=' || json_build_array(id,label,changed_at) FROM :"app".state_dst ORDER BY id;
         ROLLBACK;
     """
-    trace = execute(*PG_COMMAND[:-1], "exec 2>&1\n" + PG_COMMAND[-1], sql=sql)
-    result, = [json.loads(line[7:]) for line in trace.splitlines() if line.startswith("result=")]
+    stdout, trace = traced_pg(sql)
+    result, = [json.loads(line[7:]) for line in stdout.splitlines() if line.startswith("result=")]
     assert result[1:] == ["ok", 5, 0, 0, 0, "2025-01-01T02:51:35.123456"], result
-    rows = [json.loads(line[4:]) for line in trace.splitlines() if line.startswith("row=")]
+    rows = [json.loads(line[4:]) for line in stdout.splitlines() if line.startswith("row=")]
     assert rows == [[i, f"sample-{i}", f"2025-01-01T02:46:{i - 9960}"] for i in range(9996, 10001)], rows
     print("in_state", result)
     check_explain(*source_scan(trace, result[0], "state_src", 5))

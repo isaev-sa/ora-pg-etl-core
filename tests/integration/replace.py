@@ -3,7 +3,8 @@
 import argparse
 import json
 
-from lab import check_log, execute, initialize, last_run_id, oracle, pg, prepare, state
+from lab import check_log, execute, full_probe, initialize, last_run_id, oracle, pg, prepare, state
+from load_trace import TRACE, source_scan, traced_pg
 
 
 def target(flow):
@@ -27,7 +28,13 @@ def check_run(flow, expected, message=None):
         print("state unchanged", saved)
         counts = (0, 0, 0, 0)
     else:
-        pg(f"""SET ROLE :"runner"; CALL etl.load('{flow}', 'full', 'none');""")
+        _, trace = traced_pg(f"""
+            BEGIN;
+            {TRACE}
+            SET LOCAL ROLE :"runner";
+            CALL etl.load('{flow}', 'full', 'none');
+            COMMIT;
+        """)
         counts = (len(expected), 0, len(before), 0)
 
     actual = target(flow)
@@ -38,6 +45,8 @@ def check_run(flow, expected, message=None):
     if message:
         assert "INSERT INTO" in log["error"]
     else:
+        source = "catalog_src" if flow.startswith("in") else flow.replace("out", "catalog", 1)
+        source_scan(trace, log["run_id"], source, len(expected))
         after = state(flow)
         assert after["updated_at"] != saved["updated_at"]
         assert after == {**saved, "last_run_id": log["run_id"], "updated_at": after["updated_at"]}
@@ -129,8 +138,7 @@ def exercise(flow):
 def check_columns():
     """Для одинаковых объектов различает явный список и пересечение без loaded_at."""
     for columns, label in [("ARRAY['id']", None), ("NULL", "birch")]:
-        result = pg(f"""
-            BEGIN;
+        result = full_probe("in", "State-replace", "oracle2pg", (2, 0, 0, 0), setup=f"""
             CREATE TEMP TABLE fields(id int, label text, loaded_at text DEFAULT 'auto');
             GRANT SELECT,INSERT,DELETE ON fields TO :"owner";
             SET LOCAL ROLE :"owner";
@@ -138,9 +146,8 @@ def check_columns():
                 SELECT id,label,'manual'::text AS loaded_at FROM :"src".catalog_src WHERE variant=1;
             UPDATE etl.table_config SET load_cols={columns},target='pg_temp.fields'::regclass,
                 source=format('%I.fields', :'filt')::regclass WHERE id='in';
-            SET LOCAL ROLE :"runner"; CALL etl.load('in'); RESET ROLE;
+        """, readback="""
             SELECT json_build_array(id,label,loaded_at) FROM pg_temp.fields ORDER BY id;
-            ROLLBACK;
         """)
         assert [json.loads(row) for row in result.splitlines()] == [
             [11, label, "auto"], [12, None, "auto"],
@@ -150,8 +157,7 @@ def check_columns():
 
 def check_date_style():
     """Формирование границы дельты не должно менять формат дат в полном снимке."""
-    result = pg("""
-        BEGIN;
+    result = full_probe("in", "State-replace", "oracle2pg", (1, 0, 0, 0), setup="""
         SET LOCAL DateStyle='SQL, DMY';
         SET LOCAL ROLE :"owner";
         CREATE VIEW :"filt".as_text AS
@@ -159,11 +165,9 @@ def check_date_style():
         CREATE TEMP TABLE probe_style(id int, label text);
         UPDATE etl.table_config SET source=format('%I.as_text', :'filt')::regclass,
             target='pg_temp.probe_style' WHERE id='in';
-        SET LOCAL ROLE :"runner";
-        CALL etl.load('in');
+    """, readback="""
         SET LOCAL ROLE :"owner";
         TABLE pg_temp.probe_style;
-        ROLLBACK;
     """)
     assert result == "10|01/01/2025 00:00:10", result
     print("full snapshot DateStyle OK")

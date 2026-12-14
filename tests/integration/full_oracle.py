@@ -5,8 +5,9 @@ from collections import Counter
 import json
 import re
 
-from fixtures import seed_case
-from lab import PG_COMMAND, check_log, execute, last_run_id, oracle, pg, prepare, state
+from fixtures import oracle_audit, seed_case
+from lab import check_log, last_run_id, oracle, pg, prepare, state
+from load_trace import TRACE, source_scan, traced_pg
 
 
 FLOW = "out_case_full"
@@ -68,7 +69,7 @@ def attempt(setup="", cleanup=""):
     """
 
 
-TRACE = """
+OBSERVE = """
     CREATE FUNCTION :"dst".observe() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
         IF TG_LEVEL = 'STATEMENT' THEN
@@ -85,11 +86,6 @@ TRACE = """
         FOR EACH ROW EXECUTE FUNCTION :"dst".observe();
     CREATE TRIGGER statements AFTER DELETE OR INSERT OR UPDATE ON :"dst".keyed_dst
         FOR EACH STATEMENT EXECUTE FUNCTION :"dst".observe();
-    LOAD 'auto_explain';
-    SET LOCAL auto_explain.log_level=notice;
-    SET LOCAL auto_explain.log_min_duration=0;
-    SET LOCAL auto_explain.log_analyze=on;
-    SET LOCAL auto_explain.log_nested_statements=on;
 """
 STOP_TRACE = """
     SET LOCAL auto_explain.log_min_duration=-1;
@@ -102,12 +98,7 @@ STOP_TRACE = """
 def success(expected, source_rows, *, added=(), changed=(), setup="", cleanup=""):
     """Сверяет единственное чтение, физические операции, журнал, состояние и все строки."""
     last, saved = last_run_id(), state(FLOW)
-    trace = execute(*PG_COMMAND[:-1], "exec 2>&1\n" + PG_COMMAND[-1],
-                    sql=attempt(setup + TRACE, STOP_TRACE + cleanup))
-    scans = [s for s in trace.splitlines() if "Scan on case_src " in s and "actual " in s]
-    assert len(scans) == 1 and f"rows={source_rows} loops=1)" in scans[0], scans
-    assert re.search(r"CREATE TEMP TABLE etl_snapshot_\d+ ON COMMIT DROP AS SELECT .* FROM .*case_src\n"
-                     r"Seq Scan on case_src ", trace), scans
+    _, trace = traced_pg(attempt(setup + OBSERVE + TRACE, STOP_TRACE + cleanup))
     physical = re.findall(r"NOTICE:  physical (\w+) (\d+), (\d+)", trace)
     actions = [(op, str(r), str(i)) for op, keys in
                (("DELETE", changed), ("INSERT", changed + added)) for r, i in keys]
@@ -118,6 +109,7 @@ def success(expected, source_rows, *, added=(), changed=(), setup="", cleanup=""
     ), statements
     counts = (len(added), len(changed), 0, 0)
     log = check_log(last, FLOW, "State-full", "pg2oracle", counts)
+    source_scan(trace, log["run_id"], "case_src", source_rows)
     after = state(FLOW)
     assert after["updated_at"] != saved["updated_at"]
     assert after == {**saved, "last_run_id": log["run_id"], "updated_at": after["updated_at"]}
@@ -136,12 +128,15 @@ def check_snapshot():
     """Проверяет 17 в полном режиме, отсутствие DML, обе проекции и разные DEFAULT."""
     seed()
     seed_case("composite")
-    rows = success([
-        [8, -51, 3, 1, None, BEFORE[0][5], "keep", 42],
-        [7, None, 3, 2, "new", "2025-02-01 12:02:00.000000", "auto", 17],
-        *BEFORE[1:],
-    ], 3, added=((3, 2),), changed=((3, 1),))
-    success(rows, 3)
+    with oracle_audit("keyed_dst") as audit:
+        rows = success([
+            [8, -51, 3, 1, None, BEFORE[0][5], "keep", 42],
+            [7, None, 3, 2, "new", "2025-02-01 12:02:00.000000", "auto", 17],
+            *BEFORE[1:],
+        ], 3, added=((3, 2),), changed=((3, 1),))
+        audit(inserted=2, deleted=1)
+        success(rows, 3)
+        audit(inserted=0)
     seed_case("empty")
     success(rows, 0)
 

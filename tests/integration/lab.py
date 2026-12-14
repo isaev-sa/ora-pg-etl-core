@@ -9,12 +9,20 @@ if not __debug__:
     raise SystemExit("Проверки требуют Python без -O и PYTHONOPTIMIZE")
 
 
-def execute(service, *args, sql="", failure=False):
-    """Возвращает вывод команды Compose. Неожиданный код завершения прерывает тест."""
-    result = subprocess.run(
-        ["docker", "compose", "exec", "-T", service, *args],
-        input=sql, text=True, capture_output=True, timeout=120,
-    )
+def execute(service, *args, sql="", failure=False, stderr_log=None):
+    """Возвращает вывод Compose, при необходимости сохраняет stderr даже при ошибке."""
+    try:
+        result = subprocess.run(
+            ["docker", "compose", "exec", "-T", service, *args],
+            input=sql, text=True, capture_output=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if stderr_log is not None and exc.stderr:
+            # При таймауте даже с text=True приходят байты, иногда до середины символа.
+            stderr_log.write(exc.stderr.decode(errors="replace"))
+        raise
+    if stderr_log is not None:
+        stderr_log.write(result.stderr)
     if bool(result.returncode) != failure:
         raise AssertionError(result.stdout + result.stderr)
     return (result.stdout + result.stderr if failure else result.stdout).strip()
@@ -74,6 +82,36 @@ def check_log(last, flow, profile, direction, counts, message=None):
     else:
         assert log["status"] == "ok" and log["error"] is None, log
     return log
+
+
+def full_probe(flow, profile, direction, counts, *, setup, readback):
+    """Возвращает строки пробы полного профиля. Сверяет результат до отката и сохранность после."""
+    before, last = state(flow), last_run_id()
+    output = pg(f"""
+        BEGIN;
+        {setup}
+        SET LOCAL ROLE :"runner";
+        CALL etl.load('{flow}');
+        RESET ROLE;
+        SELECT json_build_array(r,s) FROM etl.run_log r JOIN etl.table_state s USING (id)
+        WHERE r.id='{flow}' AND r.run_id=s.last_run_id AND r.run_id>{last}
+          AND r.started_at <= r.finished_at;
+        {readback}
+        ROLLBACK;
+    """)
+    record, _, rows = output.partition("\n")
+    log, after = json.loads(record)
+    assert (log["profile"], log["direction"], log["status"], log["error"]) == (
+        profile, direction, "ok", None
+    ), log
+    assert tuple(log[k] for k in ("inserted", "updated", "deleted", "new_versions")) == counts, log
+    previous = before or {}
+    assert after["last_watermark"] == previous.get("last_watermark"), after
+    assert after["last_load_id"] == previous.get("last_load_id"), after
+    assert after["updated_at"] != previous.get("updated_at"), after
+    assert state(flow) == before and last_run_id() == last
+    print("rolled back", log, before, after)
+    return rows
 
 
 def verify_mounts(setup):

@@ -2,7 +2,8 @@
 
 import argparse
 
-from lab import oracle, pg, prepare
+from lab import last_run_id, oracle, pg, prepare, state
+from replace import target
 
 
 def check_overrides():
@@ -37,6 +38,7 @@ def check_overrides():
             "out_versions": f'UPDATE :"app".versions_src SET id={free_id};',
             "out_case_full": 'DELETE FROM :"app".case_src;',
         }.get(flow, "")
+        deleted = len(target(flow)) if profile == "State-replace" else 0
         result = pg(rf"""
             BEGIN;
             {setup}
@@ -47,14 +49,17 @@ def check_overrides():
             SET LOCAL ROLE :"runner";
             CALL etl.load({call});
             RESET ROLE;
-            SELECT to_jsonb(c) = :'saved_config'::jsonb, r.profile, r.direction,
-                   r.status, r.inserted, r.updated, r.new_versions, s.last_watermark
+            SELECT r.run_id, to_jsonb(c) = :'saved_config'::jsonb, r.profile, r.direction,
+                   r.status, r.inserted, r.updated, r.deleted, r.new_versions, s.last_watermark
             FROM etl.table_config c JOIN etl.table_state s USING (id)
             JOIN etl.run_log r ON r.run_id=s.last_run_id AND r.id=c.id
-            WHERE c.id='{flow}';
+            WHERE c.id='{flow}' AND r.error IS NULL AND r.started_at <= r.finished_at;
             ROLLBACK;
         """)
-        assert result == f"t|{profile}|{direction}|ok|{inserted}|0|0|{watermark}", result
+        run_id, _, fields = result.partition("|")
+        assert run_id.isdigit() and fields == (
+            f"t|{profile}|{direction}|ok|{inserted}|0|{deleted}|0|{watermark}"
+        ), result
         print(flow, result)
     print("named and positional overrides OK")
 
@@ -146,13 +151,13 @@ def check_result():
             INSERT INTO etl.run_log(id,status) VALUES ('dispatch_probe','running') RETURNING run_id \gset
             CALL etl.finish_load('dispatch_probe', :run_id,
                 ROW(11,22,33,44,timestamp '{candidate}')::etl.load_result);
-            SELECT r.status,r.inserted,r.updated,r.deleted,r.new_versions,
+            SELECT r.run_id,r.status,r.inserted,r.updated,r.deleted,r.new_versions,
                    r.finished_at IS NOT NULL,s.last_watermark
             FROM etl.run_log r JOIN etl.table_state s ON s.last_run_id=r.run_id AND s.id=r.id
             WHERE r.run_id=:run_id;
         """
     results = pg(sql + "ROLLBACK;").splitlines()
-    assert results == [
+    assert [row.partition("|")[2] for row in results] == [
         "ok|11|22|33|44|t|2025-02-01 00:00:00",
         "ok|11|22|33|44|t|2025-02-01 00:00:00",
         "ok|11|22|33|44|t|2025-03-01 00:00:00",
@@ -162,7 +167,32 @@ def check_result():
         CALL etl.finish_load('dispatch_probe', -1, ROW(1,NULL,3,4,NULL)::etl.load_result);
     """, failure=True)
     assert "не заданы все счётчики" in error, error
-    print("four counters and watermark candidate OK")
+    print("four counters and watermark candidate OK", results)
+
+
+def check_unknown_log():
+    """Сверяет эффективное направление и состояние ещё до отката ручной записи unknown."""
+    last, saved = last_run_id(), state("out")
+    config = "SELECT to_jsonb(c) FROM etl.table_config c WHERE id='out';"
+    original = pg(config)
+    result = pg(rf"""
+        BEGIN;
+        UPDATE etl.table_config SET direction='oracle2pg' WHERE id='out';
+        INSERT INTO etl.table_state (id,last_watermark,last_load_id,last_run_id,updated_at)
+        VALUES ('out','2025-01-01',8,-1,'2025-01-02 00:00+00') ON CONFLICT (id) DO NOTHING;
+        SELECT to_jsonb(s) AS saved_state FROM etl.table_state s WHERE id='out' \gset
+        SET LOCAL ROLE :"runner";
+        CALL etl.log_load_error('out',clock_timestamp(),'unknown','test commit outcome','pg2oracle');
+        RESET ROLE;
+        SELECT run_id,id,profile,direction,status,error,num_nulls(inserted,updated,deleted,new_versions)
+        FROM etl.run_log WHERE run_id>{last} AND started_at <= finished_at
+          AND (SELECT to_jsonb(s) FROM etl.table_state s WHERE id='out')=:'saved_state'::jsonb;
+        ROLLBACK;
+    """)
+    run_id, _, fields = result.partition("|")
+    assert run_id.isdigit() and fields == "out|State-replace|pg2oracle|unknown|test commit outcome|4", result
+    assert last_run_id() == last and state("out") == saved and pg(config) == original
+    print("manual unknown, four NULLs, rolled back", run_id)
 
 
 if __name__ == "__main__":
@@ -173,3 +203,4 @@ if __name__ == "__main__":
     check_rejections()
     check_key_requirement()
     check_result()
+    check_unknown_log()

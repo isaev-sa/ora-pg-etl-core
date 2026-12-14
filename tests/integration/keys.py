@@ -3,7 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 
-from lab import oracle, pg, prepare
+from lab import full_probe, oracle, pg, prepare
 from relations import session, wait_for_lock
 from replace import target
 
@@ -130,14 +130,13 @@ def check_option_values(saved):
             setup = f'ALTER FOREIGN TABLE :"dst".{table} ALTER id OPTIONS ({action});'
             if value in ("TrUe", "YeS", "ON"):
                 if flow == "out":
-                    assert pg(f"""
-                        BEGIN;
+                    rows = full_probe(flow, "State-replace", "pg2oracle", (2, 0, len(saved), 0), setup=f"""
                         SET LOCAL ROLE :"owner"; {setup}
-                        SET LOCAL ROLE :"runner"; CALL etl.load('out');
+                    """, readback="""
                         SET LOCAL ROLE :"owner";
                         SELECT id,label FROM :"dst".catalog_dst ORDER BY id;
-                        ROLLBACK;
-                    """) == "21|pine\n22|"
+                    """)
+                    assert rows == "21|pine\n22|", rows
                     assert target("out") == saved
                 else:
                     assert pg(attempt(flow, setup)) == "id, label, changed_at"

@@ -2,10 +2,10 @@
 
 import argparse
 import json
-import re
 
 from fixtures import seed_case
-from lab import PG_COMMAND, check_log, execute, last_run_id, pg, prepare, state
+from lab import check_log, full_probe, last_run_id, pg, prepare, state
+from load_trace import TRACE, source_scan, traced_pg
 
 
 FLOW = "in_case_full"
@@ -74,20 +74,10 @@ def success(expected, counts, changed, *, trace_rows=None):
     if trace_rows is None:
         pg(attempt())
     else:
-        # EXPLAIN в lock_relation также выводит Foreign Scan, но не выполняет его.
-        trace = execute(*PG_COMMAND[:-1], "exec 2>&1\n" + PG_COMMAND[-1], sql=attempt("""
-            LOAD 'auto_explain';
-            SET LOCAL auto_explain.log_level=notice;
-            SET LOCAL auto_explain.log_min_duration=0;
-            SET LOCAL auto_explain.log_analyze=on;
-            SET LOCAL auto_explain.log_nested_statements=on;
-        """))
-        scans = [line for line in trace.splitlines() if "Foreign Scan" in line and "actual " in line]
-        assert len(scans) == 1 and f"rows={trace_rows} loops=1)" in scans[0], scans
-        assert re.search(r"Query Text: CREATE TEMP TABLE etl_snapshot_\d+ ON COMMIT DROP AS SELECT "
-                         r".* FROM .*case_src\nForeign Scan on case_src ", trace), scans
-        print(scans[0])
+        _, trace = traced_pg(attempt(TRACE))
     log = check_log(last, FLOW, "State-full", "oracle2pg", counts)
+    if trace_rows is not None:
+        source_scan(trace, log["run_id"], "case_src", trace_rows)
     after = state(FLOW)
     assert after["updated_at"] != saved["updated_at"]
     assert after == {**saved, "last_run_id": log["run_id"], "updated_at": after["updated_at"]}
@@ -114,8 +104,7 @@ def check_columns():
     """Проверяет список SET, проекцию ключей и пересечение с нестандартными именами."""
     seed()
     seed_case("composite")
-    result = pg(f"""
-        BEGIN;
+    result = full_probe(FLOW, "State-full", "oracle2pg", (0, 3, 0, 0), setup=f"""
         UPDATE etl.table_config SET enabled=true WHERE id='{FLOW}';
         UPDATE :"app".keyed_dst SET changed_at=NULL WHERE region_id=4 AND id=1;
         INSERT INTO :"app".keyed_dst VALUES (3,2,'old',NULL);
@@ -128,20 +117,16 @@ def check_columns():
             FOR EACH ROW WHEN (OLD.region_id=3 AND OLD.id=1) EXECUTE FUNCTION :"app".unexpected();
         CREATE TRIGGER same_label BEFORE UPDATE OF label ON :"app".keyed_dst
             FOR EACH ROW WHEN (OLD.region_id=4) EXECUTE FUNCTION :"app".unexpected();
-        SET LOCAL ROLE :"runner"; CALL etl.load('{FLOW}'); RESET ROLE;
-        SELECT inserted,updated FROM etl.run_log r JOIN etl.table_state s USING(id)
-            WHERE id='{FLOW}' AND r.run_id=s.last_run_id;
+    """, readback="""
         SELECT region_id,id,label,changed_at::time FROM :"app".keyed_dst ORDER BY region_id,id;
-        ROLLBACK;
     """)
-    assert result == "0|3\n3|1||12:01:00\n3|2|new|12:02:00\n4|1|filled|12:03:00\n4|2|outside|", result
+    assert result == "3|1||12:01:00\n3|2|new|12:02:00\n4|1|filled|12:03:00\n4|2|outside|", result
 
     for cols, counts, expected in [
-        ("NULL", "1|1", "3|1||keep\n3|2|new|auto\n4|1|filled|auto"),
-        ("""ARRAY['a"b','a,b']""", "1|0", "3|1|old|keep\n3|2||auto\n4|1|filled|auto"),
+        ("NULL", (1, 1, 0, 0), "3|1||keep\n3|2|new|auto\n4|1|filled|auto"),
+        ("""ARRAY['a"b','a,b']""", (1, 0, 0, 0), "3|1|old|keep\n3|2||auto\n4|1|filled|auto"),
     ]:
-        result = pg(f"""
-            BEGIN;
+        result = full_probe(FLOW, "State-full", "oracle2pg", counts, setup=f"""
             SET LOCAL ROLE :"owner";
             CREATE VIEW :"filt".quoted AS
                 SELECT id AS "a""b",region_id AS "a,b",label AS "Order",id::text AS row_hash
@@ -152,13 +137,8 @@ def check_columns():
             UPDATE etl.table_config SET enabled=true,source=format('%I.quoted', :'filt')::regclass,
                 target='pg_temp.excluded'::regclass,key_cols=ARRAY['a"b','a,b'],load_cols={cols}
                 WHERE id='{FLOW}';
-            SET LOCAL ROLE :"runner"; CALL etl.load('{FLOW}'); RESET ROLE;
-            SELECT inserted,updated FROM etl.run_log r JOIN etl.table_state s USING(id)
-                WHERE id='{FLOW}' AND r.run_id=s.last_run_id AND status='ok' AND deleted=0 AND new_versions=0;
-            SELECT * FROM excluded ORDER BY 1,2;
-            ROLLBACK;
-        """)
-        assert result == counts + "\n" + expected, result
+        """, readback="SELECT * FROM excluded ORDER BY 1,2;")
+        assert result == expected, result
     print("UPDATE OF, quoted intersection, key-only projection OK")
 
 
