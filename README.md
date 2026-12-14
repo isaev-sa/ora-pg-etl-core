@@ -17,7 +17,9 @@ PostgreSQL-приёмников с профилем upsert.
 и `State-replace` в обоих направлениях. Р5.4–Р5.5 добавили двусторонний `State-full`.
 Результаты [замены](tests/acceptance/stage1.md) и полного upsert
 [в PostgreSQL](tests/acceptance/full_pg.md) и [в Oracle](tests/acceptance/full_oracle.md)
-на Oracle XE записаны отдельно от приёмки на 19c. Остальные профили, retention, YAML и DAG factory
+на Oracle XE записаны отдельно от приёмки на 19c. В Р5.6 проверены
+[внутреннее чтение дельты и pushdown](tests/acceptance/delta.md).
+Инкрементальные профили через `etl.load` пока недоступны. Остальные профили, retention, YAML и DAG factory
 относятся к следующим этапам [плана](docs/implementation-plan.md).
 
 ## Стек по ТЗ
