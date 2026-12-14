@@ -106,6 +106,9 @@ DECLARE
     v_stage text := format('etl_snapshot_%s', p_run_id);
     v_source text;
     v_target text;
+    v_expected bigint;
+    v_mismatch boolean;
+    v_column name;
 BEGIN
     SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT v_source
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = p_config.source;
@@ -114,15 +117,60 @@ BEGIN
 
     EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s',
                    v_stage, p_columns, v_source);
+    GET DIAGNOSTICS v_expected = ROW_COUNT;
+    IF p_config.direction = 'pg2oracle' THEN
+        -- Oracle преобразует пустую строку в NULL. Пробелы сохраняют значение.
+        FOR v_column IN
+            SELECT a.attname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+            WHERE a.attrelid = format('pg_temp.%I', v_stage)::regclass AND a.attnum > 0
+              AND t.typcategory = 'S'
+        LOOP
+            EXECUTE format('SELECT EXISTS (SELECT FROM pg_temp.%I WHERE octet_length(%I) = 0)',
+                           v_stage, v_column) INTO v_mismatch;
+            IF v_mismatch THEN
+                RAISE EXCEPTION 'Поток %: пустая строка в колонке % не представима в Oracle',
+                    p_config.id, v_column;
+            END IF;
+        END LOOP;
+    END IF;
+
+    -- Отложенный триггер может изменить данные после сверки. Правила могут
+    -- перенаправить запись в другой объект, минуя блокировку приёмника.
+    IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = p_config.target
+               AND tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')
+       OR EXISTS (SELECT FROM pg_rewrite WHERE ev_class = p_config.target
+                  AND ev_type IN ('3','4') AND ev_enabled <> 'D') THEN
+        RAISE EXCEPTION 'Поток %: отложенный триггер или правило записи на приёмнике', p_config.id;
+    END IF;
     IF to_regclass(v_source) IS DISTINCT FROM p_config.source
        OR to_regclass(v_target) IS DISTINCT FROM p_config.target THEN
         RAISE EXCEPTION 'Поток %: изменилось имя источника или приёмника', p_config.id;
     END IF;
     EXECUTE format('DELETE FROM ONLY %s', v_target);
     GET DIAGNOSTICS p_deleted = ROW_COUNT;
+    EXECUTE format('SELECT EXISTS (SELECT FROM ONLY %s)', v_target) INTO v_mismatch;
+    IF v_mismatch THEN
+        RAISE EXCEPTION 'Поток %: после DELETE в приёмнике остались строки', p_config.id;
+    END IF;
     EXECUTE format('INSERT INTO %s (%s) SELECT %s FROM pg_temp.%I',
                    v_target, p_columns, p_columns, v_stage);
     GET DIAGNOSTICS p_inserted = ROW_COUNT;
+    IF p_inserted <> v_expected THEN
+        RAISE EXCEPTION 'Поток %: ожидалось % строк, вставлено %', p_config.id, v_expected, p_inserted;
+    END IF;
+
+    -- Одинаковые счётчики не исключают подмену значения триггером.
+    -- EXCEPT ALL учитывает повторы и NULL без требования ключа.
+    EXECUTE format('
+        WITH actual AS MATERIALIZED (SELECT %s FROM ONLY %s)
+        SELECT EXISTS (
+            (TABLE actual EXCEPT ALL TABLE pg_temp.%I)
+            UNION ALL
+            (TABLE pg_temp.%I EXCEPT ALL TABLE actual)
+        )', p_columns, v_target, v_stage, v_stage) INTO v_mismatch;
+    IF v_mismatch THEN
+        RAISE EXCEPTION 'Поток %: содержимое приёмника не соответствует снимку', p_config.id;
+    END IF;
 END;
 $$;
 
@@ -131,7 +179,8 @@ CREATE OR REPLACE PROCEDURE etl.load(
     p_id text, p_load_mode text DEFAULT NULL, p_delete_check text DEFAULT NULL,
     p_direction text DEFAULT NULL
 )
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET row_security = off AS $$
 DECLARE
     v_started timestamptz := clock_timestamp();
     v_config etl.table_config;
