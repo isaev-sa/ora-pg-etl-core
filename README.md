@@ -14,8 +14,9 @@ PostgreSQL-приёмников с профилем upsert.
 ## Текущий статус
 
 Первый этап включает [тестовый контур и команды запуска](etl/README.md), метаданные
-и `State-replace` в обоих направлениях. В Р5.4 добавлен `State-full` из Oracle в PostgreSQL.
-Результаты [замены](tests/acceptance/stage1.md) и [полного upsert](tests/acceptance/full_pg.md)
+и `State-replace` в обоих направлениях. Р5.4–Р5.5 добавили двусторонний `State-full`.
+Результаты [замены](tests/acceptance/stage1.md) и полного upsert
+[в PostgreSQL](tests/acceptance/full_pg.md) и [в Oracle](tests/acceptance/full_oracle.md)
 на Oracle XE записаны отдельно от приёмки на 19c. Остальные профили, retention, YAML и DAG factory
 относятся к следующим этапам [плана](docs/implementation-plan.md).
 

@@ -175,8 +175,10 @@ BEGIN
                AND tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')
        OR EXISTS (SELECT FROM pg_rewrite WHERE ev_class = p_config.target
                   AND ev_enabled <> 'D' AND (ev_type = '3'
-                      OR (ev_type = '2' AND p_config.write_mode = 'upsert')
-                      OR (ev_type = '4' AND p_config.write_mode = 'replace'))) THEN
+                      OR (ev_type = '2' AND p_config.write_mode = 'upsert'
+                          AND p_config.direction = 'oracle2pg')
+                      OR (ev_type = '4' AND (p_config.write_mode = 'replace'
+                          OR p_config.direction = 'pg2oracle')))) THEN
         RAISE EXCEPTION 'Поток %: отложенный триггер или правило записи на приёмнике', p_config.id;
     END IF;
     IF to_regclass(v_source) IS DISTINCT FROM p_config.source
@@ -242,6 +244,7 @@ DECLARE
     v_has_null boolean;
     v_bad_key text;
     v_diff text;
+    v_replacement text;
     v_first_key text := p_config.key_cols[array_lower(p_config.key_cols, 1)];
 BEGIN
     CALL etl.stage_snapshot(p_config, p_columns, p_run_id, v_stage, p_target, v_rows);
@@ -266,6 +269,19 @@ BEGIN
      WHERE attrelid = format('pg_temp.%I', v_stage)::regclass AND attnum > 0
        AND attname::text <> ALL(p_config.key_cols);
 
+    IF p_config.direction = 'pg2oracle' THEN
+        -- После DELETE прежняя строка недоступна. Собираем её замену в порядке
+        -- foreign table из снимка и всех оставшихся полей цели, включая PK.
+        SELECT string_agg(CASE WHEN s.attnum IS NULL THEN format('t.%I', t.attname)
+                               ELSE format('s.%I', s.attname) END, ', ' ORDER BY t.attnum)
+          INTO v_replacement
+          FROM pg_attribute t LEFT JOIN pg_attribute s
+            ON s.attrelid = format('pg_temp.%I', v_stage)::regclass AND s.attname = t.attname
+         WHERE t.attrelid = p_config.target AND t.attnum > 0 AND NOT t.attisdropped;
+        v_replacement := format(', CASE WHEN t.%I IS NOT NULL THEN ROW(%s)::%s END AS replacement',
+                                v_first_key, v_replacement, p_target);
+    END IF;
+
     -- При совпадении по всему ключу ни одна его часть не может быть NULL.
     -- Составное значение отделяет поля потока от служебных полей набора изменений.
     p_changes := format('etl_changes_%s', p_run_id);
@@ -275,10 +291,11 @@ BEGIN
             SELECT ROW(s.*)::pg_temp.%I AS incoming,
                    CASE WHEN t.%I IS NULL THEN ARRAY[]::text[]
                         ELSE array_remove(ARRAY[%s]::text[], NULL) END AS changed,
-                   t.%I IS NULL AS is_new
+                   t.%I IS NULL AS is_new %s
             FROM pg_temp.%I s LEFT JOIN ONLY %s t USING (%s)
         ) d WHERE is_new OR cardinality(changed) > 0',
-        p_changes, v_stage, v_first_key, v_diff, v_first_key, v_stage, p_target, p_keys);
+        p_changes, v_stage, v_first_key, v_diff, v_first_key, v_replacement,
+        v_stage, p_target, p_keys);
     EXECUTE format('SELECT count(*) FILTER (WHERE is_new), count(*) FILTER (WHERE NOT is_new)
                     FROM pg_temp.%I', p_changes) INTO p_inserted, p_updated;
     IF p_inserted + p_updated > v_rows THEN
@@ -462,11 +479,15 @@ BEGIN
             CALL etl.replace_snapshot(v_config, v_columns, v_run_id, v_result.deleted, v_result.inserted);
             v_result.updated := 0;
             v_result.new_versions := 0;
-        WHEN (v_config.direction, v_config.profile, v_config.load_mode,
-              v_config.write_mode, v_config.delete_check_mode)
-             = ('oracle2pg', 'State-full', 'full', 'upsert', 'none') THEN
+        WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
+             AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
+                 = ('State-full', 'full', 'upsert', 'none') THEN
             CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
-            CALL etl.upsert_pg(v_config, v_columns, v_run_id, v_result.inserted, v_result.updated);
+            IF v_config.direction = 'oracle2pg' THEN
+                CALL etl.upsert_pg(v_config, v_columns, v_run_id, v_result.inserted, v_result.updated);
+            ELSE
+                CALL etl.upsert_oracle(v_config, v_columns, v_run_id, v_result.inserted, v_result.updated);
+            END IF;
             v_result.deleted := 0;
             v_result.new_versions := 0;
         ELSE

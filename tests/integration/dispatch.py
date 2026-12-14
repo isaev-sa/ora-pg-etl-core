@@ -13,8 +13,13 @@ def check_overrides():
         ("out", "State-replace", 2, "pg2oracle", "oracle2pg", "'out', 'full', 'none', 'pg2oracle'"),
         ("in_full", "State-full", 10000, "oracle2pg", "pg2oracle",
          "'in_full', 'full', 'none', 'oracle2pg'"),
+        ("out_case_full", "State-full", 0, "pg2oracle", "oracle2pg",
+         "p_id => 'out_case_full', p_direction => 'pg2oracle', p_load_mode => 'full', p_delete_check => 'none'"),
     ]:
-        setup = 'DELETE FROM :"app".state_dst;' if flow == "in_full" else ""
+        setup = {
+            "in_full": 'DELETE FROM :"app".state_dst;',
+            "out_case_full": 'DELETE FROM :"app".case_src;',
+        }.get(flow, "")
         result = pg(rf"""
             BEGIN;
             {setup}
@@ -44,7 +49,10 @@ def check_rejections():
     cases = [
         ("in", "oracle2pg", "State-incremental", "incremental", "upsert", "none", "full"),
         ("out", "pg2oracle", "State-full", "full", "upsert", "none", "incremental"),
-        ("out", "pg2oracle", "State-full", "full", "upsert", "none", None),
+        ("out", "pg2oracle", "State-incremental", "incremental", "upsert", "none", "full"),
+        ("out", "pg2oracle", "State-full", "full", "upsert", "by_hash", None),
+        ("out", "pg2oracle", "State-full", "full", "append_only", "none", None),
+        ("out", "invalid", "State-full", "full", "upsert", "none", None),
         ("in", "oracle2pg", "State-full", "full", "upsert", "none", "incremental"),
         ("in", "oracle2pg", "State-full", "full", "upsert", "by_hash", None),
         ("in", "oracle2pg", "State-incremental", "incremental", "upsert", "none", None),
