@@ -1,3 +1,9 @@
+-- PostgreSQL усекает длинные идентификаторы. Сравниваем фактические имена до DDL.
+SELECT :'rs'::name = :'ws'::name AS same_server \gset
+\if :same_server
+    DO $$ BEGIN RAISE EXCEPTION 'READ_SERVER и WRITE_SERVER должны различаться'; END $$;
+\endif
+
 -- Отдельная база метаданных Airflow, без прав на данные ETL.
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'af_user', :'af_pass')
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'af_user')
@@ -87,6 +93,33 @@ SELECT NOT EXISTS (SELECT FROM :"app".lab_seed WHERE id=1) AS seed \gset
 \endif
 
 RESET ROLE;
+-- IF NOT EXISTS не сверяет настройки сохранённого тома. Проверяем обе
+-- привязки от таблицы до пользователя Oracle, не выводя параметры с паролями.
+WITH expected(schema_name, tables, server_name, ora_user) AS (
+    VALUES (:'src', ARRAY['state_src','versions_src','history_src','event_src','catalog_src'],
+            :'rs', :'reader'),
+           (:'dst', ARRAY['state_dst','event_dst','catalog_dst'], :'ws', :'writer')
+)
+SELECT EXISTS (
+    SELECT FROM expected e CROSS JOIN LATERAL unnest(e.tables) AS t(table_name)
+    WHERE NOT EXISTS (
+        SELECT FROM pg_foreign_table f
+        JOIN pg_foreign_server s ON s.oid=f.ftserver
+        JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw
+        JOIN pg_user_mapping m ON m.umserver=s.oid
+        WHERE f.ftrelid=to_regclass(format('%I.%I', e.schema_name, t.table_name))
+          AND s.srvname=e.server_name AND w.fdwname='oracle_fdw'
+          AND format('dbserver=%s', :'dbserver')=ANY(s.srvoptions)
+          AND format('schema=%s', :'ora')=ANY(f.ftoptions)
+          AND format('table=%s', upper(t.table_name))=ANY(f.ftoptions)
+          AND m.umuser=format('%I', :'etl_owner')::regrole
+          AND format('user=%s', e.ora_user)=ANY(m.umoptions)
+    )
+) AS wrong_binding \gset
+\if :wrong_binding
+    DO $$ BEGIN RAISE EXCEPTION 'Проверьте серверы, таблицы и mappings oracle_fdw'; END $$;
+\endif
+
 INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode, delete_check_mode, load_cols)
 SELECT prefix || suffix, direction, format('%I.%I', source_schema, 'catalog' || suffix)::regclass,
        format('%I.catalog_dst', target_schema)::regclass, 'State-replace', 'full', 'replace', 'none', cols

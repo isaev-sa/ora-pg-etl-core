@@ -59,7 +59,15 @@ services:
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
       - ../etl/sql:/etl:ro
     healthcheck:
-      test: ["CMD-SHELL", "PGPASSWORD=$$RUNNER_PASS psql -h localhost -U $$ETL_RUNNER -d lab -Atc \"select 'etl.load(text,text,text,text)'::regprocedure\" | grep -q load"]
+      test:
+        - CMD-SHELL
+        - |
+          PGPASSWORD="$$RUNNER_PASS" psql -XqAt -h localhost -U "$$ETL_RUNNER" -d lab -v rs="$$READ_SERVER" -v ws="$$WRITE_SERVER" <<'SQL' | grep -qx t
+          SELECT 'etl.load(text,text,text,text)'::regprocedure IS NOT NULL
+             AND count(*) = 2
+          FROM pg_foreign_server
+          WHERE srvname IN (:'rs'::name, :'ws'::name);
+          SQL
       interval: 5s
       timeout: 4s
       retries: 30

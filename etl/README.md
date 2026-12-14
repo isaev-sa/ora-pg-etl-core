@@ -46,7 +46,10 @@ docker compose ps
 простые имена Oracle в верхнем регистре. Для PostgreSQL предусмотрены PG_ADMIN,
 ETL_OWNER, ETL_RUNNER, APP_OWNER, APP_SCHEMA, FILTER_SCHEMA, READ_SCHEMA, WRITE_SCHEMA,
 READ_SERVER и WRITE_SERVER. AF_USER и WEB_USER задают пользователей Airflow.
-Используйте разные роли и схемы. Смена имён на существующем томе потребует миграции.
+Используйте разные роли, схемы и имена серверов чтения и записи.
+При повторном init несовпадение привязок foreign tables и пользователей Oracle
+прерывает установку. Проверить отказы можно из `docker/` командой
+`python3 -u ../tests/integration/servers.py` (на XE добавьте `--xe`). Смена имён на существующем томе потребует миграции.
 
 ## Проверка и повторная инициализация
 
