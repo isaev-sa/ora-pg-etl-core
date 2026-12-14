@@ -1,7 +1,13 @@
 """Запуск из docker/ на выделенном контуре. Перезаписывает оба тестовых catalog_dst."""
 
+import argparse
+from hashlib import sha256
 import json
+from pathlib import Path
 import subprocess
+
+if not __debug__:
+    raise SystemExit("Проверки требуют Python без -O и PYTHONOPTIMIZE")
 
 
 def execute(service, *args, sql="", failure=False):
@@ -14,12 +20,15 @@ def execute(service, *args, sql="", failure=False):
     return (result.stdout + result.stderr if failure else result.stdout).strip()
 
 
-def pg(sql, failure=False):
-    return execute("postgres", "bash", "-ec", """
-        psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+PG_COMMAND = ["postgres", "bash", "-ec", """
+        PGTZ=UTC psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
           -v app="$APP_SCHEMA" -v runner="$ETL_RUNNER" -v owner="$ETL_OWNER" \
-          -v src="$READ_SCHEMA" -v dst="$WRITE_SCHEMA"
-    """, sql=sql, failure=failure)
+          -v src="$READ_SCHEMA" -v dst="$WRITE_SCHEMA" -v filt="$FILTER_SCHEMA"
+    """]
+
+
+def pg(sql, failure=False):
+    return execute(*PG_COMMAND, sql=sql, failure=failure)
 
 
 def oracle(sql):
@@ -49,8 +58,8 @@ def state(flow):
 def check_run(flow, expected, message=None):
     before = target(flow)
     last = int(pg("SELECT coalesce(max(run_id),0) FROM etl.run_log;"))
+    saved = state(flow)
     if message:
-        saved = state(flow)
         output = execute("airflow", "airflow", "tasks", "test", "--subdir",
                          "/opt/airflow/tests/failure_dag.py", "lab_rollback", flow,
                          "2025-01-01", failure=True)
@@ -76,7 +85,9 @@ def check_run(flow, expected, message=None):
         assert "INSERT INTO" in log["error"]
     else:
         assert log["status"] == "ok" and log["error"] is None
-        assert state(flow)["last_run_id"] == log["run_id"]
+        after = state(flow)
+        assert after["updated_at"] != saved["updated_at"]
+        assert after == {**saved, "last_run_id": log["run_id"], "updated_at": after["updated_at"]}
 
 
 def check_contract():
@@ -111,45 +122,164 @@ def check_contract():
     print("permissions, validation and fixtures OK")
 
 
-def main():
-    """Проверяет снимки, счётчики и повторный init. Ошибка любой проверки прерывает прогон."""
-    check_contract()
-    pg("""
-        DELETE FROM :"app".catalog_dst;
-        INSERT INTO :"app".catalog_dst VALUES (80,'old');
-        INSERT INTO etl.table_state(id,last_watermark,last_load_id)
-        VALUES ('in_bad','2025-01-01',7),('out_bad','2025-01-01',8)
-        ON CONFLICT DO NOTHING;
-    """)
-    oracle("delete from catalog_dst;\ninsert into catalog_dst values (90,'old');\ncommit;")
-    for flow, snapshot, error in [
-        ("in", [[11, "birch"], [12, None]], "positive_id"),
-        ("out", [[21, "pine"], [22, None]], "ORA-02290"),
+def verify_mounts(setup):
+    """Отклоняет контейнеры с файлами другой рабочей копии до изменения данных."""
+    root = Path(__file__).resolve().parents[2]
+    for service, local, remote, names in [
+        ("oracle", "docker/oracle/init", setup, ("01_lab.sh", "lab.sql.in")),
+        ("postgres", "docker/postgres/init", "/docker-entrypoint-initdb.d",
+         ("01_lab.sh", "sql/lab.sql")),
+        ("postgres", "etl/sql", "/etl",
+         ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql")),
+        ("airflow", "tests/integration", "/opt/airflow/tests", ("failure_dag.py",)),
     ]:
-        assert target(flow) == [[80 if flow == "in" else 90, "old"]]
-        check_run(flow, snapshot)
-        check_run(flow, snapshot)
-        check_run(flow + "_bad", snapshot, error)
-        check_run(flow + "_empty", [])
+        for name in names:
+            digest = sha256((root / local / name).read_bytes()).hexdigest()
+            mounted = execute(service, "sha256sum", f"{remote}/{name}").split()[0]
+            if digest != mounted:
+                raise AssertionError(f"{service}: отличается {remote}/{name}")
 
+
+def initialize(setup):
+    """Повторяет установку с проверенных монтируемых каталогов обеих СУБД."""
+    execute("oracle", "bash", f"{setup}/01_lab.sh")
+    execute("postgres", "bash", "/docker-entrypoint-initdb.d/01_lab.sh")
+
+
+def prepare(xe):
+    """Проверяет версию СУБД и применяет текущий SQL даже на сохранённом томе."""
+    version = oracle("select version_full from product_component_version "
+                     "where product like 'Oracle Database%';")
+    major = "21" if xe else "19"
+    if not version.startswith(major + "."):
+        raise AssertionError(f"Ожидается Oracle {major}, получено {version!r}")
+    print("Oracle", version)
+    setup = "/container-entrypoint-initdb.d" if xe else "/opt/oracle/scripts/setup"
+    verify_mounts(setup)
+    initialize(setup)
+    check_contract()
+    return setup
+
+
+def seed(flow):
+    """Готовит непустой приёмник и известное состояние каждого опыта."""
+    incoming = flow.startswith("in")
+    key = 80 if incoming else 90
+    rows = [[key, "old"]]
+    if "_" in flow:
+        rows.append([key + 1, None])
+    if incoming:
+        pg(f"""
+            BEGIN;
+            DELETE FROM ONLY :"app".catalog_dst;
+            INSERT INTO :"app".catalog_dst VALUES (80,'old');
+            INSERT INTO :"app".catalog_dst SELECT 81,NULL WHERE {len(rows)}=2;
+            COMMIT;
+        """)
+    else:
+        oracle(f"""
+            delete from catalog_dst;
+            insert into catalog_dst values (90,'old');
+            insert into catalog_dst select 91,null from dual where {len(rows)}=2;
+            commit;
+        """)
+    assert target(flow) == rows
+    load_id = 7 if incoming else 8
+    pg(f"""
+        INSERT INTO etl.table_state(id,last_watermark,last_load_id,last_run_id,updated_at)
+        VALUES ('{flow}','2025-01-01',{load_id},-1,'2025-01-02 00:00:00+00')
+        ON CONFLICT (id) DO UPDATE SET
+            last_watermark=excluded.last_watermark, last_load_id=excluded.last_load_id,
+            last_run_id=excluded.last_run_id, updated_at=excluded.updated_at;
+    """)
+    assert state(flow) == {
+        "id": flow, "last_watermark": "2025-01-01T00:00:00", "last_load_id": load_id,
+        "last_run_id": -1, "updated_at": "2025-01-02T00:00:00+00:00",
+    }
+    return rows
+
+
+def exercise(flow):
+    """Изолирует ошибку и пустой снимок. Только повтор использует прежний результат."""
+    rows = seed(flow)
+    if flow.endswith("_empty"):
+        check_run(flow, [])
+    elif flow.endswith("_bad"):
+        check_run(flow, rows, "positive_id" if flow == "in_bad" else "ORA-02290")
+    else:
+        snapshot = [[11, "birch"], [12, None]] if flow == "in" else [[21, "pine"], [22, None]]
+        check_run(flow, snapshot)
+        check_run(flow, snapshot)
+
+
+def check_columns():
+    """Для одинаковых объектов различает явный список и пересечение без loaded_at."""
+    for columns, label in [("ARRAY['id']", None), ("NULL", "birch")]:
+        result = pg(f"""
+            BEGIN;
+            CREATE TEMP TABLE fields(id int, label text, loaded_at text DEFAULT 'auto');
+            GRANT SELECT,INSERT,DELETE ON fields TO :"owner";
+            SET LOCAL ROLE :"owner";
+            CREATE VIEW :"filt".fields AS
+                SELECT id,label,'manual'::text AS loaded_at FROM :"src".catalog_src WHERE variant=1;
+            UPDATE etl.table_config SET load_cols={columns},target='pg_temp.fields'::regclass,
+                source=format('%I.fields', :'filt')::regclass WHERE id='in';
+            SET LOCAL ROLE :"runner"; CALL etl.load('in'); RESET ROLE;
+            SELECT json_build_array(id,label,loaded_at) FROM pg_temp.fields ORDER BY id;
+            ROLLBACK;
+        """)
+        assert [json.loads(row) for row in result.splitlines()] == [
+            [11, label, "auto"], [12, None, "auto"],
+        ], result
+    print("column selection OK")
+
+
+def check_init(setup):
+    """Сравнивает обе цели, источники, все четыре таблицы метаданных и журнал."""
     metadata = """
         SELECT row_to_json(c) FROM etl.table_config c ORDER BY id;
         SELECT row_to_json(s) FROM etl.table_state s ORDER BY id;
+        SELECT row_to_json(h) FROM etl.row_state h ORDER BY id,row_hash;
         SELECT row_to_json(r) FROM etl.run_log r ORDER BY run_id;
         SELECT row_to_json(a) FROM :"app".catalog a ORDER BY id;
         SET ROLE :"owner";
         SELECT row_to_json(a) FROM :"src".catalog_src a ORDER BY id;
     """
     before = pg(metadata)
-    execute("oracle", "bash", "-ec", """
-        for path in /opt/oracle/scripts/setup /container-entrypoint-initdb.d; do
-            if test -f "$path/01_lab.sh"; then exec bash "$path/01_lab.sh"; fi
-        done
-        exit 1
+    rows = {flow: target(flow) for flow in ("in", "out")}
+    initialize(setup)
+    assert before == pg(metadata), "init изменил метаданные или источник"
+    for flow, expected in rows.items():
+        assert target(flow) == expected, f"init изменил приёмник {flow}"
+    print("repeat init OK", rows)
+
+
+def main():
+    """Проверяет снимки, счётчики и повторный init. Любая ошибка прерывает прогон."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--xe", action="store_true", help="дополнительный прогон на XE 21c")
+    setup = prepare(parser.parse_args().xe)
+    check_columns()
+    # После принудительной остановки предыдущий finally мог не выполниться.
+    cleanup = """DELETE FROM :"app".catalog
+                 WHERE id=23 AND label='marker' AND private_note='cr_init';"""
+    pg(cleanup)
+    for flow in ("in", "out"):
+        exercise(flow)
+    pg("""
+        INSERT INTO etl.row_state VALUES ('cr_init','marker',5,7)
+        ON CONFLICT (id,row_hash) DO UPDATE SET first_seen_load=5,last_seen_load=7;
     """)
-    execute("postgres", "bash", "/docker-entrypoint-initdb.d/01_lab.sh")
-    assert before == pg(metadata) and target("in") == target("out") == []
-    print("repeat init OK")
+    assert pg("SELECT * FROM etl.row_state WHERE id='cr_init' AND row_hash='marker';") == "cr_init|marker|5|7"
+    # Отличаем сохранение источника от повторной загрузки исходной фикстуры.
+    pg("""INSERT INTO :"app".catalog VALUES (23,'marker','cr_init');""")
+    try:
+        check_init(setup)
+    finally:
+        pg(cleanup)
+    for flow in ("in_bad", "out_bad", "in_empty", "out_empty"):
+        exercise(flow)
+    check_init(setup)
 
 
 if __name__ == "__main__":
