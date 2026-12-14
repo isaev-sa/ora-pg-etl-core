@@ -95,8 +95,8 @@ BEGIN
 END;
 $$;
 
--- Один путь замены для обоих направлений. Уникальное имя позволяет несколько CALL
--- в транзакции. Не переиспользуем временную таблицу вызывающего пользователя.
+-- Один путь замены для обоих направлений. Никогда не переиспользуем
+-- временную таблицу вызывающей роли.
 CREATE OR REPLACE PROCEDURE etl.replace_snapshot(
     p_config etl.table_config, p_columns text, p_run_id bigint,
     OUT p_deleted bigint, OUT p_inserted bigint
@@ -190,6 +190,17 @@ DECLARE
     v_deleted bigint;
     v_inserted bigint;
 BEGIN
+    -- Только в READ COMMITTED оператор после ожидания получит свежий снимок.
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Поток %: требуется READ COMMITTED', p_id;
+    END IF;
+    -- Наши блокировки живут до завершения транзакции. Повторный CALL мог бы
+    -- использовать снимок Oracle, открытый для другого приёмника.
+    IF EXISTS (SELECT FROM pg_locks WHERE pid = pg_backend_pid() AND granted
+               AND locktype = 'advisory' AND classid = 4543564 AND objsubid = 2) THEN
+        RAISE EXCEPTION 'Поток %: только одна загрузка в транзакции', p_id USING ERRCODE = '25001';
+    END IF;
+
     SELECT * INTO v_config FROM etl.table_config WHERE id = p_id;
     IF NOT FOUND OR NOT v_config.enabled THEN
         RAISE EXCEPTION 'Поток % не найден или отключён', p_id;
@@ -211,6 +222,10 @@ BEGIN
 
     -- Первый ключ резервирует пространство ETL, второй содержит OID общей таблицы.
     PERFORM pg_advisory_xact_lock(4543564, v_config.target::oid::int);
+    -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
+    -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
+    -- отказ расширения при незавершённой записи в Oracle.
+    PERFORM public.oracle_close_connections();
     PERFORM etl.lock_relation(v_config.target, true);
     PERFORM etl.lock_relation(v_config.source, false);
     PERFORM etl.validate_relations(v_config);

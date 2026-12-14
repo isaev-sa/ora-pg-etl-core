@@ -25,6 +25,8 @@ FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
 WHERE d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
   AND e.extname = 'oracle_fdw' AND d.deptype = 'e'
 \gexec
+-- Только владелец загрузки может сбросить снимок oracle_fdw своего сеанса.
+GRANT EXECUTE ON FUNCTION public.oracle_close_connections() TO :"etl_owner";
 CREATE SERVER IF NOT EXISTS :"rs" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
 CREATE SERVER IF NOT EXISTS :"ws" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
 GRANT USAGE ON FOREIGN SERVER :"rs", :"ws" TO :"etl_owner";
