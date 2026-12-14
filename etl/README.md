@@ -1,7 +1,8 @@
-# Ядро ETL · State-replace и диспетчер Р5.1
+# Ядро ETL · State-replace и тестовые фикстуры Р5.2
 
 Реализован `State-replace` в двух направлениях. [Чек-лист](../docs/implementation-plan.md)
-и протоколы [первого этапа](../tests/acceptance/stage1.md) и [Р5.1](../tests/acceptance/dispatch.md)
+и протоколы [первого этапа](../tests/acceptance/stage1.md), [диспетчера](../tests/acceptance/dispatch.md)
+и [фикстур State и Event](../tests/acceptance/fixtures.md)
 описывают результаты проверки на Oracle XE.
 
 ## Запуск
@@ -56,7 +57,7 @@ READ_SERVER и WRITE_SERVER. AF_USER и WEB_USER задают пользоват
 
 Из каталога `docker/` на выделенном тестовом контуре выполните команду ниже.
 Нужен Python без оптимизации, дополнительные пакеты на хосте не требуются.
-До первого вызова тест проверяет версию Oracle, сверяет SHA-256 смонтированных файлов
+До первого вызова тест проверяет версии Oracle и PostgreSQL, сверяет SHA-256 смонтированных файлов
 с рабочей копией и применяет оба init. Тест перезаписывает
 оба демонстрационных `catalog_dst` и оставляет их пустыми. Он сверяет полный набор
 после каждого вызова, запускает две ожидаемо падающие задачи через `airflow tasks test`,
@@ -157,3 +158,51 @@ SQL фильтра проверяет администратор при наст
 перед каждой попыткой. Оба init повторяются при заполненных и при пустых целях.
 Из корня репозитория без Docker можно проверить сам тест командой
 `python3 -m unittest discover -s tests/unit -v`.
+
+## Фикстуры State и Event · Р5.2
+
+Выполняйте команды в каталоге `docker/` на отдельном стенде после старта трёх
+сервисов. В примере используется XE. Для 19c уберите `--xe`. Не запускайте другие
+тесты параллельно на тех же томах.
+
+```bash
+python3 -u ../tests/integration/servers.py --xe
+python3 -u ../tests/integration/fixtures.py --xe
+```
+
+`servers.py` временно меняет привязку, порядок колонок и часть ключа FDW,
+проверяет отказ init и восстанавливает определения. Затем сверяет колонки,
+ключи и выдачи прав с каталогами Oracle через SQL*Plus.
+
+**`fixtures.py` перезаписывает обе `case_src` и по три цели в каждой БД**
+(`state_dst`, `keyed_dst`, `event_dst`). После успеха они пусты. Временные маркеры
+в метаданных удаляются, лаг `out_case` возвращается к пяти минутам.
+Администратор стенда меняет источник Oracle и очищает локальные цели.
+Для блокировки `SHARE ROW EXCLUSIVE` владельцу ядра на локальной `event_dst`
+даны `INSERT` и [`MAINTAIN` в PostgreSQL 17](https://www.postgresql.org/docs/17/sql-lock.html).
+Вставку и захват блокировки тест выполняет от владельца ядра.
+
+Новые конфигурации отключены. Префикс `in_` задаёт Oracle → PostgreSQL,
+`out_` задаёт PostgreSQL → Oracle. Через `etl.load` по-прежнему доступен только
+`State-replace`.
+
+| Суффикс | Профиль | Источник | Цель |
+|---|---|---|---|
+| `state` | State-incremental | `active_state` в Oracle → PG, `state_src` в PG → Oracle | `state_dst` |
+| `full` | State-full | `state_src` | `state_dst` |
+| `versions` | State-incremental | `versions_src` | `state_dst` |
+| `case`, `peer` | State-incremental | `case_src` | одна `keyed_dst` на направление |
+| `case_full` | State-full | `case_src` | `keyed_dst` |
+| `event` | Event-append | `event_src` | `event_dst` |
+
+В [fixtures.py](../tests/integration/fixtures.py) функция `seed_case(name)`
+устанавливает в обеих БД один набор из `CASES`. Для поздних строк сначала
+вызовите `seed_case("anchor")`, затем `seed_case("late", append=True)`.
+Каждая БД фиксирует изменения отдельно. Оба `state_src` сохраняют 10 000 строк.
+
+В `keyed_dst` за уникальность логического ключа отвечает `UNIQUE (region_id, id)`.
+При записи через FDW опция `key` привязана к физическому PK Oracle
+`(batch_no, record_no)`. Для новой строки Oracle задаёт пакет 7, генерирует номер,
+подставляет `note='auto'` и `priority=17`. Чтобы сохранить значения при последующей
+замене изменённой строки через DELETE и INSERT, нужно прочитать эти четыре поля
+до удаления и передать их явно. Тест проверяет это отдельными операциями FDW.

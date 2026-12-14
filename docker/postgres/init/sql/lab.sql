@@ -44,6 +44,8 @@ CREATE FOREIGN TABLE IF NOT EXISTS :"src".state_src (id int, label text, changed
     SERVER :"rs" OPTIONS (schema :'ora', table 'STATE_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".versions_src (id int, label text, changed_at timestamp)
     SERVER :"rs" OPTIONS (schema :'ora', table 'VERSIONS_SRC');
+CREATE FOREIGN TABLE IF NOT EXISTS :"src".case_src (region_id int, id int, label text, changed_at timestamp)
+    SERVER :"rs" OPTIONS (schema :'ora', table 'CASE_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".history_src (label text)
     SERVER :"rs" OPTIONS (schema :'ora', table 'HISTORY_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".event_src (label text, changed_at timestamp)
@@ -53,6 +55,10 @@ CREATE FOREIGN TABLE IF NOT EXISTS :"src".catalog_src (id int, label text, varia
 CREATE FOREIGN TABLE IF NOT EXISTS :"dst".state_dst (
     id int OPTIONS (key 'true'), label text, changed_at timestamp
 ) SERVER :"ws" OPTIONS (schema :'ora', table 'STATE_DST');
+CREATE FOREIGN TABLE IF NOT EXISTS :"dst".keyed_dst (
+    batch_no int OPTIONS (key 'true'), record_no int OPTIONS (key 'true'),
+    region_id int, id int, label text, changed_at timestamp, note text, priority int
+) SERVER :"ws" OPTIONS (schema :'ora', table 'KEYED_DST');
 CREATE FOREIGN TABLE IF NOT EXISTS :"dst".event_dst (label text, changed_at timestamp)
     SERVER :"ws" OPTIONS (schema :'ora', table 'EVENT_DST');
 CREATE FOREIGN TABLE IF NOT EXISTS :"dst".catalog_dst (id int OPTIONS (key 'true'), label text)
@@ -70,11 +76,21 @@ CREATE TABLE IF NOT EXISTS :"app".catalog_empty (LIKE :"app".catalog INCLUDING A
 CREATE TABLE IF NOT EXISTS :"app".catalog_bad (LIKE :"app".catalog INCLUDING ALL);
 CREATE TABLE IF NOT EXISTS :"app".state_src (id int PRIMARY KEY, label text, changed_at timestamp);
 CREATE TABLE IF NOT EXISTS :"app".versions_src (LIKE :"app".state_src);
+CREATE TABLE IF NOT EXISTS :"app".case_src (region_id int, id int, label text, changed_at timestamp);
 CREATE TABLE IF NOT EXISTS :"app".event_src (label text, changed_at timestamp);
+CREATE TABLE IF NOT EXISTS :"app".state_dst (id int PRIMARY KEY, label text, changed_at timestamp);
+CREATE TABLE IF NOT EXISTS :"app".keyed_dst (
+    region_id int NOT NULL, id int NOT NULL CHECK (id > 0), label text, changed_at timestamp,
+    note text DEFAULT 'auto', priority int DEFAULT 17, UNIQUE (region_id, id)
+);
+CREATE TABLE IF NOT EXISTS :"app".event_dst (label text, changed_at timestamp);
 GRANT USAGE ON SCHEMA :"app" TO :"etl_owner";
 GRANT SELECT, INSERT, DELETE ON :"app".catalog_dst TO :"etl_owner";
+GRANT SELECT, INSERT, UPDATE ON :"app".state_dst, :"app".keyed_dst TO :"etl_owner";
+-- В PG 17 INSERT недостаточно для SHARE ROW EXCLUSIVE в etl.lock_relation.
+GRANT INSERT, MAINTAIN ON :"app".event_dst TO :"etl_owner";
 GRANT SELECT ON :"app".catalog, :"app".catalog_empty, :"app".catalog_bad,
-    :"app".state_src, :"app".versions_src, :"app".event_src TO :"etl_owner";
+    :"app".state_src, :"app".versions_src, :"app".case_src, :"app".event_src TO :"etl_owner";
 
 -- Повторный init не восстанавливает удалённые строки.
 CREATE TABLE IF NOT EXISTS :"app".lab_seed (id int PRIMARY KEY);
@@ -95,23 +111,38 @@ SELECT NOT EXISTS (SELECT FROM :"app".lab_seed WHERE id=1) AS seed \gset
 RESET ROLE;
 -- IF NOT EXISTS не сверяет настройки сохранённого тома. Проверяем обе
 -- привязки от таблицы до пользователя Oracle, не выводя параметры с паролями.
-WITH expected(schema_name, tables, server_name, ora_user) AS (
-    VALUES (:'src', ARRAY['state_src','versions_src','history_src','event_src','catalog_src'],
-            :'rs', :'reader'),
-           (:'dst', ARRAY['state_dst','event_dst','catalog_dst'], :'ws', :'writer')
+-- oracle_fdw связывает колонки по позиции. Звёздочкой помечены поля
+-- физического ключа для DELETE, независимо от логического key_cols.
+WITH expected(schema_name, table_name, server_name, ora_user, columns) AS (
+    VALUES (:'src', 'state_src', :'rs', :'reader', 'id,label,changed_at'),
+           (:'src', 'versions_src', :'rs', :'reader', 'id,label,changed_at'),
+           (:'src', 'case_src', :'rs', :'reader', 'region_id,id,label,changed_at'),
+           (:'src', 'history_src', :'rs', :'reader', 'label'),
+           (:'src', 'event_src', :'rs', :'reader', 'label,changed_at'),
+           (:'src', 'catalog_src', :'rs', :'reader', 'id,label,variant'),
+           (:'dst', 'state_dst', :'ws', :'writer', 'id*,label,changed_at'),
+           (:'dst', 'keyed_dst', :'ws', :'writer',
+            'batch_no*,record_no*,region_id,id,label,changed_at,note,priority'),
+           (:'dst', 'event_dst', :'ws', :'writer', 'label,changed_at'),
+           (:'dst', 'catalog_dst', :'ws', :'writer', 'id*,label')
 )
 SELECT EXISTS (
-    SELECT FROM expected e CROSS JOIN LATERAL unnest(e.tables) AS t(table_name)
+    SELECT FROM expected e
     WHERE NOT EXISTS (
         SELECT FROM pg_foreign_table f
         JOIN pg_foreign_server s ON s.oid=f.ftserver
         JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw
         JOIN pg_user_mapping m ON m.umserver=s.oid
-        WHERE f.ftrelid=to_regclass(format('%I.%I', e.schema_name, t.table_name))
+        WHERE f.ftrelid=to_regclass(format('%I.%I', e.schema_name, e.table_name))
           AND s.srvname=e.server_name AND w.fdwname='oracle_fdw'
           AND format('dbserver=%s', :'dbserver')=ANY(s.srvoptions)
           AND format('schema=%s', :'ora')=ANY(f.ftoptions)
-          AND format('table=%s', upper(t.table_name))=ANY(f.ftoptions)
+          AND format('table=%s', upper(e.table_name))=ANY(f.ftoptions)
+          AND e.columns = (
+              SELECT string_agg(a.attname || CASE WHEN 'key=true'=ANY(a.attfdwoptions)
+                                                  THEN '*' ELSE '' END, ',' ORDER BY a.attnum)
+              FROM pg_attribute a WHERE a.attrelid=f.ftrelid AND a.attnum>0
+          )
           AND m.umuser=format('%I', :'etl_owner')::regrole
           AND format('user=%s', e.ora_user)=ANY(m.umoptions)
     )
@@ -126,5 +157,33 @@ SELECT prefix || suffix, direction, format('%I.%I', source_schema, 'catalog' || 
 FROM (VALUES ('in', 'oracle2pg', :'filt', :'app', NULL::text[]),
              ('out', 'pg2oracle', :'app', :'dst', ARRAY['label','id'])) AS f(prefix, direction, source_schema, target_schema, cols)
 CROSS JOIN (VALUES (''), ('_empty'), ('_bad')) AS variants(suffix)
+ON CONFLICT (id) DO NOTHING;
+
+-- До реализации профилей эти заготовки отключены. У пары конкурентных
+-- опытов разные id и один OID приёмника. Полный upsert имеет свой профиль.
+INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode,
+                              delete_check_mode, key_cols, watermark_col, load_cols, enabled)
+SELECT prefix || '_' || scenario, direction,
+       CASE WHEN scenario='state' AND direction='oracle2pg'
+            THEN format('%I.active_state', :'filt')::regclass
+            ELSE format('%I.%I', source_schema, src_table)::regclass END,
+       format('%I.%I', target_schema, dst_table)::regclass, profile,
+       CASE WHEN profile='State-full' THEN 'full' ELSE 'incremental' END,
+       CASE WHEN profile='Event-append' THEN 'append_only' ELSE 'upsert' END, 'none',
+       CASE dst_table WHEN 'state_dst' THEN ARRAY['id']
+                      WHEN 'keyed_dst' THEN ARRAY['region_id','id'] END,
+       CASE WHEN profile<>'State-full' THEN 'changed_at' END,
+       CASE WHEN dst_table='keyed_dst' THEN ARRAY['label','region_id','id','changed_at'] END, false
+FROM (VALUES ('in', 'oracle2pg', :'src', :'app'),
+             ('out', 'pg2oracle', :'app', :'dst')) AS f(prefix, direction, source_schema, target_schema)
+CROSS JOIN (VALUES
+    ('state', 'state_src', 'state_dst', 'State-incremental'),
+    ('full', 'state_src', 'state_dst', 'State-full'),
+    ('versions', 'versions_src', 'state_dst', 'State-incremental'),
+    ('case', 'case_src', 'keyed_dst', 'State-incremental'),
+    ('peer', 'case_src', 'keyed_dst', 'State-incremental'),
+    ('case_full', 'case_src', 'keyed_dst', 'State-full'),
+    ('event', 'event_src', 'event_dst', 'Event-append')
+) AS cases(scenario, src_table, dst_table, profile)
 ON CONFLICT (id) DO NOTHING;
 COMMIT;

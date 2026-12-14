@@ -9,44 +9,65 @@ from unittest.mock import patch
 
 INTEGRATION = Path(__file__).resolve().parents[1] / "integration"
 sys.path.insert(0, str(INTEGRATION))
+import fixtures
+import lab
 import replace
 
 
 class Preflight(unittest.TestCase):
     def test_optimized_python_stops_before_docker(self):
-        for flags, optimize in [(["-O"], ""), ([], "1")]:
+        for script, flags, optimize in [
+            ("replace.py", ["-O"], ""), ("replace.py", [], "1"),
+            ("fixtures.py", ["-O"], ""), ("fixtures.py", [], "1"),
+        ]:
             result = subprocess.run(
-                [sys.executable, *flags, str(INTEGRATION / "replace.py")],
+                [sys.executable, *flags, str(INTEGRATION / script)],
                 env={**os.environ, "PATH": "", "PYTHONOPTIMIZE": optimize},
                 text=True, capture_output=True,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("PYTHONOPTIMIZE", result.stderr)
 
-    def test_wrong_oracle_before_init(self):
-        with patch.object(replace, "oracle", return_value="21.3.0.0.0"), \
-             patch.object(replace, "execute") as execute:
-            with self.assertRaisesRegex(AssertionError, "19"):
-                replace.prepare(xe=False)
-            execute.assert_not_called()
+    def test_wrong_version_before_init(self):
+        for oracle, postgres, xe, reason in [
+            ("21.3.0.0.0", "170005", False, "Oracle 19"),
+            ("19.3.0.0.0", "170005", True, "Oracle 21"),
+            ("21.3.0.0.0", "170004", True, "PostgreSQL 17.5"),
+        ]:
+            with self.subTest(reason=reason), patch.object(lab, "oracle", return_value=oracle), \
+                 patch.object(lab, "pg", return_value=postgres), patch.object(lab, "execute") as execute:
+                with self.assertRaisesRegex(AssertionError, reason):
+                    lab.prepare(xe)
+                execute.assert_not_called()
 
     def test_first_call_uses_reinstalled_sql(self):
         events = []
-        with patch.object(replace, "oracle", return_value="19.3.0.0.0"), \
-             patch.object(replace, "verify_mounts"), \
-             patch.object(replace, "execute", side_effect=lambda service, *a: events.append(service)), \
-             patch.object(replace, "check_contract", side_effect=RuntimeError("broken SQL")):
+        with patch.object(lab, "oracle", return_value="19.3.0.0.0"), \
+             patch.object(lab, "pg", side_effect=["170005", RuntimeError("broken SQL")]), \
+             patch.object(lab, "verify_mounts"), \
+             patch.object(lab, "execute", side_effect=lambda service, *a: events.append(service)):
             with self.assertRaisesRegex(RuntimeError, "broken SQL"):
-                replace.prepare(xe=False)
+                lab.prepare(xe=False)
         self.assertEqual(events, ["oracle", "postgres"])
 
-    def test_wrong_mount(self):
-        with patch.object(replace, "execute", return_value="stale SQL"):
+    def test_wrong_mount_before_init(self):
+        with patch.object(lab, "oracle", return_value="21.3.0.0.0"), \
+             patch.object(lab, "pg", return_value="170005"), \
+             patch.object(lab, "execute", return_value="stale SQL"), patch.object(lab, "initialize") as init:
             with self.assertRaisesRegex(AssertionError, "01_lab.sh"):
-                replace.verify_mounts("/opt/oracle/scripts/setup")
+                lab.prepare(xe=True)
+            init.assert_not_called()
 
 
 class RepeatInit(unittest.TestCase):
+    def test_missing_event_before_init_is_detected(self):
+        row = '["repeat","2025-01-02 00:00:00.000000"]\n'
+        for db, local, remote in [("PostgreSQL", row, row * 2), ("Oracle", row * 2, row)]:
+            with self.subTest(db=db), patch.object(fixtures, "pg", return_value=local), \
+                 patch.object(fixtures, "oracle", return_value=remote):
+                with self.assertRaisesRegex(AssertionError, db):
+                    fixtures.check_events()
+
     def test_lost_data_is_detected(self):
         for damaged in ("row_state", "in", "out"):
             with self.subTest(damaged=damaged):
@@ -63,3 +84,27 @@ class RepeatInit(unittest.TestCase):
                      patch.object(replace, "pg", read), patch.object(replace, "target", data.get):
                     with self.assertRaisesRegex(AssertionError, "init"):
                         replace.check_init("setup")
+
+    def test_fixture_loss_is_detected(self):
+        for damaged in ("etl.row_state", "etl.run_log", "etl.table_state", "etl.table_config",
+                        ':"src".case_src', ':"app".state_src', ':"dst".keyed_dst', ':"app".event_dst'):
+            with self.subTest(damaged=damaged):
+                data = {damaged: '[{"label":null},{"label":null}]'}
+
+                def read(sql):
+                    self.assertIn("FROM " + damaged + " t;", sql)
+                    return damaged + "|" + data[damaged]
+
+                def initialize(setup):
+                    data[damaged] = '[{"label":null}]'
+
+                with patch.object(fixtures, "pg", read), patch.object(fixtures, "initialize", initialize):
+                    with self.assertRaisesRegex(AssertionError, "init изменил"):
+                        fixtures.check_init("setup", filled=True)
+
+    def test_empty_target_reseed_is_detected(self):
+        key = ':"dst".state_dst'
+        with patch.object(fixtures, "initialize"), \
+             patch.object(fixtures, "snapshot", side_effect=[{key: "[]"}, {key: "[{}]"}]):
+            with self.assertRaisesRegex(AssertionError, "init изменил"):
+                fixtures.check_init("setup", filled=False)

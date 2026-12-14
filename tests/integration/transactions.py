@@ -3,15 +3,16 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 
+from lab import last_run_id, oracle, pg, prepare, state
 from relations import rejected, session, wait_for_lock
-from replace import oracle, pg, prepare, state, target
+from replace import target
 
 
 def concurrent():
     """Второй id видит строки первого после ожидания на пустой общей цели."""
     pg('DELETE FROM ONLY :"app".catalog_dst;')
     assert target("in") == []
-    last = int(pg("SELECT coalesce(max(run_id),0) FROM etl.run_log;"))
+    last = last_run_id()
     oid = pg("SELECT target::oid FROM etl.table_config WHERE id='in';")
     with ThreadPoolExecutor() as pool, session() as first:
         first("""SET ROLE :"runner"; CALL etl.load('in');""")
@@ -30,10 +31,30 @@ def concurrent():
 
 
 def second_call():
+    """Проверяет откат на непустой state_dst, сохраняя данные соседнего опыта."""
+    query = "select json_array(id,label,changed_at null on null) from state_dst order by id;"
+    before = oracle(query)
+    if not before:
+        oracle("""
+            insert into state_dst values (52,'rollback',timestamp '2025-01-01 00:00:52');
+            commit;
+        """)
+    try:
+        saved = oracle(query)
+        assert saved
+        reject_second_call()
+        assert oracle(query) == saved, "не откатился DELETE из state_dst"
+    finally:
+        if not before:
+            oracle("delete from state_dst where id=52 and label='rollback';\ncommit;")
+    assert oracle(query) == before
+
+
+def reject_second_call():
     """A использует другую цель того же Oracle-сервера до фиксации B."""
     oracle("delete from catalog_dst;\ncommit;")
     assert target("out") == []
-    last = int(pg("SELECT coalesce(max(run_id),0) FROM etl.run_log;"))
+    last = last_run_id()
     saved = pg("SELECT * FROM etl.table_state WHERE id IN ('out_empty','cr_other') ORDER BY id;")
     with session() as first:
         first("""
@@ -43,6 +64,17 @@ def second_call():
                    profile,load_mode,write_mode,delete_check_mode
             FROM etl.table_config WHERE id='out_empty';
             SET LOCAL ROLE :"runner"; CALL etl.load('cr_other');
+            SET LOCAL ROLE :"owner";
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT FROM etl.run_log r JOIN etl.table_state s USING (id)
+                               WHERE id='cr_other' AND r.run_id=s.last_run_id AND status='ok'
+                                 AND deleted>0 AND inserted=0) THEN
+                    RAISE EXCEPTION 'Не проверен откат удаления из state_dst';
+                END IF;
+            END;
+            $$;
+            SET LOCAL ROLE :"runner";
         """)
         pg("""SET ROLE :"runner"; CALL etl.load('out');""")
         first("""
@@ -68,7 +100,7 @@ def previous_read():
     """Старый снимок Oracle после ROLLBACK TO не должен скрыть новые строки."""
     oracle("delete from catalog_dst;\ncommit;")
     assert target("out") == []
-    last = int(pg("SELECT coalesce(max(run_id),0) FROM etl.run_log;"))
+    last = last_run_id()
     with session() as first:
         first("""
             SAVEPOINT prior;

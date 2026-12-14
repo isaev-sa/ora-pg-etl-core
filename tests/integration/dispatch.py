@@ -2,7 +2,7 @@
 
 import argparse
 
-from replace import pg, prepare
+from lab import pg, prepare
 
 
 def check_overrides():
