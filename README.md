@@ -25,6 +25,7 @@ PostgreSQL-приёмников с профилем upsert.
 В Р5.8 [State-incremental](tests/acceptance/incremental.md) выбирает свежую версию
 каждого ключа в дельте и применяет upsert в PostgreSQL или Oracle. Разные данные
 на одной максимальной метке ключа прерывают загрузку до записи в приёмник.
+В Р5.9 на XE проверены [конкурентные загрузки, откаты и счётчики](tests/acceptance/transactions.md).
 История, retention, YAML и DAG factory
 относятся к следующим этапам [плана](docs/implementation-plan.md).
 

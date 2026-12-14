@@ -5,9 +5,9 @@ from collections import Counter
 import json
 import re
 
-from delta import nodes
-from fixtures import CASES, seed_case
-from lab import PG_COMMAND, check_log, execute, last_run_id, oracle, pg, prepare, state
+from fixtures import CASES, oracle_audit, seed_case
+from lab import check_log, last_run_id, oracle, pg, prepare, state
+from load_trace import TRACE, source_scan, traced_pg
 
 
 FLOWS = {
@@ -87,12 +87,7 @@ def success(flow, expected, added, watermark, options):
             FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.observe();
         CREATE TRIGGER writes AFTER INSERT OR UPDATE OR DELETE ON {table}
             FOR EACH ROW EXECUTE FUNCTION pg_temp.observe();
-        LOAD 'auto_explain';
-        SET LOCAL auto_explain.log_level=notice;
-        SET LOCAL auto_explain.log_analyze=on;
-        SET LOCAL auto_explain.log_nested_statements=on;
-        SET LOCAL auto_explain.log_format=json;
-        SET LOCAL auto_explain.log_min_duration=0;
+        {TRACE}
     """
     cleanup = f"""
         SET LOCAL auto_explain.log_min_duration=-1;
@@ -100,25 +95,19 @@ def success(flow, expected, added, watermark, options):
         DROP TRIGGER operations ON {table};
     """
     last, before = last_run_id(), state(flow)
-    trace = execute(*PG_COMMAND[:-1], "exec 2>&1\n" + PG_COMMAND[-1], sql=attempt(flow, setup, cleanup))
+    _, trace = traced_pg(attempt(flow, setup, cleanup))
     writes = re.findall(r"NOTICE:  event (\w+ \w+)", trace)
     assert writes == (["ROW INSERT"] * len(added) + ["STATEMENT INSERT"] if added else []), writes
-    plans = [json.JSONDecoder().raw_decode(trace, m.end())[0]
-             for m in re.finditer(r"duration: [\d.]+ ms  plan:\n", trace)]
-    scans = [n for plan in plans for n in nodes(plan["Plan"])
-             if n.get("Relation Name") in ("case_src", "event_dst") and "Scan" in n["Node Type"]
-             and n.get("Actual Loops", 0)]
-    assert len(scans) == 1 and scans[0]["Relation Name"] == "case_src", scans
-    assert (scans[0]["Actual Rows"], scans[0]["Actual Loops"]) == (len(added), 1), scans
     counts = (len(added), 0, 0, 0)
     log = check_log(last, flow, "Event-append", direction, counts)
+    _, scan = source_scan(trace, log["run_id"], "case_src", len(added), unread_target="event_dst")
     after = state(flow)
     assert after["updated_at"] != before["updated_at"]
     assert after == {**before, "last_run_id": log["run_id"], "last_watermark": watermark,
                      "updated_at": after["updated_at"]}, after
     rows = target(flow)
     assert rows == expected, (rows - expected, expected - rows)
-    print(flow, log["run_id"], "ok", counts, scans[0]["Node Type"], watermark, rows.total())
+    print(flow, log["run_id"], "ok", counts, scan["Node Type"], watermark, rows.total())
 
 
 def rejected(flow, setup, reason):
@@ -180,12 +169,17 @@ def check_events():
         seed_case(name, append=True)
     anchor = "2025-02-01T12:05:00"
     window = [row[2:] for row in CASES["ties"] + CASES["nulls"][:1] + CASES["composite"]]
-    deliver([CASES["epoch"][2][2:], *window], anchor)
-    seed_case("late", append=True)
-    window.append(CASES["late"][2][2:])
-    deliver(window, anchor, "load_cols=ARRAY['changed_at','label']")
-    deliver(window, anchor)
-    deliver([], anchor, "safety_lag='0'")
+    with oracle_audit("event_dst") as audit:
+        deliver([CASES["epoch"][2][2:], *window], anchor)
+        audit(inserted=1 + len(window))
+        seed_case("late", append=True)
+        window.append(CASES["late"][2][2:])
+        deliver(window, anchor, "load_cols=ARRAY['changed_at','label']")
+        audit(inserted=len(window))
+        deliver(window, anchor)
+        audit(inserted=len(window))
+        deliver([], anchor, "safety_lag='0'")
+        audit(inserted=0)
     seed_case("peer", append=True)
     check_errors()
     # Техническая метка участвует в продвижении состояния, но отсутствует в INSERT.

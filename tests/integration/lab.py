@@ -9,12 +9,20 @@ if not __debug__:
     raise SystemExit("Проверки требуют Python без -O и PYTHONOPTIMIZE")
 
 
-def execute(service, *args, sql="", failure=False):
-    """Возвращает вывод команды Compose. Неожиданный код завершения прерывает тест."""
-    result = subprocess.run(
-        ["docker", "compose", "exec", "-T", service, *args],
-        input=sql, text=True, capture_output=True, timeout=120,
-    )
+def execute(service, *args, sql="", failure=False, stderr_log=None):
+    """Возвращает вывод Compose, при необходимости сохраняет stderr даже при ошибке."""
+    try:
+        result = subprocess.run(
+            ["docker", "compose", "exec", "-T", service, *args],
+            input=sql, text=True, capture_output=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if stderr_log is not None and exc.stderr:
+            # При таймауте даже с text=True приходят байты, иногда до середины символа.
+            stderr_log.write(exc.stderr.decode(errors="replace"))
+        raise
+    if stderr_log is not None:
+        stderr_log.write(result.stderr)
     if bool(result.returncode) != failure:
         raise AssertionError(result.stdout + result.stderr)
     return (result.stdout + result.stderr if failure else result.stdout).strip()

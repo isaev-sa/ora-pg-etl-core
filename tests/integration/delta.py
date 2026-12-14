@@ -9,20 +9,14 @@ from uuid import uuid4
 
 from fixtures import CASES, seed_case
 from keys import reject
-from lab import PG_COMMAND, execute, pg, prepare, state
+from lab import pg, prepare, state
+from load_trace import TRACE, nodes, source_scan, traced_pg
 from relations import session, wait_for_lock
 
 
 CUTOFF = "2025-01-01 02:46:35.123456"
 ANCHOR = "2025-02-01 12:05:00"
 COLUMNS = "label, region_id, id, changed_at"
-
-
-def nodes(plan):
-    """Обходит узлы плана, не смешивая условия разных сканирований."""
-    yield plan
-    for child in plan.get("Plans", []):
-        yield from nodes(child)
 
 
 def check_pushdown(plan):
@@ -47,16 +41,11 @@ def attempt(flow, setup="", *, zone="UTC", probe_id=None, fail_insert=False):
         SET LOCAL statement_timeout='30s';
         SET LOCAL TIME ZONE '{zone}';
         SET LOCAL row_security=off;
-        LOAD 'auto_explain';
-        SET LOCAL auto_explain.log_level=notice;
-        SET LOCAL auto_explain.log_analyze=on;
-        SET LOCAL auto_explain.log_nested_statements=on;
-        SET LOCAL auto_explain.log_format=json;
         SET LOCAL ROLE :"owner";
         {setup}
         SAVEPOINT before_load;
         RESET ROLE;
-        SET LOCAL auto_explain.log_min_duration=0;
+        {TRACE}
         SET LOCAL ROLE :"owner";
         DO $$
         DECLARE
@@ -95,7 +84,9 @@ def attempt(flow, setup="", *, zone="UTC", probe_id=None, fail_insert=False):
             IF NOT EXISTS (SELECT FROM etl.run_log WHERE run_id=v_run AND id=v_config.id
                            AND profile=v_config.profile AND direction=v_config.direction
                            AND started_at <= finished_at) THEN
-                RAISE EXCEPTION 'Некорректная запись журнала %', v_run;
+                -- После отката внутренней пробы эту запись уже нельзя прочитать.
+                RAISE EXCEPTION 'Некорректная запись журнала %: %', v_run,
+                    (SELECT row_to_json(r) FROM etl.run_log r WHERE r.run_id=v_run);
             END IF;
             RAISE NOTICE 'delta=%', jsonb_build_object(
                 'columns', v_columns, 'count', v_count, 'rows', v_rows, 'before', v_state,
@@ -113,10 +104,10 @@ def attempt(flow, setup="", *, zone="UTC", probe_id=None, fail_insert=False):
 
 def read(sql, expected, *, source="case_src", columns=COLUMNS, watermark="changed_at"):
     """Сверяет все строки и повторы, максимум, журнал, состояние и фактические сканы."""
-    trace = execute(*PG_COMMAND[:-1], "exec 2>&1\n" + PG_COMMAND[-1], sql=sql)
+    stdout, trace = traced_pg(sql)
     result, = [json.loads(line.split("delta=", 1)[1]) for line in trace.splitlines()
                if line.startswith("NOTICE:  delta=")]
-    restored, = [json.loads(line.removeprefix("restored=")) for line in trace.splitlines()
+    restored, = [json.loads(line.removeprefix("restored=")) for line in stdout.splitlines()
                  if line.startswith("restored=")]
     log, before, after = result["log"], result["before"], result["after"]
     assert restored == (before if before["id"] else None), (before, restored)
@@ -136,20 +127,6 @@ def read(sql, expected, *, source="case_src", columns=COLUMNS, watermark="change
     query, scan = source_scan(trace, log["run_id"], source, len(expected))
     print(log["id"], log["run_id"], scan["Node Type"], len(expected), candidate, after["last_watermark"])
     return query, scan, after
-
-
-def source_scan(trace, run_id, source, count):
-    """Извлекает SELECT единственного фактически выполненного чтения источника."""
-    plans = [json.JSONDecoder().raw_decode(trace, m.end())[0]
-             for m in re.finditer(r"duration: [\d.]+ ms  plan:\n", trace)]
-    scans = [(p["Query Text"], n) for p in plans for n in nodes(p["Plan"])
-             if n.get("Relation Name") == source and n.get("Actual Loops", 0)]
-    assert len(scans) == 1, scans
-    query, scan = scans[0]
-    prefix = f"CREATE TEMP TABLE etl_snapshot_{run_id} ON COMMIT DROP AS "
-    assert query.startswith(prefix + "SELECT "), query
-    assert (scan["Actual Rows"], scan["Actual Loops"]) == (count, 1), scan
-    return query.removeprefix(prefix), scan
 
 
 def seed_state(flow, last):

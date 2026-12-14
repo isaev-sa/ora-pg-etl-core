@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import json
 from uuid import uuid4
 
@@ -61,13 +62,61 @@ def seed_rows(rows, *, append=False):
     sql = "\n".join(statements)
     pg('BEGIN;\n' + sql.format(table=':"app".case_src') + '\nCOMMIT;')
     # Меняем источник от администратора стенда, не расширяя права read mapping.
-    execute("oracle", "bash", "-ec", """
+    oracle_admin(sql.format(table="case_src") + "\ncommit;")
+
+
+def oracle_admin(sql):
+    """Выполняет SQL в схеме фикстур выделенной PDB. При ошибке прерывает тест."""
+    return execute("oracle", "bash", "-ec", """
         { echo 'whenever sqlerror exit failure rollback'
+          echo 'whenever oserror exit failure rollback'
+          echo 'set pagesize 0 feedback off verify off'
           echo "alter session set container = $LAB_PDB;"
           echo "alter session set current_schema = $LAB_OWNER;"
           cat
         } | sqlplus -s -L / as sysdba
-    """, sql=sql.format(table="case_src") + "\ncommit;\nexit success\n")
+    """, sql=sql + "\nexit success\n")
+
+
+@contextmanager
+def oracle_audit(table):
+    """Считает зафиксированные операции Oracle независимо от FDW. Удаляет свои объекты при выходе."""
+    assert table in ("keyed_dst", "event_dst")
+    name = "r59_" + uuid4().hex[:16]
+
+    def check(*, inserted, deleted=0):
+        # Чтение из другого соединения после COMMIT, затем новая точка отсчёта.
+        data = oracle_admin(f"""
+            select action_name from {name};
+            delete from {name};
+            commit;
+        """)
+        actual = Counter(data.split())
+        assert actual == Counter(INSERT=inserted, DELETE=deleted), actual
+        print("Oracle", table, dict(actual))
+
+    oracle_admin(f"create table {name} (action_name varchar2(6));")
+    try:
+        oracle_admin(f"""
+            create trigger {name}_trg after insert or update or delete on {table}
+            for each row
+            declare
+                v_action varchar2(6);
+            begin
+                if inserting then v_action := 'INSERT';
+                elsif deleting then v_action := 'DELETE';
+                else v_action := 'UPDATE';
+                end if;
+                insert into {name} values (v_action);
+            end;
+            /
+        """)
+        try:
+            yield check
+        finally:
+            oracle_admin(f"drop trigger {name}_trg;")
+    finally:
+        oracle_admin(f"drop table {name} purge;")
 
 
 def check_cases():

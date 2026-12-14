@@ -3,6 +3,8 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import os
+import select
 import subprocess
 import time
 
@@ -12,23 +14,43 @@ from replace import target
 
 @contextmanager
 def session():
-    """Держит транзакцию psql открытой на барьере до явного завершения."""
+    """Держит транзакцию psql на барьере. fetch возвращает одну строку ответа."""
     with subprocess.Popen(
         ["docker", "compose", "exec", "-T", *PG_COMMAND],
-        text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     ) as process:
-        def send(sql):
-            print(sql, "\n\\echo ready", file=process.stdin, flush=True)
-            if process.stdout.readline().strip() != "ready":
-                raise AssertionError(sql)
+        def send(sql, *, fetch=False):
+            process.stdin.write((sql + "\n\\echo ready\n").encode())
+            process.stdin.flush()
+            # statement_timeout не ограничивает ожидание самого клиента Compose.
+            deadline = time.monotonic() + 35
+            data = b""
+            while data != b"ready\n" and not data.endswith(b"\nready\n"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    process.kill()
+                    raise TimeoutError(sql)
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    raise AssertionError(sql)
+                data += chunk
+            lines = data.decode().splitlines()[:-1]
+            if fetch:
+                result, = lines
+                return result
+            assert not lines, lines
 
         try:
             send("SET statement_timeout='30s'; BEGIN;")
             yield send
         finally:
             process.stdin.close()
-            process.wait(timeout=35)
-            assert process.returncode == 0
+            try:
+                process.wait(timeout=35)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        assert process.returncode == 0
 
 
 def wait_for_lock(key):

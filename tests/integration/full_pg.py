@@ -2,10 +2,10 @@
 
 import argparse
 import json
-import re
 
 from fixtures import seed_case
-from lab import PG_COMMAND, check_log, execute, last_run_id, pg, prepare, state
+from lab import check_log, last_run_id, pg, prepare, state
+from load_trace import TRACE, source_scan, traced_pg
 
 
 FLOW = "in_case_full"
@@ -74,20 +74,10 @@ def success(expected, counts, changed, *, trace_rows=None):
     if trace_rows is None:
         pg(attempt())
     else:
-        # EXPLAIN в lock_relation также выводит Foreign Scan, но не выполняет его.
-        trace = execute(*PG_COMMAND[:-1], "exec 2>&1\n" + PG_COMMAND[-1], sql=attempt("""
-            LOAD 'auto_explain';
-            SET LOCAL auto_explain.log_level=notice;
-            SET LOCAL auto_explain.log_min_duration=0;
-            SET LOCAL auto_explain.log_analyze=on;
-            SET LOCAL auto_explain.log_nested_statements=on;
-        """))
-        scans = [line for line in trace.splitlines() if "Foreign Scan" in line and "actual " in line]
-        assert len(scans) == 1 and f"rows={trace_rows} loops=1)" in scans[0], scans
-        assert re.search(r"Query Text: CREATE TEMP TABLE etl_snapshot_\d+ ON COMMIT DROP AS SELECT "
-                         r".* FROM .*case_src\nForeign Scan on case_src ", trace), scans
-        print(scans[0])
+        _, trace = traced_pg(attempt(TRACE))
     log = check_log(last, FLOW, "State-full", "oracle2pg", counts)
+    if trace_rows is not None:
+        source_scan(trace, log["run_id"], "case_src", trace_rows)
     after = state(FLOW)
     assert after["updated_at"] != saved["updated_at"]
     assert after == {**saved, "last_run_id": log["run_id"], "updated_at": after["updated_at"]}

@@ -4,6 +4,7 @@ import argparse
 import json
 
 from lab import check_log, execute, initialize, last_run_id, oracle, pg, prepare, state
+from load_trace import TRACE, source_scan, traced_pg
 
 
 def target(flow):
@@ -27,7 +28,13 @@ def check_run(flow, expected, message=None):
         print("state unchanged", saved)
         counts = (0, 0, 0, 0)
     else:
-        pg(f"""SET ROLE :"runner"; CALL etl.load('{flow}', 'full', 'none');""")
+        _, trace = traced_pg(f"""
+            BEGIN;
+            {TRACE}
+            SET LOCAL ROLE :"runner";
+            CALL etl.load('{flow}', 'full', 'none');
+            COMMIT;
+        """)
         counts = (len(expected), 0, len(before), 0)
 
     actual = target(flow)
@@ -38,6 +45,8 @@ def check_run(flow, expected, message=None):
     if message:
         assert "INSERT INTO" in log["error"]
     else:
+        source = "catalog_src" if flow.startswith("in") else flow.replace("out", "catalog", 1)
+        source_scan(trace, log["run_id"], source, len(expected))
         after = state(flow)
         assert after["updated_at"] != saved["updated_at"]
         assert after == {**saved, "last_run_id": log["run_id"], "updated_at": after["updated_at"]}
