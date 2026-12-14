@@ -47,12 +47,17 @@ CASES = {
 
 def seed_case(name, *, append=False):
     """Записывает именованный набор в обе case_src. Каждая БД фиксирует его отдельно."""
+    seed_rows(CASES[name], append=append)
+
+
+def seed_rows(rows, *, append=False):
+    """Готовит одинаковые версии и порядок вставки в обеих БД выделенного стенда."""
     statements = [] if append else ["DELETE FROM {table};"]
-    for region, key, label, stamp in CASES[name]:
+    for region, key, label, stamp in rows:
         text = "NULL" if label is None else "'" + label.replace("'", "''") + "'"
         time = "NULL" if stamp is None else f"timestamp '{stamp}'"
         statements.append(f"INSERT INTO {{table}} VALUES ({region if region is not None else 'NULL'},"
-                          f"{key},{text},{time});")
+                          f"{key if key is not None else 'NULL'},{text},{time});")
     sql = "\n".join(statements)
     pg('BEGIN;\n' + sql.format(table=':"app".case_src') + '\nCOMMIT;')
     # Меняем источник от администратора стенда, не расширяя права read mapping.

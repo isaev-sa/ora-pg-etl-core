@@ -22,7 +22,10 @@ PostgreSQL-приёмников с профилем upsert.
 В Р5.7 доступен [Event-append](tests/acceptance/events.md) в обоих направлениях.
 Он переносит события из источников, которые только добавляют строки.
 Повторная доставка в пределах лага создаёт дубли.
-`State-incremental`, история, retention, YAML и DAG factory
+В Р5.8 [State-incremental](tests/acceptance/incremental.md) выбирает свежую версию
+каждого ключа в дельте и применяет upsert в PostgreSQL или Oracle. Разные данные
+на одной максимальной метке ключа прерывают загрузку до записи в приёмник.
+История, retention, YAML и DAG factory
 относятся к следующим этапам [плана](docs/implementation-plan.md).
 
 ## Стек по ТЗ

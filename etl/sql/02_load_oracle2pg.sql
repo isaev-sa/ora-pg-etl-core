@@ -196,8 +196,6 @@ DECLARE
     v_source text;
     v_projection text := p_columns;
     v_predicate text := '';
-    v_mismatch boolean;
-    v_column name;
 BEGIN
     p_stage := format('etl_snapshot_%s', p_run_id);
     SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT v_source
@@ -221,20 +219,9 @@ BEGIN
         EXECUTE format('SELECT max(%I) FROM pg_temp.%I', p_config.watermark_col, p_stage)
             INTO p_candidate;
     END IF;
-    IF p_config.direction = 'pg2oracle' THEN
-        -- Oracle преобразует пустую строку в NULL. Пробелы сохраняют значение.
-        FOR v_column IN
-            SELECT a.attname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-            WHERE a.attrelid = format('pg_temp.%I', p_stage)::regclass AND a.attnum > 0
-              AND t.typcategory = 'S'
-        LOOP
-            EXECUTE format('SELECT EXISTS (SELECT FROM pg_temp.%I WHERE octet_length(%I) = 0)',
-                           p_stage, v_column) INTO v_mismatch;
-            IF v_mismatch THEN
-                RAISE EXCEPTION 'Поток %: пустая строка в колонке % не представима в Oracle',
-                    p_config.id, v_column;
-            END IF;
-        END LOOP;
+    -- Для upsert проверяем представимость значений после выбора версий.
+    IF p_config.direction = 'pg2oracle' AND p_config.write_mode <> 'upsert' THEN
+        PERFORM etl.check_oracle_values(p_config.id, p_stage);
     END IF;
 
     -- Отложенный триггер может изменить данные после сверки. Правила могут
@@ -313,36 +300,69 @@ BEGIN
 END;
 $$;
 
--- У полного снимка нет основания выбирать одну из версий ключа.
--- Проверяем даже полностью совпавшие строки до сравнения с приёмником.
-CREATE OR REPLACE PROCEDURE etl.prepare_full_upsert(
-    p_config etl.table_config, p_columns text, p_run_id bigint,
+-- Удаляем только прежние внутренние сигнатуры без состояния потока.
+DROP PROCEDURE IF EXISTS etl.upsert_pg(etl.table_config,text,bigint);
+DROP PROCEDURE IF EXISTS etl.upsert_oracle(etl.table_config,text,bigint);
+DROP PROCEDURE IF EXISTS etl.prepare_full_upsert(etl.table_config,text,bigint);
+
+-- Для обоих направлений на вход сравнения поступает по одной строке
+-- на ключ, строго в порядке переносимых колонок, без технической метки.
+CREATE OR REPLACE PROCEDURE etl.prepare_upsert(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_target text, OUT p_changes text, OUT p_keys text,
-    OUT p_inserted bigint, OUT p_updated bigint
+    OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
 )
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_stage text;
+    v_latest text;
     v_rows bigint;
     v_nulls text;
-    v_has_null boolean;
     v_bad_key text;
     v_diff text;
     v_replacement text;
     v_first_key text := p_config.key_cols[array_lower(p_config.key_cols, 1)];
 BEGIN
-    CALL etl.stage_snapshot(p_config, p_columns, p_run_id, v_stage, p_target, v_rows);
+    CALL etl.stage_source(p_config, p_columns, p_run_id, p_state,
+                          v_stage, p_target, v_rows, p_candidate);
     SELECT string_agg(format('%I', k), ', ' ORDER BY n),
            string_agg(format('%I IS NULL', k), ' OR ' ORDER BY n)
       INTO p_keys, v_nulls FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
-    EXECUTE format('
-        SELECT row_to_json(bad.*)::text, %1$s
-        FROM (SELECT %2$s FROM pg_temp.%3$I GROUP BY %2$s
-              HAVING %1$s OR count(*) > 1 LIMIT 1) bad',
-        v_nulls, p_keys, v_stage) INTO v_bad_key, v_has_null;
+
+    -- Иначе сравнение с максимумами через IN молча потеряет неполные ключи.
+    EXECUTE format('SELECT row_to_json(bad.*)::text
+                    FROM (SELECT %s FROM pg_temp.%I WHERE %s LIMIT 1) bad',
+                   p_keys, v_stage, v_nulls) INTO v_bad_key;
     IF v_bad_key IS NOT NULL THEN
-        RAISE EXCEPTION 'Поток %: % полного снимка, ключ %', p_config.id,
-            CASE WHEN v_has_null THEN 'NULL в ключе' ELSE 'повтор ключа' END, v_bad_key;
+        RAISE EXCEPTION 'Поток %: NULL в ключе %, ключ %', p_config.id,
+            CASE WHEN p_config.load_mode = 'full' THEN 'полного снимка' ELSE 'дельты' END, v_bad_key;
+    END IF;
+
+    IF p_config.load_mode = 'incremental' THEN
+        -- Общий максимум уже снят с сырой дельты. Оставляем все максимумы
+        -- каждого ключа, затем DISTINCT сворачивает только равные проекции,
+        -- включая совпавшие NULL. Более старые противоречия не участвуют.
+        v_latest := format('etl_latest_%s', p_run_id);
+        EXECUTE format('
+            CREATE TEMP TABLE %1$I ON COMMIT DROP AS
+            SELECT DISTINCT %2$s FROM pg_temp.%3$I
+            WHERE (%4$s, %5$I) IN (
+                SELECT %4$s, max(%5$I) FROM pg_temp.%3$I GROUP BY %4$s
+            )', v_latest, p_columns, v_stage, p_keys, p_config.watermark_col);
+        GET DIAGNOSTICS v_rows = ROW_COUNT;
+        v_stage := v_latest;
+    END IF;
+
+    -- В полном снимке запрещены даже одинаковые копии, а в дельте здесь
+    -- могут оставаться только разные данные на одной максимальной метке.
+    EXECUTE format('
+        SELECT row_to_json(bad.*)::text
+        FROM (SELECT %1$s FROM pg_temp.%2$I GROUP BY %1$s HAVING count(*) > 1 LIMIT 1) bad',
+        p_keys, v_stage) INTO v_bad_key;
+    IF v_bad_key IS NOT NULL THEN
+        RAISE EXCEPTION 'Поток %: %, ключ %', p_config.id,
+            CASE WHEN p_config.load_mode = 'full' THEN 'повтор ключа полного снимка'
+                 ELSE 'разные данные на максимальной метке дельты' END, v_bad_key;
     END IF;
 
     -- Состав проекции уже проверен. Берём имена из снимка, чтобы не разбирать
@@ -354,6 +374,7 @@ BEGIN
        AND attname::text <> ALL(p_config.key_cols);
 
     IF p_config.direction = 'pg2oracle' THEN
+        PERFORM etl.check_oracle_values(p_config.id, v_stage);
         -- После DELETE прежняя строка недоступна. Собираем её замену в порядке
         -- foreign table из снимка и всех оставшихся полей цели, включая PK.
         SELECT string_agg(CASE WHEN s.attnum IS NULL THEN format('t.%I', t.attname)
@@ -391,8 +412,8 @@ $$;
 -- SET действует на весь оператор, в том числе для триггеров UPDATE OF.
 -- Группируем строки по полям, которые действительно нужно записать.
 CREATE OR REPLACE PROCEDURE etl.upsert_pg(
-    p_config etl.table_config, p_columns text, p_run_id bigint,
-    OUT p_inserted bigint, OUT p_updated bigint
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
 )
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -404,8 +425,8 @@ DECLARE
     v_actual bigint;
     v_mismatch boolean;
 BEGIN
-    CALL etl.prepare_full_upsert(p_config, p_columns, p_run_id, v_target, v_changes,
-                                 v_keys, p_inserted, p_updated);
+    CALL etl.prepare_upsert(p_config, p_columns, p_run_id, p_state, v_target, v_changes,
+                            v_keys, p_inserted, p_updated, p_candidate);
     IF p_inserted + p_updated = 0 THEN
         RETURN;
     END IF;
@@ -448,8 +469,8 @@ END;
 $$;
 REVOKE EXECUTE ON PROCEDURE etl.stage_snapshot(etl.table_config,text,bigint),
     etl.stage_source(etl.table_config,text,bigint,etl.table_state),
-    etl.prepare_full_upsert(etl.table_config,text,bigint),
-    etl.upsert_pg(etl.table_config,text,bigint) FROM PUBLIC, :"etl_runner";
+    etl.prepare_upsert(etl.table_config,text,bigint,etl.table_state),
+    etl.upsert_pg(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, :"etl_runner";
 
 -- NULL в кандидате означает, что профиль не продвигает watermark.
 DO $$
@@ -597,12 +618,15 @@ BEGIN
             v_result.new_versions := 0;
         WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
              AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
-                 = ('State-full', 'full', 'upsert', 'none') THEN
+                 IN (('State-full', 'full', 'upsert', 'none'),
+                     ('State-incremental', 'incremental', 'upsert', 'none')) THEN
             CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
             IF v_config.direction = 'oracle2pg' THEN
-                CALL etl.upsert_pg(v_config, v_columns, v_run_id, v_result.inserted, v_result.updated);
+                CALL etl.upsert_pg(v_config, v_columns, v_run_id, v_state,
+                                   v_result.inserted, v_result.updated, v_result.watermark_candidate);
             ELSE
-                CALL etl.upsert_oracle(v_config, v_columns, v_run_id, v_result.inserted, v_result.updated);
+                CALL etl.upsert_oracle(v_config, v_columns, v_run_id, v_state,
+                                       v_result.inserted, v_result.updated, v_result.watermark_candidate);
             END IF;
             v_result.deleted := 0;
             v_result.new_versions := 0;

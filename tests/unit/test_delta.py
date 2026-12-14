@@ -8,7 +8,28 @@ import unittest
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "integration"))
-from delta import CUTOFF, check_pushdown
+from delta import CUTOFF, check_pushdown, source_scan
+
+
+class SourceScan(unittest.TestCase):
+    query = "SELECT id, changed_at FROM app.case_src"
+
+    def trace(self, loops=1, rows=4):
+        plan = {
+            "Query Text": f"CREATE TEMP TABLE etl_snapshot_5 ON COMMIT DROP AS {self.query}",
+            "Plan": {"Relation Name": "case_src", "Actual Rows": rows, "Actual Loops": loops},
+        }
+        return "duration: 1.2 ms  plan:\n" + json.dumps(plan) + "\n"
+
+    def test_only_executed_scan_counts(self):
+        query, _ = source_scan(self.trace(loops=0) + self.trace(), 5, "case_src", 4)
+        self.assertEqual(self.query, query)
+
+    def test_wrong_snapshot_or_scan_count(self):
+        for trace in ("", self.trace(loops=2), self.trace(rows=3), self.trace() * 2,
+                      self.trace().replace("snapshot_5", "snapshot_6")):
+            with self.subTest(trace=trace), self.assertRaises(AssertionError):
+                source_scan(trace, 5, "case_src", 4)
 
 
 class Pushdown(unittest.TestCase):

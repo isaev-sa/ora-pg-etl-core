@@ -133,17 +133,23 @@ def read(sql, expected, *, source="case_src", columns=COLUMNS, watermark="change
     assert (log["status"], log["error"]) == ("ok", None)
     assert [log[k] for k in ("inserted", "updated", "deleted", "new_versions")] == [len(expected), 0, 0, 0]
 
+    query, scan = source_scan(trace, log["run_id"], source, len(expected))
+    print(log["id"], log["run_id"], scan["Node Type"], len(expected), candidate, after["last_watermark"])
+    return query, scan, after
+
+
+def source_scan(trace, run_id, source, count):
+    """Извлекает SELECT единственного фактически выполненного чтения источника."""
     plans = [json.JSONDecoder().raw_decode(trace, m.end())[0]
              for m in re.finditer(r"duration: [\d.]+ ms  plan:\n", trace)]
     scans = [(p["Query Text"], n) for p in plans for n in nodes(p["Plan"])
              if n.get("Relation Name") == source and n.get("Actual Loops", 0)]
     assert len(scans) == 1, scans
     query, scan = scans[0]
-    prefix = f"CREATE TEMP TABLE etl_snapshot_{log['run_id']} ON COMMIT DROP AS "
+    prefix = f"CREATE TEMP TABLE etl_snapshot_{run_id} ON COMMIT DROP AS "
     assert query.startswith(prefix + "SELECT "), query
-    assert (scan["Actual Rows"], scan["Actual Loops"]) == (len(expected), 1), scan
-    print(log["id"], log["run_id"], scan["Node Type"], len(expected), candidate, after["last_watermark"])
-    return query.removeprefix(prefix), scan, after
+    assert (scan["Actual Rows"], scan["Actual Loops"]) == (count, 1), scan
+    return query.removeprefix(prefix), scan
 
 
 def seed_state(flow, last):
@@ -302,6 +308,11 @@ def check_plan():
                 for i in range(9996, 10001)]
     query, scan, _ = read(attempt("in_state", setup, zone="Europe/Moscow"), expected,
                           source="state_src", columns="id, label, changed_at")
+    check_explain(query, scan)
+
+
+def check_explain(query, scan):
+    """Проверяет оба предиката в выполненном запросе и в плане того же SELECT."""
     check_pushdown(scan)
     assert query.endswith(f".active_state WHERE changed_at > TIMESTAMP '{CUTOFF}'"), query
     plan = pg(f"""
