@@ -139,7 +139,7 @@ SELECT EXISTS (
           AND format('schema=%s', :'ora')=ANY(f.ftoptions)
           AND format('table=%s', upper(e.table_name))=ANY(f.ftoptions)
           AND e.columns = (
-              SELECT string_agg(a.attname || CASE WHEN 'key=true'=ANY(a.attfdwoptions)
+              SELECT string_agg(a.attname || CASE WHEN etl.oracle_key(a.attfdwoptions)
                                                   THEN '*' ELSE '' END, ',' ORDER BY a.attnum)
               FROM pg_attribute a WHERE a.attrelid=f.ftrelid AND a.attnum>0
           )

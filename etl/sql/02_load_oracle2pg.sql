@@ -74,11 +74,18 @@ RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_columns text;
     v_count int;
+    v_keys smallint[];
+    v_usable boolean;
 BEGIN
+    IF array_ndims(p_config.load_cols) > 1 THEN
+        RAISE EXCEPTION 'Поток %: ожидается одномерный load_cols', p_config.id;
+    END IF;
+    -- Каждое имя встречается в проекции ровно один раз. Номера ключевых
+    -- колонок собираем из того же пересечения, до экранирования имён.
     SELECT string_agg(format('%I', t.attname), ', ' ORDER BY
                array_position(p_config.load_cols, t.attname::text), t.attnum),
-           count(*)
-      INTO v_columns, v_count
+           count(*), array_agg(t.attnum) FILTER (WHERE t.attname::text = ANY(p_config.key_cols))
+      INTO v_columns, v_count, v_keys
       FROM pg_attribute t
       JOIN pg_attribute s ON s.attrelid = p_config.source AND s.attname = t.attname
      WHERE t.attrelid = p_config.target
@@ -91,9 +98,39 @@ BEGIN
         RAISE EXCEPTION 'Поток %: нет общих колонок, повтор или неизвестная колонка в load_cols (%)',
             p_config.id, p_config.load_cols;
     END IF;
+    IF p_config.write_mode = 'upsert' THEN
+        IF array_ndims(p_config.key_cols) IS DISTINCT FROM 1 OR v_keys IS NULL
+           OR cardinality(v_keys) <> cardinality(p_config.key_cols) THEN
+            RAISE EXCEPTION 'Поток %: требуется непустой список key_cols из переносимых колонок без NULL и повторов, получено %',
+                p_config.id, p_config.key_cols;
+        END IF;
+
+        IF p_config.direction = 'oracle2pg' THEN
+            -- indkey начинается с нуля. INCLUDE за пределами indnkeyatts.
+            -- ON CONFLICT по именам выбирает все подходящие индексы, поэтому
+            -- даже второй, откладываемый UNIQUE делает такую запись невозможной.
+            SELECT bool_or(c.oid IS NOT NULL AND NOT c.condeferrable AND c.convalidated
+                           AND cardinality(c.conkey) = cardinality(v_keys) AND c.conkey @> v_keys)
+                   AND bool_and(i.indimmediate)
+              INTO v_usable
+              FROM pg_index i
+              LEFT JOIN pg_constraint c ON c.conrelid = i.indrelid AND c.conindid = i.indexrelid
+                                       AND c.contype IN ('p', 'u')
+             WHERE i.indrelid = p_config.target AND i.indisunique AND NOT i.indisexclusion
+               AND i.indisvalid AND i.indisready AND i.indislive
+               AND i.indpred IS NULL AND i.indexprs IS NULL
+               AND i.indnkeyatts = cardinality(v_keys)
+               AND i.indkey[0:i.indnkeyatts-1] @> v_keys;
+            IF v_usable IS NOT TRUE THEN
+                RAISE EXCEPTION 'Поток %: для % требуется PK или UNIQUE по key_cols (%), пригодный для ON CONFLICT',
+                    p_config.id, p_config.target, p_config.key_cols;
+            END IF;
+        END IF;
+    END IF;
     RETURN v_columns;
 END;
 $$;
+REVOKE EXECUTE ON FUNCTION etl.load_columns(etl.table_config) FROM :"etl_runner";
 
 -- Один путь замены для обоих направлений. Никогда не переиспользуем
 -- временную таблицу вызывающей роли.

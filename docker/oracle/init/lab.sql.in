@@ -53,6 +53,35 @@ begin
   ]');
   ensure_table('event_dst', 'label varchar2(60), changed_at timestamp');
   ensure_table('catalog_dst', 'id number(9) primary key, label varchar2(60), constraint positive_id check (id > 0)');
+end;
+/
+
+-- На сохранённом томе определения могут отличаться от DDL выше.
+-- Сверяем состав физических ключей FDW и отдельного бизнес-ключа без учёта порядка.
+declare
+  procedure check_key(p_table varchar2, p_type varchar2, p_first varchar2,
+                      p_second varchar2 default null) is
+  begin
+    for v_key in (
+      select a.constraint_name
+      from all_constraints a join all_cons_columns b
+        on b.owner=a.owner and b.constraint_name=a.constraint_name
+      where a.owner='&2' and a.table_name=p_table and a.constraint_type=p_type
+        and a.status='ENABLED' and a.validated='VALIDATED'
+      group by a.constraint_name
+      having count(*) = case when p_second is null then 1 else 2 end
+         and count(case when b.column_name in (p_first,p_second) then 1 end) = count(*)
+    ) loop
+      return;
+    end loop;
+    raise_application_error(-20001, 'Missing key ' || p_type || ' on ' || p_table);
+  end;
+begin
+  check_key('CATALOG_DST','P','ID');
+  check_key('STATE_DST','P','ID');
+  check_key('KEYED_DST','P','BATCH_NO','RECORD_NO');
+  check_key('KEYED_DST','U','REGION_ID','ID');
+
   -- Первый INSERT через oracle_fdw в SERIALIZABLE может получить ORA-08177
   -- при отложенном создании сегмента. Учитываем и пустые цели старого тома.
   for v_target in (
