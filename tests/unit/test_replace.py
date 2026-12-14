@@ -44,3 +44,22 @@ class Preflight(unittest.TestCase):
         with patch.object(replace, "execute", return_value="stale SQL"):
             with self.assertRaisesRegex(AssertionError, "01_lab.sh"):
                 replace.verify_mounts("/opt/oracle/scripts/setup")
+
+
+class RepeatInit(unittest.TestCase):
+    def test_lost_data_is_detected(self):
+        for damaged in ("row_state", "in", "out"):
+            with self.subTest(damaged=damaged):
+                data = {"row_state": "marker", "in": [[11, "birch"]], "out": [[21, "pine"]]}
+
+                def read(sql):
+                    self.assertIn("etl.row_state", sql)
+                    return data["row_state"]
+
+                def initialize(setup):
+                    data[damaged] = []
+
+                with patch.object(replace, "initialize", initialize), \
+                     patch.object(replace, "pg", read), patch.object(replace, "target", data.get):
+                    with self.assertRaisesRegex(AssertionError, "init"):
+                        replace.check_init("setup")
