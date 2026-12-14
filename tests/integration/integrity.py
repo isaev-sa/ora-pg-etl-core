@@ -3,8 +3,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 
+from lab import last_run_id, oracle, pg, prepare, state
 from relations import rejected, session, wait_for_lock
-from replace import oracle, pg, prepare, state, target
+from replace import target
 
 
 def denied_cases():
@@ -74,7 +75,7 @@ def check_text():
 
 def check_reader():
     """§12.11. Останавливает INSERT после DELETE до проверки старого снимка."""
-    last = int(pg("SELECT coalesce(max(run_id),0) FROM etl.run_log;"))
+    last = last_run_id()
     with ThreadPoolExecutor() as pool, session() as barrier:
         barrier("DO $$BEGIN PERFORM pg_advisory_xact_lock(972); END$$;")
         load = pool.submit(pg, """

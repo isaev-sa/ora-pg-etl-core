@@ -6,7 +6,8 @@ from contextlib import contextmanager
 import subprocess
 import time
 
-from replace import PG_COMMAND, pg, prepare, state, target
+from lab import PG_COMMAND, last_run_id, pg, prepare, state
+from replace import target
 
 
 @contextmanager
@@ -114,7 +115,7 @@ def concurrent_ddl():
         ids = """SELECT target::oid, format('%I.original', :'app')::regclass::oid,
                         format('%I.bystander', :'app')::regclass::oid
                  FROM etl.table_config WHERE id='cr_ddl';"""
-        last = int(pg("SELECT coalesce(max(run_id),0) FROM etl.run_log;"))
+        last = last_run_id()
         before = pg(ids)
         oid = before.split("|")[0]
         with ThreadPoolExecutor() as pool, session() as reading, session() as waiting:
