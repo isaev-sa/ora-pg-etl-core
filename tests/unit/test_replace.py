@@ -1,6 +1,7 @@
 """Проверки самого интеграционного теста без запуска Docker."""
 
 import os
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
@@ -55,6 +56,23 @@ class Preflight(unittest.TestCase):
              patch.object(lab, "pg", return_value="170005"), \
              patch.object(lab, "execute", return_value="stale SQL"), patch.object(lab, "initialize") as init:
             with self.assertRaisesRegex(AssertionError, "01_lab.sh"):
+                lab.prepare(xe=True)
+            init.assert_not_called()
+
+    def test_stale_retention_before_init(self):
+        def mounted(service, command, path):
+            self.assertEqual(command, "sha256sum")
+            if path == "/etl/04_retention.sql":
+                return "stale"
+            local = path.replace("/container-entrypoint-initdb.d/", "docker/oracle/init/")
+            local = local.replace("/docker-entrypoint-initdb.d/", "docker/postgres/init/")
+            local = local.replace("/etl/", "etl/sql/")
+            return sha256((INTEGRATION.parents[1] / local).read_bytes()).hexdigest()
+
+        with patch.object(lab, "oracle", return_value="21.3.0.0.0"), \
+             patch.object(lab, "pg", return_value="170005"), \
+             patch.object(lab, "execute", side_effect=mounted), patch.object(lab, "initialize") as init:
+            with self.assertRaisesRegex(AssertionError, "04_retention.sql"):
                 lab.prepare(xe=True)
             init.assert_not_called()
 

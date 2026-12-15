@@ -122,7 +122,7 @@ def verify_mounts(setup):
         ("postgres", "docker/postgres/init", "/docker-entrypoint-initdb.d",
          ("01_lab.sh", "sql/lab.sql")),
         ("postgres", "etl/sql", "/etl",
-         ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql")),
+         ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql", "04_retention.sql")),
         ("airflow", "tests/integration", "/opt/airflow/tests", ("failure_dag.py",)),
     ]:
         for name in names:
