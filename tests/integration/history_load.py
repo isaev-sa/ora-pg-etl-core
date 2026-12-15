@@ -41,16 +41,21 @@ def attempt(profile, setup="", cleanup=""):
     """
 
 
+def check_trace(trace, profile, run, source, size, inserted):
+    """Сверяет единственное исполненное чтение и полный аудит успешной записи с журналом."""
+    _, scan = source_scan(trace, run, source, size, unread_target=TARGETS[profile])
+    assert scan["Node Type"] == "Foreign Scan", scan
+    writes = re.findall(r"NOTICE:  history (\w+ \w+)", trace)
+    assert writes == (["ROW INSERT"] * inserted + ["STATEMENT INSERT"] if inserted else []), writes
+
+
 def checked_load(profile, number, source, size, counts, *, watermark=None, setup="", cleanup=""):
     """Возвращает журнал и вывод после проверки одного чтения, вставок и состояния потока."""
     flow = "in_history_" + profile
     last = last_run_id()
     output, trace = traced_pg(attempt(profile, setup, cleanup))
     log = check_log(last, flow, "History-" + profile, "oracle2pg", counts)
-    _, scan = source_scan(trace, log["run_id"], source, size, unread_target=TARGETS[profile])
-    assert scan["Node Type"] == "Foreign Scan", scan
-    writes = re.findall(r"NOTICE:  history (\w+ \w+)", trace)
-    assert writes == (["ROW INSERT"] * counts[0] + ["STATEMENT INSERT"] if counts[0] else []), writes
+    check_trace(trace, profile, log["run_id"], source, size, log["inserted"])
 
     current = state(flow)
     assert current["last_load_id"] == number and current["last_run_id"] == log["run_id"], current
@@ -79,9 +84,9 @@ def rejected(profile, tables, reason, setup=""):
     print("error", log["run_id"], reason, state(flow))
 
 
-def read_failure(profile, tables):
-    """Вызывает ошибку при вычислении поля в доверенном представлении над FDW."""
-    rejected(profile, tables, "history source failure", f"""
+def broken_source(profile):
+    """Возвращает SQL подмены источника на представление с ошибкой при вычислении поля."""
+    return f"""
         SET LOCAL ROLE :"owner";
         CREATE FUNCTION :"filt".fail_history(text) RETURNS text LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'history source failure'; END;
@@ -91,7 +96,12 @@ def read_failure(profile, tables):
         UPDATE etl.table_config SET source=format('%I.broken_history', :'filt')::regclass
             WHERE id='in_history_{profile}';
         RESET ROLE;
-    """)
+    """
+
+
+def read_failure(profile, tables):
+    """Вызывает ошибку при вычислении поля в доверенном представлении над FDW."""
+    rejected(profile, tables, "history source failure", broken_source(profile))
 
 
 def skipped_insert(profile, tables, reason):
