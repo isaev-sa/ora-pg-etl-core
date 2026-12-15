@@ -125,8 +125,13 @@ for flow in flows:
 `schedule` и `timezone`. По умолчанию `direction: oracle2pg`, `enabled: true`.
 
 Для `id` и `postgres_conn_id` используйте латинские буквы, цифры, точку,
-дефис и подчёркивание. Длина `etl_load_<id>` и имени подключения ограничена
-250 знаками. Расписание задаётся строкой cron из пяти полей, например
+дефис и подчёркивание. Для `id` предел **237 символов**. В Airflow 2.9.3
+в поле длиной 250 должна поместиться строка разрешения `DAG:etl_load_<id>`.
+Перед переходом с Р8 проверьте и отключённые записи. Валидатор теперь
+отклоняет id длиной от 238 до 241 символа. Смена id создаёт другой поток, состояние и
+признак сверки автоматически не переносятся. Не сокращайте id действующего
+потока без сверки и отдельного плана переноса состояния.
+Для имени подключения предел 250 символов. Расписание задаётся строкой cron из пяти полей, например
 `"0 9 * * MON-FRI"`, часовой пояс — именем IANA, например `Europe/Moscow`.
 Идентификатор подключения остаётся в YAML. Его наличие в Airflow
 при чтении файлов не проверяется. На стенде доступно [подключение lab](#подключение-airflow).
@@ -456,7 +461,7 @@ python3 check.py --env dev --id branches
    успех и из другого сеанса сверьте все строки, состояние и журнал.
    При ошибке соблюдайте [контракт вызова](#контракт-загрузки).
    [Пример на XE](../tests/integration/config_demo.py) проверяет прямой
-   вызов. Фактическое планирование и запуск DAG относятся к Р9.
+   вызов. Для запуска из Airflow перейдите к [фабрике DAG](#фабрика-dag-загрузки-р95).
 
 Чтобы проверить комплект целиком, используйте четыре команды без
 `--id branches` на отдельном стенде с исходными объектами. Если у стенда
@@ -543,7 +548,7 @@ flows = load_config(os.environ["ETL_ENV"])
 
 В `/opt/airflow/etl/scripts` и `/opt/airflow/etl/config` доступны модули Р8 и YAML
 только для чтения. В `/opt/airflow/dags` монтируется только `etl/dags/`.
-Фабрика появится в Р9.5. Запуск контейнера и импорт не применяют YAML в БД.
+Запуск контейнера и импорт [фабрики](dags/factory.py) не применяют YAML в БД.
 Регистрацию выполняйте [отдельно](#применение-yaml).
 
 По умолчанию `ETL_ENV=dev`. Для проверки своей копии из `docker/` в оболочке
@@ -580,6 +585,104 @@ docker compose exec -T airflow python /opt/airflow/tests/airflow_probe.py
 загрузчик и обе сессии. В `lab` ожидаются runner, READ COMMITTED и шесть отказов
 42501 при прямом чтении. [Протокол Р9.1](../tests/acceptance/r9-environment.md).
 
+### Фабрика DAG загрузки Р9.5
+
+[factory.py](dags/factory.py) читает базу и оверрайд `ETL_ENV` через общий
+`load_config`. Ошибка даже в отключённой записи прерывает импорт всего файла.
+Каждый включённый id даёт отдельный `etl_load_<id>` с одной задачей `load`.
+В базе все потоки выключены. Для dev ожидаются такие DAG
+
+| DAG | Направление | Cron | Часовой пояс | Connection |
+|---|---|---|---|---|
+| `etl_load_in` | oracle2pg | `*/15 * * * *` | Europe/Moscow | lab |
+| `etl_load_out` | pg2oracle | `5 * * * *` | UTC | lab |
+
+`CronTriggerTimetable` использует локальное время потока с 1 января 2025 года.
+`max_active_runs=1` действует в пределах одного DAG. За сериализацию записей
+в общий приёмник отвечает ядро. Новые DAG создаются на паузе. Повторный
+разбор сохраняет выбор оператора, в том числе для уже известного id.
+
+**До включения** убедитесь, что Connection ведёт в нужную БД от runner.
+Подготовьте [подключение администратора](#сверка-готовых-объектов). Из корня
+сверьте тот же комплект dev, который смонтирован в Airflow. Проверьте
+результат каждого шага и различия в предпросмотре до записи.
+
+```bash
+python3 etl/scripts/check.py --env dev --offline
+python3 etl/scripts/apply_config.py --env dev --dry-run
+python3 etl/scripts/apply_config.py --env dev
+python3 etl/scripts/check.py --env dev
+```
+
+Дальнейшие команды выполняйте из `docker/`. Проверьте [готовность](#подключение-airflow),
+отсутствие ошибок импорта, состав DAG и фактически сохранённые расписания.
+
+```bash
+docker compose exec -T airflow airflow dags list-import-errors -o json
+docker compose exec -T airflow airflow dags list -o json
+docker compose exec -T airflow python - <<'PY'
+from airflow.models import DagModel
+from airflow.models.serialized_dag import SerializedDagModel
+for name in ("etl_load_in", "etl_load_out"):
+    row = DagModel.get_current(name)
+    dag = SerializedDagModel.get_dag(name)
+    if row is None or dag is None:
+        raise SystemExit(f"{name} ещё не зарегистрирован или не сериализован")
+    print(name, row.last_parsed_time, row.is_active, row.is_paused,
+          dag.timetable.serialize(), dag.get_task("load").op_kwargs)
+PY
+```
+
+CLI читает файлы, а метаданные scheduler обновляются с задержкой. Проверьте
+свежесть `last_parsed_time`, активность и совпадение полей с YAML. Если через
+две минуты версия ещё старая или отсутствует, оставьте паузу и проверьте
+SchedulerJob, монтирования, `ETL_ENV`, ошибки импорта и журнал обработки
+`/opt/airflow/logs/scheduler/*/factory.py.log`. При ошибке разбора
+прежние записи могут оставаться в метаданных.
+
+**Запуск.** Снимайте паузу по одному DAG после сверки. При `catchup=False`
+нет перебора всех пропущенных дат, но последний плановый запуск может
+начаться сразу. Перед отдельным ручным запуском убедитесь, что он нужен,
+нет незавершённых попыток и [признака сверки](#остановка-до-сверки-р94).
+Пример для out с JSON без реквизитов
+
+```bash
+docker compose exec -T airflow airflow dags unpause etl_load_out
+docker compose exec -T airflow airflow dags list-runs -d etl_load_out
+docker compose exec -T airflow airflow dags trigger etl_load_out \
+  --conf '{"load_mode":"full","delete_check":"none","direction":"pg2oracle"}'
+docker compose exec -T airflow airflow dags list-runs -d etl_load_out
+```
+
+Сверьте результат с целью, `etl.table_state` и `etl.run_log`. Для in
+используйте `etl_load_in` и `oracle2pg`. Ручной запуск на паузе останется
+в очереди. [Правила conf и повторы](#задача-загрузки-р93) общие для всех DAG.
+
+**Смена расписания или отключение.** Прекратите ручные и внешние запуски.
+Дождитесь окончания работы на старой версии. До изменения файлов поставьте
+DAG на паузу и ещё раз проверьте очередь и выполняющиеся запуски.
+
+```bash
+docker compose exec -T airflow airflow dags pause etl_load_out
+docker compose exec -T airflow airflow dags list-runs -d etl_load_out --state queued
+docker compose exec -T airflow airflow dags list-runs -d etl_load_out --state running
+```
+
+Пауза не прерывает уже выполняющуюся задачу. Если запуск попал в этот
+промежуток, проверьте `airflow tasks states-for-dag-run etl_load_out <run_id>`.
+Завершите работу с ним на старой версии до удаления DAG. Для продолжения
+запланированных задач может понадобиться временное снятие паузы с повторной
+проверкой. При `unknown` сначала выполните [сверку](#сверка-после-unknown).
+
+- Для изменения расписания обновите `schedule` и `timezone` в YAML. Как и
+  `postgres_conn_id`, эти поля остаются в файле. Повторите проверки выше,
+  дождитесь нужной версии scheduler и только тогда снимите паузу.
+- Для отключения явно задайте `enabled: false`, примените и проверьте YAML.
+  Убедитесь, что DAG исчез из свежего разбора. Пропуск id при применении
+  оставляет запись в БД со старым значением `enabled`. Сохраните состояние,
+  журнал и историю Airflow. Перед возвратом id проверьте паузу, затем
+  повторите процедуру с `enabled: true`.
+
 ### Задача загрузки Р9.3
 
 До запуска [примените YAML](#применение-yaml) и [сверьте его с БД](#проверка-потоков-и-pushdown)
@@ -588,8 +691,7 @@ docker compose exec -T airflow python /opt/airflow/tests/airflow_probe.py
 активных задач. У runner нет доступа к таблице настроек для самостоятельной
 сверки. Храните реквизиты в Connection и не передавайте их в `conf`.
 
-В контейнере фабрика Р9.5 сможет импортировать
-`from dags.etl_load import load_task` и вызвать `load_task(flow)` внутри
+В контейнере [фабрика Р9.5](dags/factory.py) вызывает `load_task(flow)` внутри
 контекста DAG для включённой записи `Integration` из `load_config`.
 [Исполнитель](dags/etl_load.py) создаёт PythonOperator с task_id `load`,
 `retries=2` и `do_xcom_push=False`. Аргументы задачи содержат четыре строки
@@ -643,7 +745,7 @@ docker compose exec -T airflow python /opt/airflow/tests/airflow_probe.py
 
 [Р9.3](../tests/acceptance/r9-load.md) проверяет отдельные попытки,
 [Р9.4](../tests/acceptance/r9-unknown.md) — изолированные DAG с scheduler.
-Рабочих расписаний пока нет.
+В [Р9.5](../tests/acceptance/r9-factory.md) проверена сохранность признака при разборе рабочих DAG.
 
 ## Проверка и повторная инициализация
 
@@ -717,7 +819,8 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 сохранить [параметры попытки](#журнал-неуспешной-попытки) при ошибке.
 [В Р9.3](#задача-загрузки-р93) проверены отдельные попытки,
 [в Р9.4](#остановка-до-сверки-р94) — остановка до сверки через scheduler.
-Рабочие расписания, обычные повторы и ночной DAG очистки остаются в следующих шагах Р9.
+[В Р9.5](#фабрика-dag-загрузки-р95) добавлены расписания загрузки. Плановые
+запуски через scheduler, обычные повторы и ночной DAG очистки остаются в следующих шагах Р9.
 
 ## Обновление с Р6
 
