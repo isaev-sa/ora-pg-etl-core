@@ -94,6 +94,12 @@ CREATE TABLE IF NOT EXISTS :"app".history_generation_dst (
     label text CONSTRAINT history_generation_label CHECK (label <> 'reject'),
     load_id bigint NOT NULL, loaded_at timestamptz NOT NULL
 );
+-- Пустые снимки продвигают состояние потока, но видимым остаётся
+-- последнее поколение, для которого в приёмнике есть строки.
+CREATE OR REPLACE VIEW :"app".history_generation_current AS
+SELECT label, load_id, loaded_at FROM :"app".history_generation_dst
+WHERE load_id = (SELECT max(load_id) FROM :"app".history_generation_dst);
+
 GRANT USAGE ON SCHEMA :"app" TO :"etl_owner";
 GRANT SELECT, INSERT, DELETE ON :"app".catalog_dst TO :"etl_owner";
 GRANT SELECT, INSERT, UPDATE ON :"app".state_dst, :"app".keyed_dst TO :"etl_owner";

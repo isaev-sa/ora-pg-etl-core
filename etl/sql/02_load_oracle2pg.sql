@@ -649,6 +649,39 @@ $$;
 REVOKE EXECUTE ON PROCEDURE etl.stage_history_hashes(text,text,text,text,bigint,bigint),
     etl.append_history_diff(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, :"etl_runner";
 
+-- Каждое вхождение строки относится к поколению, в том числе при повторе
+-- снимка. Пустое поколение сохраняет свой номер только в состоянии потока.
+CREATE OR REPLACE PROCEDURE etl.append_history_generation(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_result etl.load_result
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_stage text;
+    v_target text;
+    v_expected bigint;
+    v_load_id bigint;
+    v_loaded_at timestamptz;
+    v_inserted bigint := 0;
+BEGIN
+    CALL etl.stage_history(p_config, p_columns, p_run_id, p_state,
+                           v_stage, v_target, v_expected, v_load_id, v_loaded_at);
+    IF v_expected > 0 THEN
+        EXECUTE format('INSERT INTO %s (%s, load_id, loaded_at)
+                        SELECT %s, $1, $2 FROM pg_temp.%I',
+                       v_target, p_columns, p_columns, v_stage) USING v_load_id, v_loaded_at;
+        GET DIAGNOSTICS v_inserted = ROW_COUNT;
+        IF v_inserted <> v_expected THEN
+            RAISE EXCEPTION 'Поток %: в поколении % ожидалось % строк, вставлено %',
+                p_config.id, v_load_id, v_expected, v_inserted;
+        END IF;
+    END IF;
+    p_result := ROW(v_inserted, 0, 0, 0, NULL, v_load_id);
+END;
+$$;
+REVOKE EXECUTE ON PROCEDURE etl.append_history_generation(etl.table_config,text,bigint,etl.table_state)
+    FROM PUBLIC, :"etl_runner";
+
 -- События из перекрытия доставляются повторно. Приёмник может не иметь
 -- ключа и прав на чтение, поэтому записываем всю дельту без сопоставления.
 CREATE OR REPLACE PROCEDURE etl.append_events(
@@ -805,6 +838,11 @@ BEGIN
                  = ('History-diff', 'full', 'diff_append', 'by_hash') THEN
             CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
             CALL etl.append_history_diff(v_config, v_columns, v_run_id, v_state, v_result);
+        WHEN v_config.direction = 'oracle2pg'
+             AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
+                 = ('History-generation', 'full', 'generation', 'generation') THEN
+            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.append_history_generation(v_config, v_columns, v_run_id, v_state, v_result);
         ELSE
             RAISE EXCEPTION 'Поток %: неподдерживаемые параметры %, %, %, %, %',
                 p_id, v_config.direction, v_config.profile, v_config.load_mode,
