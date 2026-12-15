@@ -98,6 +98,7 @@ class ReadConfig(unittest.TestCase):
         self.assertEqual(outgoing.table.write_mode, "replace")
         self.assertEqual(outgoing.table.direction, "pg2oracle")
         self.assertEqual(incoming.planning.postgres_conn_id, "lab")
+        self.assertEqual(outgoing.planning.postgres_conn_id, "lab")
 
     def test_invalid_environment(self):
         for env in ("", ".", "..", "../qa-1", "/tmp/test", "a/b", r"a\b", "a\x00b", 1):
