@@ -84,11 +84,22 @@ CREATE TABLE IF NOT EXISTS :"app".keyed_dst (
     note text DEFAULT 'auto', priority int DEFAULT 17, UNIQUE (region_id, id)
 );
 CREATE TABLE IF NOT EXISTS :"app".event_dst (label text, changed_at timestamp);
+-- CHECK даёт воспроизводимый отказ INSERT. Вернувшаяся строка может
+-- иметь тот же row_hash в нескольких загрузках.
+CREATE TABLE IF NOT EXISTS :"app".history_diff_dst (
+    label text CONSTRAINT history_diff_label CHECK (label <> 'reject'),
+    load_id bigint NOT NULL, loaded_at timestamptz NOT NULL, row_hash text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS :"app".history_generation_dst (
+    label text CONSTRAINT history_generation_label CHECK (label <> 'reject'),
+    load_id bigint NOT NULL, loaded_at timestamptz NOT NULL
+);
 GRANT USAGE ON SCHEMA :"app" TO :"etl_owner";
 GRANT SELECT, INSERT, DELETE ON :"app".catalog_dst TO :"etl_owner";
 GRANT SELECT, INSERT, UPDATE ON :"app".state_dst, :"app".keyed_dst TO :"etl_owner";
 -- В PG 17 INSERT недостаточно для SHARE ROW EXCLUSIVE в etl.lock_relation.
-GRANT INSERT, MAINTAIN ON :"app".event_dst TO :"etl_owner";
+GRANT INSERT, MAINTAIN ON :"app".event_dst, :"app".history_diff_dst,
+    :"app".history_generation_dst TO :"etl_owner";
 GRANT SELECT ON :"app".catalog, :"app".catalog_empty, :"app".catalog_bad,
     :"app".state_src, :"app".versions_src, :"app".case_src, :"app".event_src TO :"etl_owner";
 
@@ -185,5 +196,15 @@ CROSS JOIN (VALUES
     ('case_full', 'case_src', 'keyed_dst', 'State-full'),
     ('event', 'event_src', 'event_dst', 'Event-append')
 ) AS cases(scenario, src_table, dst_table, profile)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode,
+                              delete_check_mode, row_hash, enabled)
+VALUES ('in_history_diff', 'oracle2pg', format('%I.history_src', :'src')::regclass,
+        format('%I.history_diff_dst', :'app')::regclass, 'History-diff', 'full',
+        'diff_append', 'by_hash', true, false),
+       ('in_history_generation', 'oracle2pg', format('%I.history_src', :'src')::regclass,
+        format('%I.history_generation_dst', :'app')::regclass, 'History-generation', 'full',
+        'generation', 'generation', false, false)
 ON CONFLICT (id) DO NOTHING;
 COMMIT;
