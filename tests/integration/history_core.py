@@ -177,17 +177,16 @@ def check_conflict():
     before = pg(SEQUENCE)
     error = pg("BEGIN;" + setup + """SET LOCAL ROLE :"runner"; CALL etl.load('in');""", failure=True)
     assert reason in error and "Поток in:" in error, error
-    for profile in TARGETS:
-        error = pg(f"""
-            BEGIN;
-            UPDATE etl.table_config SET enabled=true WHERE id='in_history_{profile}';
-            SET LOCAL ROLE :"runner";
-            CALL etl.load('in_history_{profile}');
-        """, failure=True)
-        assert "неподдерживаемые параметры" in error and "History-" + profile in error, error
+    error = pg("""
+        BEGIN;
+        UPDATE etl.table_config SET enabled=true WHERE id='in_history_generation';
+        SET LOCAL ROLE :"runner";
+        CALL etl.load('in_history_generation');
+    """, failure=True)
+    assert "неподдерживаемые параметры" in error and "History-generation" in error, error
     assert pg(SEQUENCE) == before
     assert pg(attempt("in")) == "id, label"
-    print("dedicated OID, shared State-replace and disabled dispatch OK")
+    print("dedicated OID, shared State-replace and disabled generation dispatch OK")
 
 
 def check_wait():

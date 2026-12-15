@@ -19,6 +19,7 @@ init, сохранение трасс и распознавание чтений
 | `servers`, `fixtures`, `keys`, `access` | Привязки, выдачи, ключи, данные, повторный init и публичный API |
 | [`history_fixtures`](../etl/README.md#фикстуры-history--р61) | Отключённые потоки History, снимки Oracle, прямые вставки, права и сохранность при init. [Протокол Р6.1](acceptance/history-fixtures.md) |
 | [`history_core`](../etl/README.md#внутренний-контракт-history--р62) | Снимки History, нумерация, откат, структура и отдельный приёмник generation. [Протокол Р6.2](acceptance/history-core.md) |
+| [`history_diff`](../etl/README.md#history-diff--р63) | Версии без PK, хэш всей строки, исчезновение и возврат, одно чтение, аудит INSERT, откаты и повторный init. [Сценарий 08 на XE](acceptance/history-diff.md) |
 | `dispatch`, `relations`, `integrity`, `transactions`, `replace` | Оверрайды, блокировки, видимость замены, ошибки и откат, включая две задачи Airflow |
 | `full_pg`, `full_oracle`, `delta`, `incremental`, `events` | Полное содержимое целей, watermark, версии и повторы, число чтений, pushdown и физические операции |
 | `concurrency` | Два вызова на общий OID, изменение источника во время ожидания и результат после COMMIT или ROLLBACK |
@@ -27,7 +28,8 @@ init, сохранение трасс и распознавание чтений
 запускается через `airflow tasks test` из `replace.py`.
 
 В [протоколах](acceptance/) сохранены результаты отдельных этапов.
-Матрица Р1–Р5 охватывает 18 сценариев на XE. Для основной приёмки требуется
-повтор на Oracle 19c. Сценарии 08, 09, 12, 15, 16 ждут реализации истории,
+Матрица Р1–Р5 охватывает 18 сценариев на XE, Р6.3 добавляет сценарий 08.
+Для основной приёмки требуется повтор на Oracle 19c.
+Сценарии 09, 12, 15, 16 ждут реализации History-generation,
 retention, YAML и DAG factory по [плану](../docs/implementation-plan.md).
 Пропуски и блокировки указаны отдельно от успешных проверок.

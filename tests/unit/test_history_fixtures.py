@@ -1,15 +1,25 @@
-"""Отрицательные проверки сверки исторических фикстур без Docker."""
+"""Проверки сверки исторических фикстур и результатов загрузки без Docker."""
 
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
+from history_diff import parse_time
 import history_fixtures as history
 
 
 class HistoryFixtures(unittest.TestCase):
+    def test_postgres_omits_trailing_fractional_zeros(self):
+        for fraction, microseconds in (("", 0), (".1", 100000), (".74335", 743350), (".000001", 1)):
+            with self.subTest(fraction=fraction):
+                self.assertEqual(
+                    parse_time(f"2026-12-15T05:19:41{fraction}+00:00"),
+                    datetime(2026, 12, 15, 5, 19, 41, microseconds, tzinfo=timezone.utc),
+                )
+
     def test_missing_duplicate_in_either_source(self):
         duplicate = '["A"]\n["A"]'
         for name, direct, remote in (("Oracle", '["A"]', duplicate), ("FDW", duplicate, '["A"]')):

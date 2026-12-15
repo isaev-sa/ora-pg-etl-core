@@ -26,6 +26,8 @@ def check_overrides():
          "p_id => 'in_event', p_direction => 'oracle2pg', p_load_mode => 'incremental', p_delete_check => 'none'"),
         ("out_event", "Event-append", 3, "pg2oracle", "oracle2pg",
          "'out_event', 'incremental', 'none', 'pg2oracle'"),
+        ("in_history_diff", "History-diff", 2, "oracle2pg", "pg2oracle",
+         "'in_history_diff', 'full', 'by_hash', 'oracle2pg'"),
     ]:
         watermark = {
             "Event-append": "2025-01-01 00:00:03",
@@ -37,13 +39,20 @@ def check_overrides():
             "in_versions": 'DELETE FROM :"app".state_dst;',
             "out_versions": f'UPDATE :"app".versions_src SET id={free_id};',
             "out_case_full": 'DELETE FROM :"app".case_src;',
+            # Две известные строки независимо от содержимого изменяемой history_src.
+            "in_history_diff": """
+                UPDATE etl.table_config SET source=format('%I.catalog', :'filt')::regclass
+                    WHERE id='in_history_diff';
+            """,
         }.get(flow, "")
         deleted = len(target(flow)) if profile == "State-replace" else 0
+        versions = inserted if profile == "History-diff" else 0
+        check = "none" if profile == "History-diff" else "by_hash"
         result = pg(rf"""
             BEGIN;
             {setup}
             UPDATE etl.table_config SET enabled=true, direction='{other}', load_mode='{mode}',
-                delete_check_mode='by_hash' WHERE id='{flow}';
+                delete_check_mode='{check}' WHERE id='{flow}';
             SELECT to_jsonb(c) AS saved_config FROM etl.table_config c WHERE id='{flow}' \gset
             DELETE FROM etl.table_state WHERE id='{flow}';
             SET LOCAL ROLE :"runner";
@@ -58,7 +67,7 @@ def check_overrides():
         """)
         run_id, _, fields = result.partition("|")
         assert run_id.isdigit() and fields == (
-            f"t|{profile}|{direction}|ok|{inserted}|0|{deleted}|0|{watermark}"
+            f"t|{profile}|{direction}|ok|{inserted}|0|{deleted}|{versions}|{watermark}"
         ), result
         print(flow, result)
     print("named and positional overrides OK")
@@ -86,7 +95,9 @@ def check_rejections():
         ("in", "oracle2pg", "Event-append", "incremental", "upsert", "none", None),
         ("out", "pg2oracle", "Event-append", "incremental", "append_only", "by_hash", None),
         ("in", "invalid", "Event-append", "incremental", "append_only", "none", None),
-        ("in", "oracle2pg", "History-diff", "full", "diff_append", "by_hash", None),
+        ("in", "oracle2pg", "History-diff", "full", "diff_append", "by_hash", "incremental"),
+        ("in", "oracle2pg", "History-diff", "full", "append_only", "by_hash", None),
+        ("in", "oracle2pg", "History-diff", "full", "diff_append", "generation", None),
         ("out", "pg2oracle", "History-diff", "full", "diff_append", "by_hash", None),
         ("in", "oracle2pg", "History-generation", "full", "generation", "generation", None),
         ("out", "pg2oracle", "History-generation", "full", "generation", "generation", None),
@@ -109,6 +120,8 @@ def check_rejections():
     overrides = [
         ("in_case", "p_delete_check => 'by_hash'", "oracle2pg, State-incremental, incremental, upsert, by_hash"),
         ("out_case", "p_direction => 'invalid'", "invalid, State-incremental, incremental, upsert, none"),
+        ("in_history_diff", "p_direction => 'pg2oracle'", "pg2oracle, History-diff, full, diff_append, by_hash"),
+        ("in_history_diff", "p_delete_check => 'none'", "oracle2pg, History-diff, full, diff_append, none"),
     ]
     for flow, argument, axes in overrides:
         error = pg(f"""
