@@ -38,6 +38,16 @@ BEGIN
     IF EXISTS (SELECT FROM pg_inherits WHERE inhparent = p_config.target) THEN
         RAISE EXCEPTION 'Поток %: приёмник с наследованием не поддерживается', p_config.id;
     END IF;
+    -- Номера поколений локальны для потока. Даже отключённый поток
+    -- резервирует свой приёмник, иначе max(load_id) смешает разные истории.
+    IF EXISTS (
+        SELECT FROM etl.table_config c
+         WHERE c.target = p_config.target AND c.id <> p_config.id
+           AND (c.profile = 'History-generation' OR p_config.profile = 'History-generation')
+    ) THEN
+        RAISE EXCEPTION 'Поток %: History-generation требует отдельный приёмник %',
+            p_config.id, p_config.target;
+    END IF;
 END;
 $$;
 
@@ -82,6 +92,40 @@ LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
                 ELSE t.attname::text = ANY(p_config.load_cols) END;
 $$;
 
+-- Для служебных полей ядро само подставляет значения при INSERT.
+CREATE OR REPLACE FUNCTION etl.validate_history_target(p_config etl.table_config)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_column text;
+BEGIN
+    IF p_config.load_cols && ARRAY['load_id', 'loaded_at', 'row_hash'] THEN
+        RAISE EXCEPTION 'Поток %: служебные поля истории недопустимы в load_cols (%)',
+            p_config.id, p_config.load_cols;
+    END IF;
+    -- При row_security=off в etl.load активная политика запретит INSERT
+    -- даже при наличии всех привилегий на колонки.
+    IF row_security_active(p_config.target) THEN
+        RAISE EXCEPTION 'Поток %: к приёмнику % применяется RLS', p_config.id, p_config.target;
+    END IF;
+
+    SELECT required.col INTO v_column
+      FROM (VALUES ('load_id', 'bigint'::regtype), ('loaded_at', 'timestamptz'::regtype),
+                   ('row_hash', 'text'::regtype)) AS required(col, typ)
+     WHERE (required.col <> 'row_hash' OR p_config.profile = 'History-diff')
+       AND NOT EXISTS (
+           SELECT FROM pg_attribute a
+            WHERE a.attrelid = p_config.target AND a.attnum > 0 AND NOT a.attisdropped
+              AND a.attname = required.col AND pg_basetype(a.atttypid) = required.typ
+              AND a.attgenerated = '' AND a.attidentity <> 'a'
+              AND has_column_privilege(a.attrelid, a.attnum, 'INSERT')
+       );
+    IF FOUND THEN
+        RAISE EXCEPTION 'Поток %: в % требуется доступная для записи колонка % совместимого типа',
+            p_config.id, p_config.target, v_column;
+    END IF;
+END;
+$$;
+
 -- Переносимые поля в порядке load_cols, по умолчанию в порядке приёмника.
 -- В динамический SQL попадают только имена из каталога, каждое экранировано отдельно.
 CREATE OR REPLACE FUNCTION etl.load_columns(p_config etl.table_config)
@@ -96,6 +140,9 @@ DECLARE
 BEGIN
     IF array_ndims(p_config.load_cols) > 1 THEN
         RAISE EXCEPTION 'Поток %: ожидается одномерный load_cols', p_config.id;
+    END IF;
+    IF p_config.profile IN ('History-diff', 'History-generation') THEN
+        PERFORM etl.validate_history_target(p_config);
     END IF;
     IF p_config.load_mode = 'incremental' THEN
         IF NOT EXISTS (
@@ -182,11 +229,12 @@ BEGIN
 END;
 $$;
 REVOKE EXECUTE ON FUNCTION etl.load_columns(etl.table_config),
+    etl.validate_history_target(etl.table_config),
     etl.projected_attributes(etl.table_config), etl.delta_predicate(etl.table_config,timestamp)
     FROM PUBLIC, :"etl_runner";
 
--- После begin_load читаем источник один раз. Только p_columns участвуют
--- в записи приёмника, дополнительная метка нужна до обработки дельты.
+-- После begin_load читаем источник один раз. Проекция снимка может быть
+-- шире записи приёмника для хэша истории или технической метки дельты.
 CREATE OR REPLACE PROCEDURE etl.stage_source(
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_stage text, OUT p_target text, OUT p_expected bigint, OUT p_candidate timestamp
@@ -243,7 +291,7 @@ BEGIN
 END;
 $$;
 
--- Полные профили не читают метку и не передают кандидата в finish_load.
+-- Полные профили не вычисляют кандидата watermark.
 CREATE OR REPLACE PROCEDURE etl.stage_snapshot(
     p_config etl.table_config, p_columns text, p_run_id bigint,
     OUT p_stage text, OUT p_target text, OUT p_expected bigint
@@ -256,6 +304,30 @@ BEGIN
         RAISE EXCEPTION 'Поток %: требуется полный снимок', p_config.id;
     END IF;
     CALL etl.stage_source(p_config, p_columns, p_run_id, NULL, p_stage, p_target, p_expected, v_candidate);
+END;
+$$;
+
+-- Вызывается после begin_load. Номер и время относятся ко всему запуску,
+-- включая пустой снимок. Служебные поля не добавляем в строку для хэша.
+CREATE OR REPLACE PROCEDURE etl.stage_history(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_stage text, OUT p_target text, OUT p_expected bigint,
+    OUT p_load_id bigint, OUT p_loaded_at timestamptz
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_projection text := p_columns;
+BEGIN
+    IF p_config.direction <> 'oracle2pg' OR p_config.profile NOT IN ('History-diff', 'History-generation') THEN
+        RAISE EXCEPTION 'Поток %: требуется исторический профиль oracle2pg', p_config.id;
+    END IF;
+    p_load_id := coalesce(p_state.last_load_id, 0) + 1;
+    p_loaded_at := clock_timestamp();
+    IF p_config.profile = 'History-diff' THEN
+        -- Звёздочка раскрывается в порядке колонок настроенной таблицы или представления.
+        v_projection := '*';
+    END IF;
+    CALL etl.stage_snapshot(p_config, v_projection, p_run_id, p_stage, p_target, p_expected);
 END;
 $$;
 
@@ -468,22 +540,41 @@ BEGIN
 END;
 $$;
 REVOKE EXECUTE ON PROCEDURE etl.stage_snapshot(etl.table_config,text,bigint),
+    etl.stage_history(etl.table_config,text,bigint,etl.table_state),
     etl.stage_source(etl.table_config,text,bigint,etl.table_state),
     etl.prepare_upsert(etl.table_config,text,bigint,etl.table_state),
     etl.upsert_pg(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, :"etl_runner";
 
--- NULL в кандидате означает, что профиль не продвигает watermark.
+-- NULL сохраняет прежнее значение соответствующего поля состояния.
 DO $$
 BEGIN
     IF to_regtype('etl.load_result') IS NULL THEN
         CREATE TYPE etl.load_result AS (
             inserted bigint, updated bigint, deleted bigint, new_versions bigint,
-            watermark_candidate timestamp
+            watermark_candidate timestamp, load_id_candidate bigint
         );
+    ELSIF NOT EXISTS (
+        SELECT FROM pg_attribute WHERE attrelid = 'etl.load_result'::regclass
+          AND attname = 'load_id_candidate' AND NOT attisdropped
+    ) THEN
+        -- Сохраняем OID типа и зависимости процедур установленной версии Р5.
+        ALTER TYPE etl.load_result ADD ATTRIBUTE load_id_candidate bigint;
+    END IF;
+    -- Позиционные конструкторы требуют совпадения и порядка, и типов полей.
+    IF NOT (
+        SELECT array_agg(attname ORDER BY attnum) =
+                   ARRAY['inserted','updated','deleted','new_versions',
+                         'watermark_candidate','load_id_candidate']::name[]
+           AND array_agg(atttypid::regtype ORDER BY attnum) =
+                   ARRAY['bigint','bigint','bigint','bigint','timestamp','bigint']::regtype[]
+          FROM pg_attribute
+         WHERE attrelid = 'etl.load_result'::regclass AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        RAISE EXCEPTION 'Несовместимая структура etl.load_result';
     END IF;
 END;
 $$;
-REVOKE USAGE ON TYPE etl.load_result FROM PUBLIC;
+REVOKE USAGE ON TYPE etl.load_result FROM PUBLIC, :"etl_runner";
 
 -- События из перекрытия доставляются повторно. Приёмник может не иметь
 -- ключа и прав на чтение, поэтому записываем всю дельту без сопоставления.
@@ -510,7 +601,7 @@ BEGIN
                 p_config.id, v_expected, v_inserted;
         END IF;
     END IF;
-    p_result := ROW(v_inserted, 0, 0, 0, v_candidate);
+    p_result := ROW(v_inserted, 0, 0, 0, v_candidate, NULL);
 END;
 $$;
 REVOKE EXECUTE ON PROCEDURE etl.append_events(etl.table_config,text,bigint,etl.table_state)
@@ -551,9 +642,10 @@ BEGIN
         RAISE EXCEPTION 'Запуск %: не заданы все счётчики загрузки', p_run_id;
     END IF;
 
-    INSERT INTO etl.table_state (id, last_run_id, updated_at)
-    VALUES (p_id, p_run_id, clock_timestamp())
-    ON CONFLICT (id) DO UPDATE SET last_run_id = excluded.last_run_id, updated_at = excluded.updated_at;
+    INSERT INTO etl.table_state AS s (id, last_run_id, updated_at, last_load_id)
+    VALUES (p_id, p_run_id, clock_timestamp(), p_result.load_id_candidate)
+    ON CONFLICT (id) DO UPDATE SET last_run_id = excluded.last_run_id, updated_at = excluded.updated_at,
+                                   last_load_id = coalesce(excluded.last_load_id, s.last_load_id);
     IF p_result.watermark_candidate IS NOT NULL THEN
         UPDATE etl.table_state
            SET last_watermark = p_result.watermark_candidate
