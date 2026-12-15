@@ -29,6 +29,7 @@ init, сохранение трасс, распознавание чтений �
 | [`retention_batch`](../etl/README.md#одна-порция-retention--р72) | Прямые вызовы от runner, границы трёх типов, откат, маркер и отказы без удаления. [Протокол Р7.2](acceptance/retention-batch.md) |
 | [`retention_calendar`](../etl/README.md#календарный-retention--р72а) | Месяцы и годы по Москве с текущим периодом, три типа времени, смена режима, права и сохранность при init. [Протокол Р7.2а](acceptance/retention-calendar.md) |
 | [`retention`](../etl/README.md#очистка-по-сроку-хранения--р73) | Отдельный CALL от runner, наблюдение коммитов и последней нулевой порции, оба профиля, три режима и три типа, отказы и повторный init. [Сценарий 12](acceptance/retention.md) |
+| [`retention_transactions`](../etl/README.md#транзакции-retention--р74) | Оба порядка запуска с загрузкой, XID порций, сбой FK, смена настроек и DDL, watermark, права. [Протокол Р7.4](acceptance/retention-transactions.md) |
 | `dispatch`, `relations`, `integrity`, `transactions`, `replace` | Оверрайды, блокировки, видимость замены, ошибки и откат, включая две задачи Airflow |
 | `full_pg`, `full_oracle`, `delta`, `incremental`, `events` | Полное содержимое целей, watermark, версии и повторы, число чтений, pushdown и физические операции |
 | `concurrency` | Два вызова на общий OID, изменение источника во время ожидания и результат после COMMIT или ROLLBACK |
@@ -36,8 +37,10 @@ init, сохранение трасс, распознавание чтений �
 `lab.py`, `load_trace.py` и `history_load.py` используются другими наборами. `failure_dag.py`
 запускается через `airflow tasks test` из `replace.py`.
 
-Для Р7.3 на чистом стенде последовательно выполните `retention_fixtures`,
-`retention_batch` (регрессия `rolling` в UTC), `retention_calendar` и `retention`.
+Для Р7.4 на чистом стенде последовательно выполните `retention_fixtures`,
+`retention_batch` (регрессия `rolling` в UTC), `retention_calendar`, `retention`
+и `retention_transactions`. Для последнего набора нужны исходный лаг пять минут,
+свободный id `r74_peer` и свободные имена `r74_copy`, `r74_ref` в прикладной схеме.
 Нужны пустые `retention_dst` и обе `case_src`, два отключённых потока с
 исходным правилом без строк `table_state`, Python 3.11+ и база часовых поясов IANA.
 Наборы восстанавливают данные и режимы при выходе. Номера контрольных

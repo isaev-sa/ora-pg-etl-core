@@ -109,6 +109,11 @@ BEGIN
     -- нового соседа, которого ещё не было в исходном снимке.
     LOCK TABLE etl.table_config IN SHARE MODE;
     SELECT * INTO v_config FROM etl.table_config WHERE id = p_id COLLATE "default";
+    -- Между порциями OID входит в уже принятое правило. Не берём второй
+    -- ключ в той же транзакции, даже если новая цель сама по себе допустима.
+    IF FOUND AND v_config.enabled AND v_config.target <> v_target AND p_rule IS NOT NULL THEN
+        RAISE EXCEPTION 'изменилось правило хранения';
+    END IF;
     IF NOT FOUND OR NOT v_config.enabled OR v_config.target <> v_target THEN
         RAISE EXCEPTION 'поток удалён, отключён или сменил приёмник';
     END IF;
