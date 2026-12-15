@@ -13,11 +13,11 @@ from replace import target
 
 
 @contextmanager
-def session():
-    """Держит транзакцию psql на барьере. fetch возвращает одну строку ответа."""
+def session(*, stderr=None):
+    """Держит транзакцию psql на барьере. fetch читает строку, stderr принимает трассу сеанса."""
     with subprocess.Popen(
         ["docker", "compose", "exec", "-T", *PG_COMMAND],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
     ) as process:
         def send(sql, *, fetch=False):
             process.stdin.write((sql + "\n\\echo ready\n").encode())

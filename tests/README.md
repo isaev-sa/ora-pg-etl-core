@@ -21,12 +21,22 @@ init, сохранение трасс и распознавание чтений
 | [`history_core`](../etl/README.md#внутренний-контракт-history--р62) | Снимки History, нумерация, откат, структура и отдельный приёмник generation. [Протокол Р6.2](acceptance/history-core.md) |
 | [`history_diff`](../etl/README.md#history-diff--р63) | Версии без PK, хэш всей строки, исчезновение и возврат, одно чтение, аудит INSERT, откаты и повторный init. [Сценарий 08 на XE](acceptance/history-diff.md) |
 | [`history_generation`](../etl/README.md#history-generation--р64) | Полные поколения, дубли, пустые снимки, представление, одно чтение, аудит INSERT, откаты и повторный init. [Сценарий 09 на XE](acceptance/history-generation.md) |
+| [`history_transactions`](integration/history_transactions.py) | Ошибки после записи, явный откат, видимость и свежесть снимков при конкуренции, общий приёмник diff, журнал и аудит. [Протокол Р6.5](acceptance/history-transactions.md) |
 | `dispatch`, `relations`, `integrity`, `transactions`, `replace` | Оверрайды, блокировки, видимость замены, ошибки и откат, включая две задачи Airflow |
 | `full_pg`, `full_oracle`, `delta`, `incremental`, `events` | Полное содержимое целей, watermark, версии и повторы, число чтений, pushdown и физические операции |
 | `concurrency` | Два вызова на общий OID, изменение источника во время ожидания и результат после COMMIT или ROLLBACK |
 
 `lab.py`, `load_trace.py` и `history_load.py` используются другими наборами. `failure_dag.py`
 запускается через `airflow tasks test` из `replace.py`.
+
+Для Р6.5 из `docker/` выполните `python3 -u ../tests/integration/history_transactions.py --xe`.
+На 19c уберите `--xe`. Нужны исходные отключённые потоки, обе пустые цели,
+отсутствие состояния этих потоков и пустой Oracle `history_src` либо исходные
+`leaf`, `stone`. Набор занимает также id `r65_other_diff`, создаёт триггеры
+аудита на обеих целях и временно меняет снимки Oracle. При штатном завершении
+он восстанавливает исходные наборы, включая журнал. Номера запусков расходуются.
+Трассы отдельных сеансов остаются в `TMPDIR`. Запускайте без других писателей
+в этом проекте Compose.
 
 В [протоколах](acceptance/) сохранены результаты отдельных этапов.
 Матрица Р1–Р5 охватывает 18 сценариев на XE, Р6.3 и Р6.4 добавляют 08 и 09.
