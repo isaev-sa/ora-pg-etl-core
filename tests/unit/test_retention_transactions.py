@@ -2,7 +2,7 @@
 
 from contextlib import redirect_stdout
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 import sys
@@ -61,7 +61,11 @@ class RetentionTransactions(unittest.TestCase):
                 self.verify(changed)
 
     def test_json_timestamp_precision(self):
-        for expected in ("2026-01-01T00:00:00.000001", "2026-01-01T00:00:00.1234+00:00",
-                         "2026-01-01T00:00:00"):
-            self.assertEqual(timestamp(datetime.fromisoformat(expected)), expected)
+        for value, expected in (
+            (datetime(2026, 1, 1, microsecond=1), "2026-01-01T00:00:00.000001"),
+            (datetime(2026, 1, 1, microsecond=123400, tzinfo=timezone.utc), "2026-01-01T00:00:00.1234+00:00"),
+            (datetime(2026, 1, 1), "2026-01-01T00:00:00"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(timestamp(value), expected)
         self.assertIsNone(timestamp(None))
