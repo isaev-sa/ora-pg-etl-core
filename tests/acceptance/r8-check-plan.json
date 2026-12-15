@@ -1,0 +1,17 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Foreign Scan",
+      "Operation": "Select",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Relation Name": "state_src",
+      "Alias": "p",
+      "Startup Cost": 10000.0,
+      "Total Cost": 20000.0,
+      "Plan Rows": 1000,
+      "Plan Width": 44,
+      "Oracle query": "SELECT /*27a7d096a5c74e4d*/ r2.\"ID\", r2.\"LABEL\", r2.\"CHANGED_AT\" FROM \"DEMO_DATA\".\"STATE_SRC\" r2 WHERE (r2.\"ID\" > 50) AND ((r2.\"ID\" = 9996) OR (r2.\"ID\" > 9996)) AND (r2.\"CHANGED_AT\" > (CAST ('2025-01-01 02:46:35.123456 AD' AS TIMESTAMP)))"
+    }
+  }
+]
