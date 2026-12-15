@@ -50,8 +50,8 @@ def target_rows():
     return result
 
 
-def seed_target(cutoff, name="boundary"):
-    """Заменяет цель относительно T с зоной. Возвращает ожидаемые строки по ключу."""
+def seed_target(cutoff, name="boundary", *, local_zone=UTC):
+    """Заменяет цель относительно T. Для timestamp и date использует local_zone."""
     if cutoff.utcoffset() is None:
         raise ValueError("Для T требуется часовой пояс")
     t = cutoff.astimezone(UTC)
@@ -74,8 +74,8 @@ def seed_target(cutoff, name="boundary"):
     expected = []
     statements = ['BEGIN;', 'TRUNCATE :"app".retention_dst;']
     for region, key, label, changed, delta, observed in selected:
-        stamp = changed and changed.replace(tzinfo=None)
-        business = None if delta is None else t.date() + delta * day
+        stamp = changed and changed.astimezone(local_zone).replace(tzinfo=None)
+        business = None if delta is None else t.astimezone(local_zone).date() + delta * day
         expected.append((region, key, label, stamp, business, observed))
         zone = timezone(timedelta(hours=3 if key % 2 else -7))
         local = observed and observed.astimezone(zone)
@@ -104,6 +104,7 @@ def check_objects():
           AND c.delete_check_mode='none' AND c.key_cols=ARRAY['region_id','id']
           AND c.load_cols IS NULL AND NOT c.row_hash AND c.retention_col='changed_at'
           AND c.retention_interval::text='30 days' AND c.retention_batch=10000
+          AND c.retention_mode='rolling'
         ORDER BY c.id;
     """)
     oid = pg("""
@@ -180,7 +181,8 @@ def experiment():
             pg(f"""
                 BEGIN;
                 UPDATE etl.table_config SET enabled=false, retention_col='changed_at',
-                    retention_interval=interval '30 days', retention_batch=DEFAULT
+                    retention_interval=interval '30 days', retention_batch=DEFAULT,
+                    retention_mode=DEFAULT
                 WHERE id IN ('in_retention','in_retention_full');
                 DELETE FROM etl.table_state WHERE id='{marker}';
                 DELETE FROM etl.row_state WHERE id='{marker}';
