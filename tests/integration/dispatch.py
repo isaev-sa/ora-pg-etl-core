@@ -150,7 +150,7 @@ def check_result():
         sql += rf"""
             INSERT INTO etl.run_log(id,status) VALUES ('dispatch_probe','running') RETURNING run_id \gset
             CALL etl.finish_load('dispatch_probe', :run_id,
-                ROW(11,22,33,44,timestamp '{candidate}')::etl.load_result);
+                ROW(11,22,33,44,timestamp '{candidate}',NULL)::etl.load_result);
             SELECT r.run_id,r.status,r.inserted,r.updated,r.deleted,r.new_versions,
                    r.finished_at IS NOT NULL,s.last_watermark
             FROM etl.run_log r JOIN etl.table_state s ON s.last_run_id=r.run_id AND s.id=r.id
@@ -164,7 +164,7 @@ def check_result():
     ], results
     error = pg("""
         SET ROLE :"owner";
-        CALL etl.finish_load('dispatch_probe', -1, ROW(1,NULL,3,4,NULL)::etl.load_result);
+        CALL etl.finish_load('dispatch_probe', -1, ROW(1,NULL,3,4,NULL,7)::etl.load_result);
     """, failure=True)
     assert "не заданы все счётчики" in error, error
     print("four counters and watermark candidate OK", results)
