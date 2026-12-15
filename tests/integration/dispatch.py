@@ -28,6 +28,8 @@ def check_overrides():
          "'out_event', 'incremental', 'none', 'pg2oracle'"),
         ("in_history_diff", "History-diff", 2, "oracle2pg", "pg2oracle",
          "'in_history_diff', 'full', 'by_hash', 'oracle2pg'"),
+        ("in_history_generation", "History-generation", 2, "oracle2pg", "pg2oracle",
+         "'in_history_generation', 'full', 'generation', 'oracle2pg'"),
     ]:
         watermark = {
             "Event-append": "2025-01-01 00:00:03",
@@ -39,12 +41,13 @@ def check_overrides():
             "in_versions": 'DELETE FROM :"app".state_dst;',
             "out_versions": f'UPDATE :"app".versions_src SET id={free_id};',
             "out_case_full": 'DELETE FROM :"app".case_src;',
-            # Две известные строки независимо от содержимого изменяемой history_src.
-            "in_history_diff": """
-                UPDATE etl.table_config SET source=format('%I.catalog', :'filt')::regclass
-                    WHERE id='in_history_diff';
-            """,
         }.get(flow, "")
+        if profile in ("History-diff", "History-generation"):
+            # Две известные строки независимо от содержимого изменяемой history_src.
+            setup = f"""
+                UPDATE etl.table_config SET source=format('%I.catalog', :'filt')::regclass
+                    WHERE id='{flow}';
+            """
         deleted = len(target(flow)) if profile == "State-replace" else 0
         versions = inserted if profile == "History-diff" else 0
         check = "none" if profile == "History-diff" else "by_hash"
@@ -99,7 +102,9 @@ def check_rejections():
         ("in", "oracle2pg", "History-diff", "full", "append_only", "by_hash", None),
         ("in", "oracle2pg", "History-diff", "full", "diff_append", "generation", None),
         ("out", "pg2oracle", "History-diff", "full", "diff_append", "by_hash", None),
-        ("in", "oracle2pg", "History-generation", "full", "generation", "generation", None),
+        ("in", "oracle2pg", "History-generation", "full", "generation", "generation", "incremental"),
+        ("in", "oracle2pg", "History-generation", "full", "diff_append", "generation", None),
+        ("in", "oracle2pg", "History-generation", "full", "generation", "by_hash", None),
         ("out", "pg2oracle", "History-generation", "full", "generation", "generation", None),
         ("in", "oracle2pg", "State-full", "full", "replace", "none", None),
         ("out", "pg2oracle", "State-replace", "full", "upsert", "none", None),
@@ -122,6 +127,8 @@ def check_rejections():
         ("out_case", "p_direction => 'invalid'", "invalid, State-incremental, incremental, upsert, none"),
         ("in_history_diff", "p_direction => 'pg2oracle'", "pg2oracle, History-diff, full, diff_append, by_hash"),
         ("in_history_diff", "p_delete_check => 'none'", "oracle2pg, History-diff, full, diff_append, none"),
+        ("in_history_generation", "p_direction => 'pg2oracle'", "pg2oracle, History-generation, full, generation, generation"),
+        ("in_history_generation", "p_delete_check => 'none'", "oracle2pg, History-generation, full, generation, none"),
     ]
     for flow, argument, axes in overrides:
         error = pg(f"""

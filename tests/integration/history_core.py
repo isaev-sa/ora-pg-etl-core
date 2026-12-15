@@ -1,4 +1,4 @@
-"""Р6.2. Внутренний контракт History на отдельном стенде, без реализации профилей."""
+"""Р6.2. Внутренний контракт History на отдельном стенде."""
 
 import argparse
 from collections import Counter
@@ -138,18 +138,20 @@ def check_targets():
     for profile, table in TARGETS.items():
         flow = "in_history_" + profile
         assert pg(attempt(flow)) == "label"
+        # Зависимое представление не даст испортить колонку для отрицательной
+        # пробы. Убираем его только внутри откатываемой транзакции с DDL.
+        drop_view = 'DROP VIEW :"app".history_generation_current;' if profile == "generation" else ""
+        alter = f'RESET ROLE; {drop_view} ALTER TABLE :"app".{table} {{}}; SET LOCAL ROLE :"owner";'
         for name, wrong in (("load_id", "int"), ("loaded_at", "timestamp"), ("row_hash", "varchar")):
             reject(flow, f"UPDATE etl.table_config SET load_cols=ARRAY['label','{name}'] WHERE id='{flow}';",
                    "служебные поля истории")
             if name == "row_hash" and profile == "generation":
                 continue
             for change in (f"DROP COLUMN {name}", f"ALTER COLUMN {name} TYPE {wrong} USING NULL"):
-                reject(flow, f'RESET ROLE; ALTER TABLE :"app".{table} {change}; SET LOCAL ROLE :"owner";',
-                       f"колонка {name}")
+                reject(flow, alter.format(change), f"колонка {name}")
         for change in ("ALTER COLUMN load_id ADD GENERATED ALWAYS AS IDENTITY",
                        "DROP COLUMN load_id, ADD load_id bigint GENERATED ALWAYS AS (1) STORED"):
-            reject(flow, f'RESET ROLE; ALTER TABLE :"app".{table} {change}; SET LOCAL ROLE :"owner";',
-                   "колонка load_id")
+            reject(flow, alter.format(change), "колонка load_id")
         extra = ",row_hash" if profile == "diff" else ""
         reject(flow, f"""
             RESET ROLE;
@@ -177,16 +179,15 @@ def check_conflict():
     before = pg(SEQUENCE)
     error = pg("BEGIN;" + setup + """SET LOCAL ROLE :"runner"; CALL etl.load('in');""", failure=True)
     assert reason in error and "Поток in:" in error, error
-    error = pg("""
-        BEGIN;
+    error = pg("BEGIN;" + setup + """
         UPDATE etl.table_config SET enabled=true WHERE id='in_history_generation';
         SET LOCAL ROLE :"runner";
         CALL etl.load('in_history_generation');
     """, failure=True)
-    assert "неподдерживаемые параметры" in error and "History-generation" in error, error
+    assert reason in error and f"Поток {generation}:" in error, error
     assert pg(SEQUENCE) == before
     assert pg(attempt("in")) == "id, label"
-    print("dedicated OID, shared State-replace and disabled generation dispatch OK")
+    print("dedicated generation OID and shared State-replace OK")
 
 
 def check_wait():

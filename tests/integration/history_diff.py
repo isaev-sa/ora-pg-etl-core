@@ -3,16 +3,14 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime
 from hashlib import md5
 import json
-import re
 
 from access import check_contract
 from fixtures import oracle_admin, snapshot
 from history_fixtures import SNAPSHOTS, check_objects, history_rows, seed_excluded, seed_history
-from lab import check_log, initialize, last_run_id, oracle, pg, prepare, state
-from load_trace import TRACE, source_scan, traced_pg
+from history_load import checked_load, parse_time, read_failure, rejected, skipped_insert
+from lab import initialize, last_run_id, oracle, pg, prepare, state
 
 
 FLOW = "in_history_diff"
@@ -24,44 +22,12 @@ def digest(record):
     return md5(record.encode("utf-8")).hexdigest()
 
 
-def parse_time(value):
-    """Читает timestamptz из JSON PostgreSQL с нулём или 1–6 знаками после точки."""
-    # PostgreSQL опускает конечные нули, а fromisoformat в Python 3.10
-    # принимает только 3 или 6 знаков дробной части.
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S" + (".%f" if "." in value else "") + "%z")
-
-
 def seen():
     """Возвращает всю историю наблюдений потока, включая исчезнувшие строки."""
     return json.loads(pg(f"""
         SELECT coalesce(json_object_agg(row_hash, json_build_array(first_seen_load,last_seen_load)), '{{}}')
         FROM etl.row_state WHERE id='{FLOW}';
     """))
-
-
-def attempt(setup="", cleanup=""):
-    """Вызывает публичный вход от runner, снимает планы и аудит только для этой транзакции."""
-    return f"""
-        BEGIN;
-        SET LOCAL statement_timeout='30s';
-        {setup}
-        CREATE FUNCTION pg_temp.observe() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN RAISE NOTICE 'history % %', TG_LEVEL, TG_OP; RETURN NULL; END;
-        $$;
-        CREATE TRIGGER operations AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON :"app".history_diff_dst
-            FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.observe();
-        CREATE TRIGGER writes AFTER INSERT OR UPDATE OR DELETE ON :"app".history_diff_dst
-            FOR EACH ROW EXECUTE FUNCTION pg_temp.observe();
-        {TRACE}
-        SET LOCAL ROLE :"runner";
-        CALL etl.load('{FLOW}');
-        RESET ROLE;
-        SET LOCAL auto_explain.log_min_duration=-1;
-        DROP TRIGGER writes ON :"app".history_diff_dst;
-        DROP TRIGGER operations ON :"app".history_diff_dst;
-        {cleanup}
-        COMMIT;
-    """
 
 
 class History:
@@ -74,22 +40,10 @@ class History:
 
     def load(self, rows, added, *, source="history_src", setup="", cleanup=""):
         """Сверяет один скан, DML, журнал, обе таблицы состояния и каждую версию после COMMIT."""
-        last = last_run_id()
-        output, trace = traced_pg(attempt(setup, cleanup))
         self.number += 1
         counts = (len(added), 0, 0, len(added))
-        log = check_log(last, FLOW, "History-diff", "oracle2pg", counts)
-        run = log["run_id"]
-        _, scan = source_scan(trace, run, source, len(rows), unread_target="history_diff_dst")
-        assert scan["Node Type"] == "Foreign Scan", scan
-        writes = re.findall(r"NOTICE:  history (\w+ \w+)", trace)
-        assert writes == (["ROW INSERT"] * len(added) + ["STATEMENT INSERT"] if added else []), writes
-
-        current = state(FLOW)
-        assert current["last_load_id"] == self.number and current["last_run_id"] == run, current
-        assert current["last_watermark"] is None, current
+        log, output = checked_load("diff", self.number, source, len(rows), counts, setup=setup, cleanup=cleanup)
         start, end = parse_time(log["started_at"]), parse_time(log["finished_at"])
-        assert start <= parse_time(current["updated_at"]) <= end, current
         for _, key in rows:
             self.observations.setdefault(key, [self.number, self.number])[1] = self.number
         actual = seen()
@@ -104,7 +58,7 @@ class History:
             assert start <= parse_time(stamp) <= end, (log, stamp)
             self.versions.update((label, self.number, stamp, key) for label, key in added)
         assert versions == self.versions, (versions - self.versions, self.versions - versions)
-        print(source, "run", run, "ok", counts, "load", self.number, "stamp", stamp,
+        print(source, "run", log["run_id"], "ok", counts, "load", self.number, "stamp", stamp,
               "total", versions.total(), "seen", actual)
         return output
 
@@ -156,25 +110,6 @@ def check_08(setup):
         print("08 versions", history.versions)
 
 
-def rejected(reason, setup=""):
-    """Подтверждает откат из нового сеанса и отдельно сохраняет исходную ошибку от runner."""
-    before, last = snapshot(TABLES), last_run_id()
-    started = pg("SELECT clock_timestamp();")
-    output = pg(attempt(setup), failure=True)
-    error = output[output.index("ERROR:"):]
-    assert reason in error, error
-    assert snapshot(TABLES) == before, "После отката изменились данные или метаданные"
-    pg(f"""
-        SET ROLE :"runner";
-        CALL etl.log_load_error('{FLOW}','{started}','error','{error.replace("'", "''")}');
-    """)
-    log = check_log(last, FLOW, "History-diff", "oracle2pg", (0, 0, 0, 0), error)
-    assert log["error"] == error, log
-    after = snapshot(TABLES)
-    assert all(after[k] == v for k, v in before.items() if k != "etl.run_log")
-    print("error", log["run_id"], reason, state(FLOW))
-
-
 def check_changes():
     """Проверяет дубли, частичный возврат, NULL и повтор после отказов чтения и записи."""
     with series() as history:
@@ -185,27 +120,12 @@ def check_changes():
         history.labels("other", "B")
         history.labels("nulls", "A", None)
         seed_history("next")
-        rejected("history source failure", f"""
-            SET LOCAL ROLE :"owner";
-            CREATE FUNCTION :"filt".fail_diff(text) RETURNS text LANGUAGE plpgsql AS $$
-                BEGIN RAISE EXCEPTION 'history source failure'; END;
-            $$;
-            CREATE VIEW :"filt".broken_diff AS SELECT :"filt".fail_diff(label) AS label
-                FROM :"src".history_src;
-            UPDATE etl.table_config SET source=format('%I.broken_diff', :'filt')::regclass WHERE id='{FLOW}';
-            RESET ROLE;
-        """)
+        read_failure("diff", TABLES)
         history.labels("next", "D")
         seed_history("error")
-        rejected('violates check constraint "history_diff_label"')
+        rejected("diff", TABLES, 'violates check constraint "history_diff_label"')
         seed_history("initial")
-        rejected("ожидалось 2 версий, вставлено 1", """
-            CREATE FUNCTION pg_temp.skip_one() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN IF NEW.label='B' THEN RETURN NULL; END IF; RETURN NEW; END;
-            $$;
-            CREATE TRIGGER suppress BEFORE INSERT ON :"app".history_diff_dst
-                FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_one();
-        """)
+        skipped_insert("diff", TABLES, "ожидалось 2 версий, вставлено 1")
         history.labels("initial", "A", "B")
 
 

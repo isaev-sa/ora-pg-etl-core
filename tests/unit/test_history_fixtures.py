@@ -1,5 +1,6 @@
 """Проверки сверки исторических фикстур и результатов загрузки без Docker."""
 
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -7,11 +8,30 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
-from history_diff import parse_time
+from history_generation import Generations
+from history_load import parse_time
 import history_fixtures as history
 
 
 class HistoryFixtures(unittest.TestCase):
+    def test_generation_checks_duplicates_time_and_last_nonempty_view(self):
+        start = "2026-12-15T05:00:00+00:00"
+        end = "2026-12-15T05:00:01+00:00"
+        log = {"started_at": start, "finished_at": end}
+        copies = Counter({(None, 1, start): 2})
+        single = Counter({(None, 1, start): 1})
+        changed = Counter({(None, 1, end): 2})
+        for actual, visible in ((single, copies), (copies, single), (changed, changed),
+                                (copies, Counter())):
+            with self.subTest(actual=actual, visible=visible):
+                history = Generations()
+                history.check((None, None), log, copies, copies)
+                with self.assertRaises(AssertionError):
+                    history.check((), log, actual, visible)
+        mixed = Counter([(None, 1, start), (None, 1, end)])
+        with self.assertRaises(AssertionError):
+            Generations().check((None, None), log, mixed, mixed)
+
     def test_postgres_omits_trailing_fractional_zeros(self):
         for fraction, microseconds in (("", 0), (".1", 100000), (".74335", 743350), (".000001", 1)):
             with self.subTest(fraction=fraction):
