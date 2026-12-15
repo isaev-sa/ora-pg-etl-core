@@ -5,12 +5,24 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import retention_fixtures as retention
 
 
 class RetentionFixtures(unittest.TestCase):
+    def test_moscow_midnight_keeps_the_instant(self):
+        cutoff = datetime.fromisoformat("2026-10-31T21:00:00+00:00")
+        rows = [
+            (2, 3, "fresh", datetime(2027, 1, 30), date(2027, 1, 30),
+             datetime.fromisoformat("2027-01-29T21:00:00+00:00")),
+            (2, 4, None, None, None, None),
+        ]
+        with patch.object(retention, "pg"), patch.object(retention, "target_rows", return_value=rows):
+            actual = retention.seed_target(cutoff, "repeat", local_zone=ZoneInfo("Europe/Moscow"))
+            self.assertEqual(actual, rows)
+
     def test_boundary_across_midnight_utc(self):
         # В локальной зоне T приходится на предыдущий день.
         cutoff = datetime.fromisoformat("2025-02-28T17:00:00-07:00")

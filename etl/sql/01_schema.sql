@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS etl.table_config (
   enabled boolean NOT NULL DEFAULT true
 );
 
+-- Одна и та же миграция для новой установки и для уже настроенных потоков.
+ALTER TABLE etl.table_config ADD COLUMN IF NOT EXISTS retention_mode text NOT NULL DEFAULT 'rolling';
+
 CREATE TABLE IF NOT EXISTS etl.table_state (
   id text PRIMARY KEY,
   last_watermark timestamp,

@@ -19,7 +19,54 @@ RETURNS text LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
       AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhparent = c.oid OR inhrelid = c.oid)
 $$;
 
-REVOKE EXECUTE ON FUNCTION etl.retention_profile(etl.table_config), etl.retention_target(regclass)
+-- Момент задаёт только вызывающая функция ядра. UTC нужен и для вычитания
+-- календарных компонентов скользящего интервала при смене зоны сеанса.
+CREATE OR REPLACE FUNCTION etl.retention_bound(p_mode text, p_interval interval, p_start timestamptz)
+RETURNS timestamptz LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp SET TimeZone = 'UTC' AS $$
+DECLARE
+    v_months int;
+    v_local timestamp;
+    v_bound timestamptz;
+BEGIN
+    IF p_mode IS NULL OR p_mode NOT IN ('rolling', 'calendar_month', 'calendar_year') THEN
+        RAISE EXCEPTION 'неизвестный retention_mode %', p_mode;
+    END IF;
+    IF p_interval IS NULL OR NOT isfinite(p_interval) OR p_interval <= interval '0' THEN
+        RAISE EXCEPTION 'требуется конечный положительный retention_interval';
+    END IF;
+    IF p_mode = 'rolling' THEN
+        v_bound := p_start - p_interval;
+        IF NOT isfinite(v_bound) OR v_bound >= p_start THEN
+            RAISE EXCEPTION 'retention_interval должен сдвигать порог в прошлое';
+        END IF;
+        RETURN v_bound;
+    END IF;
+
+    -- PostgreSQL хранит годы и месяцы вместе. Сравнение бинарных полей
+    -- исключает дни и время, даже если их суммарное смещение равно нулю.
+    v_months := extract(year FROM p_interval) * 12 + extract(month FROM p_interval);
+    IF v_months <= 0 OR interval_send(p_interval) <> interval_send(make_interval(months => v_months))
+       OR (p_mode = 'calendar_year' AND v_months % 12 <> 0) THEN
+        RAISE EXCEPTION 'недопустимый retention_interval для %', p_mode;
+    END IF;
+    -- Текущий период уже входит в срок хранения.
+    v_local := p_start AT TIME ZONE 'Europe/Moscow';
+    IF p_mode = 'calendar_month' THEN
+        v_local := date_trunc('month', v_local) - make_interval(months => v_months - 1);
+    ELSE
+        v_local := date_trunc('year', v_local) - make_interval(years => v_months / 12 - 1);
+    END IF;
+    v_bound := v_local AT TIME ZONE 'Europe/Moscow';
+    IF NOT isfinite(v_bound) OR v_bound > p_start THEN
+        RAISE EXCEPTION 'недопустимая календарная граница';
+    END IF;
+    RETURN v_bound;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION etl.retention_profile(etl.table_config), etl.retention_target(regclass),
+    etl.retention_bound(text,interval,timestamptz)
     FROM PUBLIC, :"etl_runner";
 
 -- Одна порция на транзакцию. Возвращает порог UTC, маркер правила для
@@ -65,11 +112,11 @@ BEGIN
     IF NOT FOUND OR NOT v_config.enabled OR v_config.target <> v_target THEN
         RAISE EXCEPTION 'поток удалён, отключён или сменил приёмник';
     END IF;
-    IF nullif(btrim(v_config.retention_col), '') IS NULL
-       OR v_config.retention_interval IS NULL OR NOT isfinite(v_config.retention_interval)
-       OR v_config.retention_interval <= interval '0' THEN
-        RAISE EXCEPTION 'требуются retention_col и конечный положительный retention_interval';
+    IF nullif(btrim(v_config.retention_col), '') IS NULL THEN
+        RAISE EXCEPTION 'требуются retention_col и retention_interval';
     END IF;
+    v_bound := etl.retention_bound(v_config.retention_mode, v_config.retention_interval,
+                                   statement_timestamp());
     IF coalesce(v_config.retention_batch, 0) <= 0 THEN
         RAISE EXCEPTION 'требуется положительный retention_batch';
     END IF;
@@ -81,16 +128,13 @@ BEGIN
           AND (NOT etl.retention_profile(c)
                OR ((c.retention_col IS NOT NULL OR c.retention_interval IS NOT NULL)
                    AND (c.retention_col IS DISTINCT FROM v_config.retention_col
+                        OR c.retention_mode <> v_config.retention_mode
                         OR interval_send(c.retention_interval) IS DISTINCT FROM
                            interval_send(v_config.retention_interval))))
     ) THEN
         RAISE EXCEPTION 'несовместимые профили или правила общей цели';
     END IF;
 
-    v_bound := statement_timestamp() - v_config.retention_interval;
-    IF NOT isfinite(v_bound) OR v_bound >= statement_timestamp() THEN
-        RAISE EXCEPTION 'retention_interval должен сдвигать порог в прошлое';
-    END IF;
     IF p_cutoff IS NULL AND p_rule IS NOT NULL THEN
         RAISE EXCEPTION 'маркер без порога';
     END IF;
@@ -132,25 +176,28 @@ BEGIN
     v_rule := jsonb_build_array(p_id, v_config.direction, v_config.profile, v_config.load_mode,
         v_config.write_mode, v_config.delete_check_mode, v_target::oid, v_column.attname,
         v_column.attnum, v_column.atttypid, v_column.atttypmod,
-        encode(interval_send(v_config.retention_interval), 'hex'), v_config.retention_batch)::text;
+        encode(interval_send(v_config.retention_interval), 'hex'), v_config.retention_batch,
+        v_config.retention_mode)::text;
     IF p_rule IS NOT NULL AND p_rule COLLATE "C" <> v_rule THEN
         RAISE EXCEPTION 'изменилось правило хранения';
     END IF;
     p_rule := v_rule;
 
-    -- Сравнение с timestamptz при TimeZone UTC сохраняет время внутри дня
-    -- и для date. Физические адреса строк нужны только в этом операторе.
+    -- Для локальных календарных значений переводим только параметр, чтобы
+    -- сохранить индекс по колонке и время внутри дня при сравнении с date.
     EXECUTE format('
         WITH batch AS MATERIALIZED (
             SELECT t.ctid FROM ONLY %1$s t
-            WHERE t.%2$I < $1
+            WHERE t.%2$I < %3$s
             ORDER BY t.%2$I, t.ctid LIMIT $2
         ), removed AS (
             DELETE FROM ONLY %1$s t USING batch b
             WHERE t.ctid = b.ctid AND t.tableoid = $3 RETURNING 1
         )
         SELECT (SELECT count(*) FROM batch), (SELECT count(*) FROM removed)',
-        v_name, v_column.attname)
+        v_name, v_column.attname,
+        CASE WHEN v_config.retention_mode <> 'rolling' AND v_column.atttypid <> 'timestamptz'::regtype
+             THEN '($1 AT TIME ZONE ''Europe/Moscow'')' ELSE '$1' END)
     INTO v_selected, p_deleted USING p_cutoff, v_config.retention_batch, v_target::oid;
     IF p_deleted <> v_selected THEN
         RAISE EXCEPTION 'выбрано строк %, удалено %', v_selected, p_deleted;

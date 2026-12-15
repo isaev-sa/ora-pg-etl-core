@@ -26,12 +26,20 @@ init, сохранение трасс и распознавание чтений
 | [`history_transactions`](integration/history_transactions.py) | Ошибки после записи, явный откат, видимость и свежесть снимков при конкуренции, общий приёмник diff, журнал и аудит. [Протокол Р6.5](acceptance/history-transactions.md) |
 | [`retention_fixtures`](../etl/README.md#фикстуры-retention--р71) | Права и блокировка общей цели, границы UTC, сохранность двух настроек, данных и метаданных при init. [Протокол Р7.1](acceptance/retention-fixtures.md) |
 | [`retention_batch`](../etl/README.md#одна-порция-retention--р72) | Прямые вызовы от runner, границы трёх типов, откат, маркер и отказы без удаления. [Протокол Р7.2](acceptance/retention-batch.md) |
+| [`retention_calendar`](../etl/README.md#календарный-retention--р72а) | Месяцы и годы по Москве с текущим периодом, три типа времени, смена режима, права и сохранность при init. [Протокол Р7.2а](acceptance/retention-calendar.md) |
 | `dispatch`, `relations`, `integrity`, `transactions`, `replace` | Оверрайды, блокировки, видимость замены, ошибки и откат, включая две задачи Airflow |
 | `full_pg`, `full_oracle`, `delta`, `incremental`, `events` | Полное содержимое целей, watermark, версии и повторы, число чтений, pushdown и физические операции |
 | `concurrency` | Два вызова на общий OID, изменение источника во время ожидания и результат после COMMIT или ROLLBACK |
 
 `lab.py`, `load_trace.py` и `history_load.py` используются другими наборами. `failure_dag.py`
 запускается через `airflow tasks test` из `replace.py`.
+
+Для Р7.2а на чистом стенде последовательно выполните `retention_fixtures`,
+`retention_batch` (регрессия `rolling` в UTC) и `retention_calendar`.
+Нужны пустые `retention_dst` и обе `case_src`, два отключённых потока с
+исходным правилом и доступная Python база часовых поясов IANA.
+Наборы восстанавливают данные и режимы при выходе. Номера контрольных
+записей журнала расходуются. Для обновления с Р7.2 нужен второй проект.
 
 Для Р6.5 из `docker/` выполните `python3 -u ../tests/integration/history_transactions.py --xe`.
 На 19c уберите `--xe`. Нужны исходные отключённые потоки, обе пустые цели,
