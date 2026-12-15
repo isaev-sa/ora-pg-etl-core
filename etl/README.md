@@ -15,6 +15,81 @@
 [в PostgreSQL](../tests/acceptance/full_pg.md) и [в Oracle](../tests/acceptance/full_oracle.md)
 описывают результаты проверки на Oracle XE.
 
+## Конфигурация YAML
+
+Для автономного чтения и модульных тестов нужен Python 3.11+ без оптимизации
+и база часовых поясов IANA. Из корня проекта подготовьте окружение.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r etl/scripts/requirements.txt
+```
+
+PyYAML разбирает файлы, для расписаний используются croniter и стандартный
+`zoneinfo`. Если системной базы IANA нет, установите `python3 -m pip install tzdata`.
+Драйвер PostgreSQL и Airflow для этого интерфейса не требуются.
+
+По умолчанию `load_config()` читает только `etl/config/integrations.base.yaml`.
+До поставки демонстрационного комплекта Р8.7 можно создать файлы в отдельном
+каталоге, например `/tmp/etl-example`. Оба файла содержат по одному списку
+словарей в UTF-8. Пример `integrations.base.yaml` для вымышленного потока
+
+```yaml
+- id: in_state
+  source: oracle_filt.active_state
+  target: app_schema.state_dst
+  profile: State-incremental
+  key_cols: [id]
+  watermark_col: changed_at
+  schedule: "*/15 * * * *"
+  timezone: Europe/Moscow
+  enabled: false
+```
+
+Файл `envs/qa.yaml` меняет расписание и проекцию этого потока.
+
+```yaml
+- id: in_state
+  schedule: "0 * * * *"
+  load_cols: [id, label]
+```
+
+Вызов из Python в корне проекта
+
+```python
+from etl.scripts.config import ConfigError, load_config
+
+try:
+    flows = load_config("qa", config_dir="/tmp/etl-example")
+except ConfigError as exc:
+    raise SystemExit(str(exc)) from None
+for flow in flows:
+    print(flow.table.id, flow.table.enabled, flow.planning.schedule)
+```
+
+Результат — кортеж неизменяемых `Integration` в порядке базы, включая
+отключённые потоки. Для примера получим `in_state False 0 * * * *`.
+`flow.table` (`TableConfig`) содержит только поля `etl.table_config`.
+Имена объектов и интервалы остаются строками, нулевой лаг допускает
+также запись `0`. Массивы представлены кортежами. В `flow.planning`
+(`Planning`) остаются `schedule`, `timezone` и `postgres_conn_id`
+(по умолчанию `lab` для стенда). Реквизиты доступа храните отдельно
+в окружении и Connections.
+
+Имя среды допускает латинские буквы, цифры, дефис и подчёркивание.
+Оверрайд может изменять только существующие `id`. Пропущенное поле
+наследуется, список заменяется целиком. Явный `null` очищает только
+поля, допускающие NULL в БД. Логические значения задавайте как
+`true` и `false`. Значения по умолчанию применяются после слияния.
+На шаге Р8.1 неуказанные оси режимов остаются `None` до проверки профиля в Р8.2.
+
+При ошибке чтения, включая отсутствие выбранной среды, неверной структуре,
+повторе ключа или `id`, неизвестном поле или неверном типе функция
+вызывает `ConfigError`. Сообщение указывает файл и, когда запись удалось
+разобрать, поток и поле. При синтаксической ошибке доступны координаты
+парсера. Чтение не применяет изменения в БД.
+
 ## Запуск
 
 Команды выполняются из корня проекта в Bash. Для штатного варианта нужен доступ
