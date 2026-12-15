@@ -75,9 +75,13 @@ _RECORD = """SELECT to_jsonb(c) || jsonb_build_object(
                  etl.retention_profile(c) FROM """
 
 
-def registered(cur) -> dict[str, dict]:
-    """Возвращает строки БД по id, включая отключённые. Ошибки SQL передаёт вызывающему."""
-    cur.execute(_RECORD + "etl.table_config c")
+def registered(cur, ids=None) -> dict[str, dict]:
+    """Возвращает строки БД по id, включая отключённые. Без фильтра читает все записи."""
+    query = _RECORD + "etl.table_config c"
+    if ids is None:
+        cur.execute(query)
+    else:
+        cur.execute(query + " WHERE id = ANY(%s::text[])", (list(ids),))
     return {row["id"]: row for row, _ in cur}
 
 
