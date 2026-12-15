@@ -18,6 +18,8 @@ from load import INITIAL, LOADED, fixtures, observe, targets
 
 
 DAG = Path(__file__).with_name("airflow_unknown_dag.py")
+FAULT = DAG.with_name("airflow_fault.py")
+HOOK = "/opt/airflow/airflow_fault.py"
 MOUNT = "/opt/airflow/r94/" + DAG.name
 DAGS = "('lab_r94_out','lab_r94_in','lab_r94_resume')"
 
@@ -49,6 +51,7 @@ def ready():
 
     wait(healthy)
     print(execute("airflow", "airflow", "jobs", "check", "--job-type", "SchedulerJob", "--local"))
+    assert execute("airflow", "sha256sum", HOOK).split()[0] == sha256(FAULT.read_bytes()).hexdigest()
     assert execute("airflow", "sha256sum", MOUNT).split()[0] == sha256(DAG.read_bytes()).hexdigest()
     assert execute("airflow", "airflow", "dags", "list-import-errors", "-o", "json") == "[]"
     wait(lambda: metadata(f"SELECT count(*) FROM dag WHERE dag_id IN {DAGS} AND is_active;") == "3")
@@ -80,7 +83,7 @@ def pause_when_idle():
 def scheduler(xe):
     """Пересоздаёт только Airflow с изолированным каталогом, затем возвращает исходный."""
     override = {"services": {"airflow": {
-        "volumes": [f"{DAG.resolve()}:{MOUNT}:ro"],
+        "volumes": [f"{DAG.resolve()}:{MOUNT}:ro", f"{FAULT.resolve()}:{HOOK}:ro"],
         "environment": {"AIRFLOW__CORE__DAGS_FOLDER": "/opt/airflow/r94"},
     }}}
     up = ["up", "-d", "--no-build", "--no-deps", "--force-recreate", "--wait", "airflow"]
