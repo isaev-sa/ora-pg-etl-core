@@ -1,0 +1,165 @@
+SET ROLE :"etl_owner";
+
+-- Те же ограничения на оси действуют для отключённых соседей по OID.
+CREATE OR REPLACE FUNCTION etl.retention_profile(p_config etl.table_config)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT p_config.direction = 'oracle2pg'
+       AND p_config.write_mode = 'upsert' AND p_config.delete_check_mode = 'none'
+       AND (p_config.profile, p_config.load_mode) IN
+           (('State-incremental', 'incremental'), ('State-full', 'full'))
+$$;
+
+-- Не передаём foreign table в lock_relation, где возможен EXPLAIN через FDW.
+CREATE OR REPLACE FUNCTION etl.retention_target(p_target regclass)
+RETURNS text LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+    SELECT format('%I.%I', n.nspname, c.relname)
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.oid = p_target AND c.relkind = 'r' AND NOT c.relispartition
+      AND n.nspname NOT IN ('etl', 'information_schema') AND n.nspname !~ '^pg_'
+      AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhparent = c.oid OR inhrelid = c.oid)
+$$;
+
+REVOKE EXECUTE ON FUNCTION etl.retention_profile(etl.table_config), etl.retention_target(regclass)
+    FROM PUBLIC, :"etl_runner";
+
+-- Одна порция на транзакцию. Возвращает порог UTC, маркер правила для
+-- продолжения и число удалённых строк. Ошибка отменяет всю порцию.
+CREATE OR REPLACE FUNCTION etl.retention_batch(
+    p_id text, INOUT p_cutoff timestamptz, INOUT p_rule text DEFAULT NULL, OUT p_deleted bigint
+)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET row_security = off SET TimeZone = 'UTC' SET DateStyle = 'ISO, YMD' SET IntervalStyle = 'postgres'
+AS $$
+DECLARE
+    v_config etl.table_config;
+    v_target regclass;
+    v_name text;
+    v_column pg_attribute;
+    v_bound timestamptz;
+    v_rule text;
+    v_selected bigint;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'требуется READ COMMITTED';
+    END IF;
+    IF EXISTS (SELECT FROM pg_locks WHERE pid = pg_backend_pid() AND granted
+               AND locktype = 'advisory' AND classid = 4543564 AND objsubid = 2) THEN
+        RAISE EXCEPTION 'только одна операция ETL в транзакции' USING ERRCODE = '25001';
+    END IF;
+
+    -- Не наследуем нечувствительную к регистру сортировку аргументов вызова.
+    SELECT * INTO v_config FROM etl.table_config WHERE id = p_id COLLATE "default";
+    IF NOT FOUND OR NOT v_config.enabled THEN
+        RAISE EXCEPTION 'поток не найден или отключён';
+    END IF;
+    IF NOT etl.retention_profile(v_config) THEN
+        RAISE EXCEPTION 'требуется профиль State-upsert oracle2pg';
+    END IF;
+    v_target := v_config.target;
+    PERFORM pg_advisory_xact_lock(4543564, v_target::oid::int);
+
+    -- Только после ожидания фиксируем правило. SHARE защищает и от появления
+    -- нового соседа, которого ещё не было в исходном снимке.
+    LOCK TABLE etl.table_config IN SHARE MODE;
+    SELECT * INTO v_config FROM etl.table_config WHERE id = p_id COLLATE "default";
+    IF NOT FOUND OR NOT v_config.enabled OR v_config.target <> v_target THEN
+        RAISE EXCEPTION 'поток удалён, отключён или сменил приёмник';
+    END IF;
+    IF nullif(btrim(v_config.retention_col), '') IS NULL
+       OR v_config.retention_interval IS NULL OR NOT isfinite(v_config.retention_interval)
+       OR v_config.retention_interval <= interval '0' THEN
+        RAISE EXCEPTION 'требуются retention_col и конечный положительный retention_interval';
+    END IF;
+    IF coalesce(v_config.retention_batch, 0) <= 0 THEN
+        RAISE EXCEPTION 'требуется положительный retention_batch';
+    END IF;
+
+    -- Обычное сравнение интервалов приравнивает месяц к 30 дням.
+    -- В бинарном представлении месяцы, дни и микросекунды независимы.
+    IF EXISTS (
+        SELECT FROM etl.table_config c WHERE c.target = v_target
+          AND (NOT etl.retention_profile(c)
+               OR ((c.retention_col IS NOT NULL OR c.retention_interval IS NOT NULL)
+                   AND (c.retention_col IS DISTINCT FROM v_config.retention_col
+                        OR interval_send(c.retention_interval) IS DISTINCT FROM
+                           interval_send(v_config.retention_interval))))
+    ) THEN
+        RAISE EXCEPTION 'несовместимые профили или правила общей цели';
+    END IF;
+
+    v_bound := statement_timestamp() - v_config.retention_interval;
+    IF NOT isfinite(v_bound) OR v_bound >= statement_timestamp() THEN
+        RAISE EXCEPTION 'retention_interval должен сдвигать порог в прошлое';
+    END IF;
+    IF p_cutoff IS NULL AND p_rule IS NOT NULL THEN
+        RAISE EXCEPTION 'маркер без порога';
+    END IF;
+    p_cutoff := coalesce(p_cutoff, v_bound);
+    IF NOT isfinite(p_cutoff) OR p_cutoff > v_bound THEN
+        RAISE EXCEPTION 'недопустимый порог хранения';
+    END IF;
+
+    IF etl.retention_target(v_target) IS NULL THEN
+        RAISE EXCEPTION 'требуется обычный локальный приёмник без наследования';
+    END IF;
+    PERFORM etl.lock_relation(v_target, true);
+    v_name := etl.retention_target(v_target);
+    IF v_name IS NULL OR to_regclass(v_name) IS DISTINCT FROM v_target THEN
+        RAISE EXCEPTION 'приёмник изменился при блокировке';
+    END IF;
+    IF NOT has_table_privilege(v_target, 'SELECT') OR NOT has_table_privilege(v_target, 'DELETE')
+       OR row_security_active(v_target) THEN
+        RAISE EXCEPTION 'нужны SELECT и DELETE без RLS';
+    END IF;
+    IF EXISTS (SELECT FROM pg_rewrite WHERE ev_class = v_target AND ev_enabled <> 'D')
+       OR EXISTS (SELECT FROM pg_trigger WHERE tgrelid = v_target AND NOT tgisinternal
+                  AND tgenabled <> 'D' AND tgtype & 8 <> 0) THEN
+        RAISE EXCEPTION 'правило или триггер DELETE на приёмнике';
+    END IF;
+    -- Каскад может затронуть свежие строки той же таблицы за пределами LIMIT.
+    IF EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND confrelid = v_target
+               AND confdeltype IN ('c', 'n', 'd')) THEN
+        RAISE EXCEPTION 'входящий внешний ключ с изменением строк при DELETE';
+    END IF;
+
+    SELECT * INTO v_column FROM pg_attribute
+    WHERE attrelid = v_target AND attnum > 0 AND NOT attisdropped
+      AND attname::text = v_config.retention_col;
+    IF NOT FOUND OR v_column.atttypid NOT IN ('date'::regtype, 'timestamp'::regtype,
+                                              'timestamptz'::regtype) THEN
+        RAISE EXCEPTION 'недопустимая колонка retention_col %', v_config.retention_col;
+    END IF;
+    v_rule := jsonb_build_array(p_id, v_config.direction, v_config.profile, v_config.load_mode,
+        v_config.write_mode, v_config.delete_check_mode, v_target::oid, v_column.attname,
+        v_column.attnum, v_column.atttypid, v_column.atttypmod,
+        encode(interval_send(v_config.retention_interval), 'hex'), v_config.retention_batch)::text;
+    IF p_rule IS NOT NULL AND p_rule COLLATE "C" <> v_rule THEN
+        RAISE EXCEPTION 'изменилось правило хранения';
+    END IF;
+    p_rule := v_rule;
+
+    -- Сравнение с timestamptz при TimeZone UTC сохраняет время внутри дня
+    -- и для date. Физические адреса строк нужны только в этом операторе.
+    EXECUTE format('
+        WITH batch AS MATERIALIZED (
+            SELECT t.ctid FROM ONLY %1$s t
+            WHERE t.%2$I < $1
+            ORDER BY t.%2$I, t.ctid LIMIT $2
+        ), removed AS (
+            DELETE FROM ONLY %1$s t USING batch b
+            WHERE t.ctid = b.ctid AND t.tableoid = $3 RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM batch), (SELECT count(*) FROM removed)',
+        v_name, v_column.attname)
+    INTO v_selected, p_deleted USING p_cutoff, v_config.retention_batch, v_target::oid;
+    IF p_deleted <> v_selected THEN
+        RAISE EXCEPTION 'выбрано строк %, удалено %', v_selected, p_deleted;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Поток %: %', p_id, SQLERRM USING ERRCODE = SQLSTATE;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION etl.retention_batch(text,timestamptz,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION etl.retention_batch(text,timestamptz,text) TO :"etl_runner";
+RESET ROLE;

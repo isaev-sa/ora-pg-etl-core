@@ -25,6 +25,7 @@ init, сохранение трасс и распознавание чтений
 | [`history_generation`](../etl/README.md#history-generation--р64) | Полные поколения, дубли, пустые снимки, представление, одно чтение, аудит INSERT, откаты и повторный init. [Сценарий 09 на XE](acceptance/history-generation.md) |
 | [`history_transactions`](integration/history_transactions.py) | Ошибки после записи, явный откат, видимость и свежесть снимков при конкуренции, общий приёмник diff, журнал и аудит. [Протокол Р6.5](acceptance/history-transactions.md) |
 | [`retention_fixtures`](../etl/README.md#фикстуры-retention--р71) | Права и блокировка общей цели, границы UTC, сохранность двух настроек, данных и метаданных при init. [Протокол Р7.1](acceptance/retention-fixtures.md) |
+| [`retention_batch`](../etl/README.md#одна-порция-retention--р72) | Прямые вызовы от runner, границы трёх типов, откат, маркер и отказы без удаления. [Протокол Р7.2](acceptance/retention-batch.md) |
 | `dispatch`, `relations`, `integrity`, `transactions`, `replace` | Оверрайды, блокировки, видимость замены, ошибки и откат, включая две задачи Airflow |
 | `full_pg`, `full_oracle`, `delta`, `incremental`, `events` | Полное содержимое целей, watermark, версии и повторы, число чтений, pushdown и физические операции |
 | `concurrency` | Два вызова на общий OID, изменение источника во время ожидания и результат после COMMIT или ROLLBACK |

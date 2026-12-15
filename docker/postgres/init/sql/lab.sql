@@ -16,6 +16,7 @@ BEGIN;
 \i /etl/01_schema.sql
 \i /etl/02_load_oracle2pg.sql
 \i /etl/03_load_pg2oracle.sql
+\i /etl/04_retention.sql
 ALTER ROLE :"etl_runner" LOGIN PASSWORD :'runner_pass';
 SELECT format('CREATE ROLE %I NOLOGIN', :'app_owner')
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_owner')

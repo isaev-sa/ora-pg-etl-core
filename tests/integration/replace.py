@@ -3,6 +3,7 @@
 import argparse
 import json
 
+from access import check_contract as check_access_contract
 from lab import check_log, execute, full_probe, initialize, last_run_id, oracle, pg, prepare, state
 from load_trace import TRACE, source_scan, traced_pg
 
@@ -54,11 +55,7 @@ def check_run(flow, expected, message=None):
 
 def check_contract():
     """Проверяет права и отказ до записи. Тестовые изменения конфига откатываются."""
-    assert pg("""
-        SELECT string_agg(proname, ',' ORDER BY proname) FROM pg_proc
-        WHERE pronamespace = 'etl'::regnamespace
-          AND has_function_privilege(:'runner', oid, 'EXECUTE');
-    """) == "load,log_load_error"
+    check_access_contract()
     for query in ('TABLE etl.table_config', 'TABLE :"src".catalog_src', 'TABLE :"dst".catalog_dst'):
         error = pg(f'SET ROLE :"runner"; {query};', failure=True)
         assert "permission denied" in error, error

@@ -6,7 +6,7 @@ from lab import initialize, pg, prepare
 
 
 # Проверяем эффективные права, в том числе через PUBLIC и членство в ролях.
-# Для двух разрешённых вызовов важны сигнатуры, а не только имена процедур.
+# Для трёх разрешённых вызовов проверяем точные сигнатуры.
 UNEXPECTED = """
     WITH roles(who) AS (VALUES ('public'::name), (:'runner'), (:'app_owner')),
     schemas AS (
@@ -22,6 +22,7 @@ UNEXPECTED = """
     )) AND has_function_privilege(who,p.oid,'EXECUTE')
        AND NOT (who=:'runner' AND p.oid IN (
            'etl.load(text,text,text,text)'::regprocedure,
+           'etl.retention_batch(text,timestamptz,text)'::regprocedure,
            'etl.log_load_error(text,timestamptz,text,text,text)'::regprocedure))
     UNION ALL
     SELECT who, 'schema', nspname FROM roles CROSS JOIN schemas
@@ -48,7 +49,7 @@ UNEXPECTED = """
 
 
 def check_contract():
-    """Требует неизменную сигнатуру Р5 и доступ runner к обеим точкам входа."""
+    """Требует неизменную сигнатуру Р5 и доступ runner к трём точкам входа."""
     signature = pg("""
         SELECT pg_get_function_arguments(oid) FROM pg_proc
         WHERE oid='etl.load(text,text,text,text)'::regprocedure AND prokind='p'
@@ -61,14 +62,27 @@ def check_contract():
         "IN p_id text, IN p_load_mode text DEFAULT NULL::text, "
         "IN p_delete_check text DEFAULT NULL::text, IN p_direction text DEFAULT NULL::text"
     ), signature
+    batch = pg("""
+        SELECT pg_get_function_arguments(oid) FROM pg_proc
+        WHERE oid='etl.retention_batch(text,timestamptz,text)'::regprocedure AND prokind='f'
+          AND NOT proretset AND prosecdef AND proowner=format('%I', :'owner')::regrole
+          AND has_function_privilege(:'runner',oid,'EXECUTE');
+    """)
+    assert batch == (
+        "p_id text, INOUT p_cutoff timestamp with time zone, "
+        "INOUT p_rule text DEFAULT NULL::text, OUT p_deleted bigint"
+    ), batch
     extra = pg(UNEXPECTED)
     assert not extra, extra
-    print("API and privileges OK", signature)
+    print("API and privileges OK", signature, batch)
 
 
 def check_detection():
     """Временные выдачи из CR-021 должны обнаруживаться до отката каждой пробы."""
     for grant, expected in [
+        ("""CREATE FUNCTION etl.retention_batch(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
+            GRANT EXECUTE ON FUNCTION etl.retention_batch(text) TO :"runner";""",
+         pg("SELECT :'runner', 'execute', 'etl.retention_batch(text)';")),
         ("GRANT EXECUTE ON PROCEDURE etl.load(text,text,text,text) TO PUBLIC;",
          "public|execute|etl.load(text,text,text,text)"),
         ('GRANT USAGE ON FOREIGN SERVER :"rs" TO :"app_owner";',
@@ -76,7 +90,7 @@ def check_detection():
     ]:
         extra = pg("BEGIN;" + grant + UNEXPECTED + "ROLLBACK;")
         assert expected in extra.splitlines(), extra
-    print("extra PUBLIC execute and application server usage detected")
+    print("extra overload, PUBLIC execute and application server usage detected")
 
 
 if __name__ == "__main__":

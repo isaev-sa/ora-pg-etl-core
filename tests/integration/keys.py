@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 
+from access import check_contract as check_access_contract
 from lab import full_probe, oracle, pg, prepare
 from relations import session, wait_for_lock
 from replace import target
@@ -169,12 +170,7 @@ def check_wait():
 
 def check_access():
     """Проверяет эффективные права runner и отсутствие EXECUTE для PUBLIC."""
-    assert pg("""
-        SELECT proname FROM pg_proc p WHERE pronamespace='etl'::regnamespace AND (
-            (proname NOT IN ('load','log_load_error') AND has_function_privilege(:'runner',oid,'EXECUTE'))
-            OR EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner)))
-                       WHERE grantee=0 AND privilege_type='EXECUTE'));
-    """) == ""
+    check_access_contract()
     error = pg('SET ROLE :"runner"; SELECT etl.load_columns(NULL);', failure=True)
     assert "permission denied for function load_columns" in error, error
     print("internal routines private OK")
