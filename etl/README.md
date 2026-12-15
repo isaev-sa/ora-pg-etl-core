@@ -4,8 +4,9 @@
 [`State-incremental`](../tests/acceptance/incremental.md) и [`Event-append`](../tests/acceptance/events.md).
 Для инкрементальных профилей используется [общее чтение дельты](../tests/acceptance/delta.md).
 В направлении Oracle → PostgreSQL доступны [History-diff](#history-diff--р63)
-и [History-generation](#history-generation--р64). Итоги Р1–Р5 на XE, открытая
-проверка на 19c и контрольные суммы собраны в [протоколе Р5.10](../tests/acceptance/stage5.md).
+и [History-generation](#history-generation--р64). [Протокол Р6.6](../tests/acceptance/stage6.md)
+содержит результаты на XE, команды обновления с Р5 и контрольные суммы.
+Проверка на 19c остаётся открытой.
 [Чек-лист](../docs/implementation-plan.md)
 и протоколы [первого этапа](../tests/acceptance/stage1.md), [диспетчера](../tests/acceptance/dispatch.md),
 [фикстур State и Event](../tests/acceptance/fixtures.md),
@@ -122,6 +123,28 @@ done
 Журнал и состояние читает администратор стенда. У runner из операций ядра
 доступны только `etl.load` и `etl.log_load_error`. Храните трассы из `TMPDIR`
 вне репозитория. Для разбора результатов см. [карту проверок](../tests/README.md).
+
+## Регрессия Р1–Р6
+
+На том же выделенном стенде сразу после [серии Р1–Р5](#регрессия-р1р5)
+выполните оставшиеся пять наборов. Сохраните `flags`, `TMPDIR` и параметры
+Compose. До конца серии оставьте демонстрационные потоки истории отключёнными,
+их цели и состояния пустыми. В Oracle допустимы исходные leaf и stone либо
+пустой history_src. Таблица case_src должна быть пустой.
+
+```bash
+for suite in history_fixtures history_core history_diff history_generation history_transactions
+do
+    python3 -u "../tests/integration/$suite.py" "${flags[@]}"
+done
+```
+
+В [полном протоколе](../tests/acceptance/stage6.md) есть единый цикл для
+20 наборов, запуск модульных тестов на Python 3.11, сверка журнала и
+[обновление с Р5](../tests/acceptance/stage6.md#обновление-с-р5-на-тех-же-томах).
+При обновлении оставьте прежние имена ролей, схем и серверов. Повторите оба
+init и проверьте сохранность конфигурации, данных, состояний и журнала до
+включения потоков History.
 
 ## Контракт загрузки
 
@@ -317,6 +340,58 @@ python3 -u ../tests/integration/fixtures.py --xe
 восстанавливает исходные наборы и настройки, очищает тестовые цели и свои
 маркеры в метаданных. Номер в последовательности журнала расходуется.
 [Результаты Р6.1](../tests/acceptance/history-fixtures.md) относятся к фикстурам.
+
+## Работа с историей
+
+Пример для выделенного стенда после завершения тестов. Администратор
+проверяет настроенные источник и цели и включает обе конфигурации.
+В первой проекции `label` задан явно, во второй выбрано пересечение без
+служебных полей. Оба источника читаются целиком. У diff даже непереносимые
+поля участвуют в хэше.
+
+```sql
+BEGIN;
+UPDATE etl.table_config
+SET enabled = true,
+    load_cols = CASE WHEN profile = 'History-diff' THEN ARRAY['label'] END
+WHERE id IN ('in_history_diff', 'in_history_generation')
+RETURNING id, direction, source, target, profile, load_mode, write_mode,
+          delete_check_mode, load_cols, row_hash;
+COMMIT;
+```
+
+От runner, с autocommit и READ COMMITTED, выполните два отдельных вызова.
+Именованные аргументы показывают допустимые разовые оверрайды.
+
+```sql
+CALL etl.load('in_history_diff', p_delete_check => 'by_hash');
+CALL etl.load('in_history_generation', p_load_mode => 'full');
+```
+
+Администратор может сверить последнюю успешную попытку и узнать, какие
+хэши присутствовали в последнем снимке. При неудаче смотрите также более
+поздние строки `run_log` по id потока. У runner нет SELECT на метаданные.
+
+```sql
+SELECT s.id, s.last_load_id, r.run_id, r.status, r.inserted, r.updated,
+       r.deleted, r.new_versions
+FROM etl.table_state s JOIN etl.run_log r ON (r.id, r.run_id) = (s.id, s.last_run_id)
+WHERE s.id IN ('in_history_diff', 'in_history_generation');
+
+SELECT h.row_hash, h.first_seen_load, h.last_seen_load,
+       h.last_seen_load = s.last_load_id AS present
+FROM etl.row_state h JOIN etl.table_state s USING (id)
+WHERE h.id = 'in_history_diff';
+```
+
+На исходных leaf и stone первая загрузка даёт 2/0/0/2 у diff и 2/0/0/0
+у generation. Повтор даёт 0/0/0/0 и 2/0/0/0 соответственно. Пустой снимок
+даёт четыре нуля и продвигает номер у обоих профилей. У diff все прежние
+хэши становятся отсутствующими, у generation видимым остаётся предыдущее
+непустое поколение. После подтверждённого отката повтор использует тот же
+свободный номер снимка. Номера журнала могут иметь пропуски.
+Перед изменением состава или порядка полей источника diff оцените, какие
+хэши поменяются. При сохранении истории сохраняйте и состояние потока.
 
 ## Внутренний контракт History · Р6.2
 

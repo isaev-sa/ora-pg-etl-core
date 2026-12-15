@@ -8,7 +8,7 @@ import json
 from access import check_contract
 from fixtures import snapshot
 from history_fixtures import SNAPSHOTS, check_objects, history_rows, seed_history
-from history_load import checked_load, parse_time, read_failure, rejected, skipped_insert
+from history_load import checked_load, parse_time, projection_probe, read_failure, rejected, skipped_insert
 from lab import initialize, last_run_id, oracle, pg, prepare, state
 
 
@@ -123,8 +123,7 @@ def check_projection():
     """Различает явную проекцию и пересечение с помощью DEFAULT в локальной тестовой цели."""
     before = snapshot(TABLES)
     for cols, ids in (("ARRAY['label']", [-1, -1]), ("NULL", [11, 12])):
-        result = pg(f"""
-            BEGIN;
+        result = projection_probe("generation", (2, 0, 0, 0), f"""
             SET LOCAL ROLE :"owner";
             CREATE TEMP TABLE projection (label text, id int DEFAULT -1, load_id bigint, loaded_at timestamptz);
             UPDATE etl.table_config SET enabled=true, source=format('%I.catalog', :'filt')::regclass,
@@ -134,16 +133,11 @@ def check_projection():
             CALL etl.load('{FLOW}');
             SET LOCAL ROLE :"owner";
             SELECT json_build_array(label,id,load_id,loaded_at) FROM projection ORDER BY label NULLS LAST;
-            SELECT s.last_load_id,s.last_watermark,r.status,r.inserted,r.updated,r.deleted,r.new_versions
-            FROM etl.table_state s JOIN etl.run_log r ON r.run_id=s.last_run_id AND r.id=s.id
-            WHERE s.id='{FLOW}';
-            ROLLBACK;
         """)
-        first, second, summary = result.splitlines()
+        first, second = result
         rows = [json.loads(first), json.loads(second)]
         assert [row[:3] for row in rows] == [["birch", ids[0], 18], [None, ids[1], 18]], rows
         assert rows[0][3] and rows[0][3] == rows[1][3], rows
-        assert summary == "18|2025-01-01 00:00:00|ok|2|0|0|0", summary
         assert snapshot(TABLES) == before, "Изменения пробы сохранились после ROLLBACK"
         print(cols, "projection", result)
 
