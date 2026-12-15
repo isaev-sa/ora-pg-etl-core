@@ -1,6 +1,7 @@
 # Проверки ядра
 
 [Запуск стенда](../etl/README.md#запуск) ·
+[Исполнитель Р9.3](acceptance/r9-load.md) ·
 [Журнал Р9.2](acceptance/r9-logging.md) ·
 [Подключение Airflow Р9.1](acceptance/r9-environment.md) ·
 [Приёмка конфигурации Р8](acceptance/stage8.md) ·
@@ -43,6 +44,7 @@ init, сохранение трасс, распознавание чтений �
 | [`retention`](../etl/README.md#очистка-по-сроку-хранения--р73) | Отдельный CALL от runner, наблюдение коммитов и последней нулевой порции, оба профиля, три режима и три типа, отказы и повторный init. [Сценарий 12](acceptance/retention.md) |
 | [`retention_transactions`](../etl/README.md#транзакции-retention--р74) | Оба порядка запуска с загрузкой, XID порций, сбой FK, смена настроек и DDL, watermark, права. [Протокол Р7.4](acceptance/retention-transactions.md) |
 | `dispatch`, `relations`, `integrity`, `transactions`, `replace` | Оверрайды, блокировки, видимость замены, ошибки и откат, включая две задачи Airflow |
+| [`load`](#исполнитель-р93) | Попытки через PostgresHook, ручной conf, откаты и отдельная запись после изменения настройки |
 | `full_pg`, `full_oracle`, `delta`, `incremental`, `events` | Полное содержимое целей, watermark, версии и повторы, число чтений, pushdown и физические операции |
 | `concurrency` | Два вызова на общий OID, изменение источника во время ожидания и результат после COMMIT или ROLLBACK |
 
@@ -247,3 +249,37 @@ SQL, скриптов init, тестового DAG, пробы, файлов з�
 не запускайте другие наборы или init. Исключите плановые записи на время
 проверки. Набор проверяет откат установки, успешное обновление и два
 повторных init без применения YAML. После этого повторите `error_log.py`.
+
+## Исполнитель Р9.3
+
+Из корня выполните общий модульный набор. [test_etl_load.py](unit/test_etl_load.py)
+проверяет вызовы и порядок работы с двумя соединениями без Airflow.
+Для [интеграции](integration/load.py) нужен **отдельный чистый проект**
+со штатными схемами и комплектом dev. Выполните её до `replace.py` и
+других загрузок. Исключите параллельные записи и плановые запуски.
+Оставьте исходные строки в обоих `catalog_dst`, свободные id `r93_*`,
+имена `r93_read` и `r93_out_read` в схеме фильтров. Для проверяемых id
+нужны пустые состояние и журнал.
+
+После [проверки готовности](../etl/README.md#подключение-airflow) задайте
+[параметры libpq](#проверки-конфигурации-р8) для администратора этого проекта.
+Из `docker/` в окружении Python 3.11+ с requirements-db.txt выполните
+
+```bash
+python3 ../etl/scripts/check.py --env dev --offline
+python3 ../etl/scripts/apply_config.py --env dev --dry-run
+python3 ../etl/scripts/apply_config.py --env dev
+python3 ../etl/scripts/check.py --env dev
+python3 -u ../tests/integration/load.py --xe
+unset PGPASSWORD
+```
+
+На 19c опустите `--xe`. В контейнере [lab_load](integration/airflow_load_dag.py)
+доступен только по явному пути. Одна задача выполняется через
+`airflow tasks test`, остальные пробы вызывают PythonOperator с объектом
+DagRun. При смене профиля отдельный тестовый сеанс ждёт освобождения
+advisory-блокировки (9303, 1). Проверка восстанавливает цели, настройки,
+состояние и журнал. Номера запусков расходуются. [Протокол](acceptance/r9-load.md)
+описывает результат отдельных попыток. Число повторов через scheduler
+проверяется отдельно в Р9.7. Для старого контракта по-прежнему используйте
+`replace.py` и его `lab_rollback`.
