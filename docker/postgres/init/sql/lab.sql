@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS :"app".versions_src (LIKE :"app".state_src);
 CREATE TABLE IF NOT EXISTS :"app".case_src (region_id int, id int, label text, changed_at timestamp);
 CREATE TABLE IF NOT EXISTS :"app".event_src (label text, changed_at timestamp);
 CREATE TABLE IF NOT EXISTS :"app".state_dst (id int PRIMARY KEY, label text, changed_at timestamp);
+CREATE TABLE IF NOT EXISTS :"app".retention_dst (
+    region_id int, id int, label text, changed_at timestamp,
+    business_date date, observed_at timestamptz, PRIMARY KEY (region_id, id)
+);
 CREATE TABLE IF NOT EXISTS :"app".keyed_dst (
     region_id int NOT NULL, id int NOT NULL CHECK (id > 0), label text, changed_at timestamp,
     note text DEFAULT 'auto', priority int DEFAULT 17, UNIQUE (region_id, id)
@@ -103,6 +107,7 @@ WHERE load_id = (SELECT max(load_id) FROM :"app".history_generation_dst);
 GRANT USAGE ON SCHEMA :"app" TO :"etl_owner";
 GRANT SELECT, INSERT, DELETE ON :"app".catalog_dst TO :"etl_owner";
 GRANT SELECT, INSERT, UPDATE ON :"app".state_dst, :"app".keyed_dst TO :"etl_owner";
+GRANT SELECT, INSERT, UPDATE, DELETE ON :"app".retention_dst TO :"etl_owner";
 -- В PG 17 INSERT недостаточно для SHARE ROW EXCLUSIVE в etl.lock_relation.
 GRANT INSERT, MAINTAIN ON :"app".event_dst, :"app".history_diff_dst,
     :"app".history_generation_dst TO :"etl_owner";
@@ -176,7 +181,7 @@ FROM (VALUES ('in', 'oracle2pg', :'filt', :'app', NULL::text[]),
 CROSS JOIN (VALUES (''), ('_empty'), ('_bad')) AS variants(suffix)
 ON CONFLICT (id) DO NOTHING;
 
--- До реализации профилей эти заготовки отключены. У пары конкурентных
+-- Для изолированных проверок эти заготовки отключены. У пары конкурентных
 -- опытов разные id и один OID приёмника. Полный upsert имеет свой профиль.
 INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode,
                               delete_check_mode, key_cols, watermark_col, load_cols, enabled)
@@ -202,6 +207,16 @@ CROSS JOIN (VALUES
     ('case_full', 'case_src', 'keyed_dst', 'State-full'),
     ('event', 'event_src', 'event_dst', 'Event-append')
 ) AS cases(scenario, src_table, dst_table, profile)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode,
+                              delete_check_mode, key_cols, watermark_col, load_cols,
+                              retention_col, retention_interval, enabled)
+SELECT id, 'oracle2pg', format('%I.case_src', :'src')::regclass,
+       format('%I.retention_dst', :'app')::regclass, profile, load_mode, 'upsert', 'none',
+       ARRAY['region_id','id'], watermark_col, NULL, 'changed_at', interval '30 days', false
+FROM (VALUES ('in_retention', 'State-incremental', 'incremental', 'changed_at'),
+             ('in_retention_full', 'State-full', 'full', NULL)) AS flows(id, profile, load_mode, watermark_col)
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode,
