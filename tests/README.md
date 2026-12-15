@@ -8,7 +8,9 @@
 [Критерии §12–13 ТЗ](../specs/ЯДРО-ETL-ТЗ.md)
 
 Подготовьте [окружение Python 3.11+ и зависимости YAML](../etl/README.md#конфигурация-yaml)
-с базой IANA. Из корня без оптимизации выполните
+с базой IANA. Для модульных тестов планов также нужен
+`python3 -m pip install 'pglast>=7,<8'`. Он входит в зависимости полной
+проверки. Из корня без оптимизации выполните
 `python3 -m unittest discover -s tests/unit -v`. [Проверки Р8](acceptance/r8-yaml.md)
 читают базу и оверрайды из временного каталога, включая пример §9 ТЗ.
 `test_profiles.py` сопоставляет матрицу из десяти комбинаций с текстом
@@ -99,6 +101,7 @@ python3 -u ../tests/integration/access.py --xe
 python3 -u ../tests/integration/config_objects.py --xe
 python3 -u ../tests/integration/config_apply.py --xe
 python3 -u ../tests/integration/config_ddl.py --xe
+python3 -u ../tests/integration/config_check.py --xe
 unset PGPASSWORD
 ```
 
@@ -122,3 +125,13 @@ stdout при отказах. Оставьте свободными схему `
 Набор сравнивает снимки объектов и данных до и после CLI. Только для новой
 таблицы в отдельной схеме он выполняет SQL от владельца этой схемы, сверяет
 каталог и откатывает каждую транзакцию. [Протокол Р8.5](acceptance/r8-ddl.md).
+
+`config_check` проверяет [валидатор](../etl/README.md#проверка-потоков-и-pushdown)
+на тех же записях init и собственных фикстурах. Оставьте свободными префикс
+id `r86_` и имена `R86 active`, `r86_local`, `r86_error` в схеме фильтров.
+До и после запусков CLI сравниваются каталог, данные обеих сторон,
+конфигурация, состояния, журнал и последовательность. Затем отдельно
+выполняются две загрузки с auto_explain и откатом. Они расходуют два
+номера журнала. Для Д4 сохраните первый JSON из вывода и сопоставьте
+с [планом XE](acceptance/r8-check-plan.json). Прежние `delta` и
+`incremental` запускайте отдельно по [протоколу](acceptance/r8-check.md).
