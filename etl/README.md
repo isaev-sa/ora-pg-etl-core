@@ -15,6 +15,153 @@
 [в PostgreSQL](../tests/acceptance/full_pg.md) и [в Oracle](../tests/acceptance/full_oracle.md)
 описывают результаты проверки на Oracle XE.
 
+## Конфигурация YAML
+
+Для автономного чтения и модульных тестов нужен Python 3.11+ без оптимизации
+и база часовых поясов IANA. Из корня проекта подготовьте окружение.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r etl/scripts/requirements.txt
+```
+
+PyYAML разбирает файлы, для расписаний используются croniter и стандартный
+`zoneinfo`. Если системной базы IANA нет, установите `python3 -m pip install tzdata`.
+Драйвер PostgreSQL и Airflow для этого интерфейса не требуются.
+
+По умолчанию `load_config()` читает только `etl/config/integrations.base.yaml`.
+До поставки демонстрационного комплекта Р8.7 можно создать файлы в отдельном
+каталоге, например `/tmp/etl-example`. Оба файла содержат по одному списку
+словарей в UTF-8. Пример `integrations.base.yaml` для вымышленного потока
+
+```yaml
+- id: in_state
+  source: oracle_filt.active_state
+  target: app_schema.state_dst
+  profile: State-incremental
+  key_cols: [id]
+  watermark_col: changed_at
+  schedule: "*/15 * * * *"
+  timezone: Europe/Moscow
+  enabled: false
+```
+
+Файл `envs/qa.yaml` меняет расписание и проекцию этого потока.
+
+```yaml
+- id: in_state
+  schedule: "0 * * * *"
+  load_cols: [id, label]
+```
+
+Вызов из Python в корне проекта
+
+```python
+from etl.scripts.config import ConfigError, load_config
+
+try:
+    flows = load_config("qa", config_dir="/tmp/etl-example")
+except ConfigError as exc:
+    raise SystemExit(str(exc)) from None
+for flow in flows:
+    print(flow.table.id, flow.table.enabled, flow.planning.schedule)
+```
+
+Результат — кортеж неизменяемых `Integration` в порядке базы, включая
+отключённые потоки. Для примера получим `in_state False 0 * * * *`.
+`flow.table` (`TableConfig`) содержит только поля `etl.table_config`.
+Имена объектов и интервалы остаются строками, нулевой лаг допускает
+также запись `0`. Массивы представлены кортежами. В `flow.planning`
+(`Planning`) остаются `schedule`, `timezone` и `postgres_conn_id`
+(по умолчанию `lab` для стенда). Реквизиты доступа храните отдельно
+в окружении и Connections.
+
+Имя среды допускает латинские буквы, цифры, дефис и подчёркивание.
+Оверрайд может изменять только существующие `id`. Пропущенное поле
+наследуется, список заменяется целиком. Явный `null` очищает только
+поля, допускающие NULL в БД. Логические значения задавайте как
+`true` и `false`. Значения по умолчанию применяются после слияния.
+Проверяются все потоки, включая `enabled: false`.
+
+При ошибке чтения, включая отсутствие выбранной среды, неверной структуре,
+повторе ключа или `id`, неизвестном поле или неверном типе функция
+вызывает `ConfigError`. Сообщение указывает файл и, когда запись удалось
+разобрать, поток и поле. При синтаксической ошибке доступны координаты
+парсера. Чтение не применяет изменения в БД.
+
+### Профили и параметры YAML
+
+Функция `load_config(env=None, *, config_dir=...)` проверяет типы каждого
+файла до слияния. Обязательные поля и совместимость параметров проверяются
+у итоговой записи. Обязательны `id`, `source`, `target`, `profile`,
+`schedule` и `timezone`. По умолчанию `direction: oracle2pg`, `enabled: true`.
+
+Для `id` и `postgres_conn_id` используйте латинские буквы, цифры, точку,
+дефис и подчёркивание. Длина `etl_load_<id>` и имени подключения ограничена
+250 знаками. Расписание задаётся строкой cron из пяти полей, например
+`"0 9 * * MON-FRI"`, часовой пояс — именем IANA, например `Europe/Moscow`.
+Идентификатор подключения из YAML понадобится Р9. Его наличие в Airflow
+при чтении файлов не проверяется.
+
+| Профиль | `load_mode` | `write_mode` | `delete_check_mode` | Направления |
+|---|---|---|---|---|
+| State-incremental | incremental | upsert | none | оба |
+| State-full | full | upsert | none | оба |
+| State-replace | full | replace | none | оба |
+| Event-append | incremental | append_only | none | оба |
+| History-diff | full | diff_append | by_hash | oracle2pg |
+| History-generation | full | generation | generation | oracle2pg |
+
+Оси режимов вычисляются по итоговому профилю. `row_hash` равен `true`
+только для History-diff. Если указать эти поля явно, как в §9 ТЗ,
+значения должны совпадать с вычисленными. При смене профиля в оверрайде
+учитываются явные значения из базы. При конфликте `ConfigError` показывает
+ожидаемое и фактическое значения. Например, следующая запись задаёт
+обратное направление со всеми тремя осями.
+
+```yaml
+- id: demo_catalog_out
+  direction: pg2oracle
+  source: app_schema.demo_catalog_out
+  target: oracle_write.demo_catalog_in
+  profile: State-replace
+  load_mode: full
+  write_mode: replace
+  delete_check_mode: none
+  schedule: "0 2 * * *"
+  timezone: Europe/Moscow
+```
+
+- `source` и `target` имеют вид `схема.объект` в PostgreSQL.
+  Можно использовать двойные кавычки, например `'src."Same name"'`.
+  Для колонок укажите точные имена в каталоге. Предельная длина каждого
+  имени — 63 байта UTF-8.
+- Для upsert обязательны `key_cols`, для incremental — `watermark_col`.
+  В списках допустимы только непустые имена без повторов и NULL. Явный
+  `load_cols` задаёт порядок, включает ключи и может опускать техническую
+  метку источника. В History запрещены служебные `load_id`, `loaded_at`
+  и `row_hash`. При `load_cols: null` ядро берёт [пересечение](#ключи-и-переносимые-колонки--р53)
+  без этих полей. Пустые списки запрещены.
+- Лаг `safety_lag` неотрицателен, по умолчанию `5 minutes`. При явном
+  NULL в модели остаётся `None`, при загрузке ядро использует пять минут.
+  Для лага и положительного срока `rolling` используйте строки с числом
+  и английской единицей времени, например `30 days`, `1 day 2 hours`
+  или время `"00:05:00"`. Компоненты со знаком минус не допускаются.
+- Очистку включает пара `retention_col` и `retention_interval` у локальных
+  State-upsert. Для сброса задайте обоим полям `null`.
+  `retention_batch` по умолчанию равен 10000, допустимы целые от 1 до
+  2147483647 и NULL при отсутствии очистки. `retention_mode` по умолчанию
+  `rolling`. Для [календарных режимов](#календарный-retention--р72а)
+  `calendar_month` и `calendar_year` укажите целые годы и/или месяцы
+  с положительной суммой месяцев. Для года сумма должна делиться на 12.
+
+В Р8.3 для сверки с БД используйте `flow.table`. При передаче массивов
+драйверу преобразуйте кортежи имён в списки с сохранением `None`.
+Разрешение имён и OID, проверка локальности цели, фактических колонок,
+FDW и точной семантики PostgreSQL interval остаются в Р8.3.
+[Протокол автономных проверок](../tests/acceptance/r8-yaml.md).
+
 ## Запуск
 
 Команды выполняются из корня проекта в Bash. Для штатного варианта нужен доступ
@@ -513,7 +660,7 @@ WHERE id IN ('in_retention', 'in_retention_full');
 Затем runner запускает [процедуру](#очистка-по-сроку-хранения--р73)
 или [одну порцию](#одна-порция-retention--р72).
 Смена режима между порциями прерывает запуск даже при том же пороге.
-Пример будущего YAML для Р8, пока конфигурация из него не применяется.
+Этот фрагмент записи YAML можно проверить автономно. Применение в БД относится к Р8.4.
 
 ```yaml
 retention_col: changed_at
