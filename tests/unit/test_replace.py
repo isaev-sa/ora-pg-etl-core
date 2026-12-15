@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -75,6 +76,44 @@ class Preflight(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "04_retention.sql"):
                 lab.prepare(xe=True)
             init.assert_not_called()
+
+    def test_airflow_config_copy(self):
+        with TemporaryDirectory() as directory, patch.dict(
+            os.environ, ETL_ENV="qa", ETL_CONFIG_DIR=directory
+        ):
+            config = Path(directory)
+            root = config / "repo"
+            base = config / "integrations.base.yaml"
+            override = config / "envs/qa.yaml"
+            paths = {
+                "lab.sh": root / "docker/airflow.sh",
+                "lab_secrets.py": root / "docker/lab_secrets.py",
+                "etl/scripts/config.py": root / "etl/scripts/config.py",
+                "etl/config/integrations.base.yaml": base,
+                "etl/config/envs/qa.yaml": override,
+                "dags/test.py": root / "etl/dags/test.py",
+            }
+            for name, path in paths.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name, encoding="utf-8")
+            hashes = "\n".join(f"{sha256(p.read_bytes()).hexdigest()}  /opt/airflow/{name}"
+                               for name, p in paths.items())
+            mounted = ["qa", "/opt/airflow/dags/test.py", hashes]
+            with patch.object(lab, "execute", side_effect=mounted):
+                lab._verify_airflow(root)
+            # После подмены копии старый контейнер видит прежние байты.
+            for name, path in paths.items():
+                with self.subTest(path=path), patch.object(lab, "execute", side_effect=mounted):
+                    path.write_text("changed", encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, name):
+                        lab._verify_airflow(root)
+                    path.write_text(name, encoding="utf-8")
+
+    def test_stale_airflow_environment_and_dags(self):
+        with patch.dict(os.environ, ETL_ENV="dev"):
+            for output, reason in [(["qa"], "ETL_ENV"), (["dev", "/opt/airflow/dags/old.py"], "dags")]:
+                with patch.object(lab, "execute", side_effect=output), self.assertRaisesRegex(AssertionError, reason):
+                    lab._verify_airflow(INTEGRATION.parents[1])
 
 
 class RepeatInit(unittest.TestCase):

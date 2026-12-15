@@ -1,6 +1,7 @@
 # Проверки ядра
 
 [Запуск стенда](../etl/README.md#запуск) ·
+[Подключение Airflow Р9.1](acceptance/r9-environment.md) ·
 [Приёмка конфигурации Р8](acceptance/stage8.md) ·
 [Регрессия Р1–Р7](../etl/README.md#регрессия-р1р7) ·
 [Протокол Р7.5](acceptance/stage7.md) ·
@@ -178,3 +179,46 @@ ROLLBACK или очистке. В другом проекте проверьт�
 `--xe`. Между фазами сохраните тома и оставьте повторный init тесту.
 После выполнения сохраните вывод, коды и удалите только собственный
 одноразовый проект с его томами. При сбое начните с чистого проекта.
+
+## Контур Airflow Р9.1
+
+В отдельных проектах с новыми томами проверьте обычный `ETL_RUNNER`
+и имя с пробелом и зарезервированным символом URI. Во втором проекте
+используйте [копию YAML и другой ETL_ENV](../etl/README.md#подключение-airflow).
+В ней сохраните демонстрационные базу и dev для [пробы](integration/airflow_probe.py),
+добавьте свой `envs/<имя>.yaml`. Пробу запускайте внутри контейнера.
+Сверьте cron и часовые пояса в строке `selected` с результатом общего
+загрузчика на хосте. Из `docker/` с экспортированными путём и именем среды
+выполните
+
+```bash
+PYTHONPATH=.. python3 - <<'PY'
+import os
+from etl.scripts.config import load_config
+flows = load_config(os.environ["ETL_ENV"], config_dir=os.environ["ETL_CONFIG_DIR"])
+print({f.table.id: (f.planning.schedule, f.planning.timezone) for f in flows if f.table.enabled})
+PY
+```
+
+В [примере r91](acceptance/r9-environment.md) у `in` ожидается
+`*/17 * * * *` в Europe/Moscow. Через `check.py --offline` проверьте
+итоговые счётчики. В этом примере успешны 12 потоков, отключены 10,
+ошибок нет. Для обеих проверок на хосте Airflow не нужен.
+
+После [проверки готовности](../etl/README.md#подключение-airflow) из `docker/`
+выполните по очереди команды для XE. Для 19c опустите `--xe`.
+
+```bash
+python3 -u ../tests/integration/access.py --xe
+python3 -u ../tests/integration/replace.py --xe
+docker compose stop -t 30
+docker compose up -d --no-build --wait
+```
+
+Повторите проверку готовности. До init наборы сверяют контрольные суммы
+SQL, скриптов init, тестового DAG, пробы, файлов запуска Airflow, загрузчика,
+базы и выбранного оверрайда, а также состав и содержимое Python-файлов
+в каталоге DAG. Экспортируйте `ETL_CONFIG_DIR` и `ETL_ENV` в оболочке тестов
+при подмене. [Отрицательная проба и протокол](acceptance/r9-environment.md)
+показывают отказ при устаревшем монтировании. На этом этапе плановых DAG нет.
+Тестовый `lab_rollback` запускается только через `--subdir` в `replace.py`.

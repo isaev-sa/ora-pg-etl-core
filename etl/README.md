@@ -128,8 +128,8 @@ for flow in flows:
 дефис и подчёркивание. Длина `etl_load_<id>` и имени подключения ограничена
 250 знаками. Расписание задаётся строкой cron из пяти полей, например
 `"0 9 * * MON-FRI"`, часовой пояс — именем IANA, например `Europe/Moscow`.
-Идентификатор подключения из YAML понадобится Р9. Его наличие в Airflow
-при чтении файлов не проверяется.
+Идентификатор подключения остаётся в YAML. Его наличие в Airflow
+при чтении файлов не проверяется. На стенде доступно [подключение lab](#подключение-airflow).
 
 | Профиль | `load_mode` | `write_mode` | `delete_check_mode` | Направления |
 |---|---|---|---|---|
@@ -518,6 +518,68 @@ READ_SERVER и WRITE_SERVER. AF_USER и WEB_USER задают пользоват
 прерывает установку. Проверить отказы можно из `docker/` командой
 `python3 -u ../tests/integration/servers.py` (на XE добавьте `--xe`). Смена имён на существующем томе потребует миграции.
 
+### Подключение Airflow
+
+У `AF_USER` своя БД метаданных `airflow`. Для задач используйте
+`PostgresHook(postgres_conn_id="lab")`. [LabBackend](../docker/lab_secrets.py)
+формирует JSON подключения к БД `lab` из `ETL_RUNNER` и `RUNNER_PASS` в каждом
+процессе Airflow, включая `docker compose exec`. Запись в БД метаданных
+для этого подключения не нужна. Используйте только тестовые пароли.
+Задайте разные имена для runner, владельцев и администратора. Для нового
+проекта допустимо, например, `export ETL_RUNNER='etl runner@r9'`.
+Оставьте тестовый пароль по умолчанию или задайте его до создания томов.
+Для проверки используйте Hook без печати URI, окружения и реквизитов.
+
+В образе с Python 3.11 переменная `PYTHONPATH=/opt/airflow` позволяет читать
+конфигурацию из любого рабочего каталога. Пример для кода в контейнере
+
+```python
+import os
+from etl.scripts.config import load_config
+
+base = load_config()
+flows = load_config(os.environ["ETL_ENV"])
+```
+
+В `/opt/airflow/etl/scripts` и `/opt/airflow/etl/config` доступны модули Р8 и YAML
+только для чтения. В `/opt/airflow/dags` монтируется только `etl/dags/`.
+Фабрика появится в Р9.5. Запуск контейнера и импорт не применяют YAML в БД.
+Регистрацию выполняйте [отдельно](#применение-yaml).
+
+По умолчанию `ETL_ENV=dev`. Для проверки своей копии из `docker/` в оболочке
+выделенного проекта с активной .venv до `up` выполните
+
+```bash
+export ETL_CONFIG_DIR="$(mktemp -d)" ETL_ENV=dev
+cp -R ../etl/config/. "$ETL_CONFIG_DIR/"
+chmod 755 "$ETL_CONFIG_DIR"
+python3 ../etl/scripts/check.py --env "$ETL_ENV" --config-dir "$ETL_CONFIG_DIR" --offline
+docker compose config -q
+docker compose up -d --no-build --wait
+```
+
+Используйте абсолютный путь к каталогу с вымышленными данными, доступными
+для чтения пользователю контейнера. Сохраните экспорты для Compose и тестов,
+передавайте CLI хоста те же `--env` и `--config-dir`. Внутри контейнера
+путь к YAML остаётся штатным. После смены пути или окружения повторите
+`docker compose up -d --no-build --wait`. Чтобы вернуться к штатному YAML,
+снимите обе переменные и снова выполните `up` перед удалением временной копии.
+
+Проверка готовности со штатными базой и dev из `docker/`
+
+```bash
+docker compose ps
+docker compose exec -T airflow curl -fsS localhost:8080/health
+docker compose exec -T airflow airflow jobs check --job-type SchedulerJob --local
+docker compose exec -T airflow airflow dags list-import-errors -o json
+docker compose exec -T airflow python /opt/airflow/tests/airflow_probe.py
+```
+
+Ожидаются три healthy, healthy у metadatabase и scheduler, один живой SchedulerJob
+и `[]` ошибок импорта. Проба проверяет версии Airflow и Python, зависимости,
+загрузчик и обе сессии. В `lab` ожидаются runner, READ COMMITTED и шесть отказов
+42501 при прямом чтении. [Протокол Р9.1](../tests/acceptance/r9-environment.md).
+
 ## Проверка и повторная инициализация
 
 Из каталога `docker/` на выделенном тестовом контуре выполните команду ниже.
@@ -567,10 +629,10 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
    пропускает все записи. Результат загрузки проверяйте отдельно.
 
 [Воспроизведение на заполненных томах](../tests/acceptance/stage8.md#обновление-с-р7)
-использует только вымышленные данные. Перед переходом к Р9 нужны
-отдельные Connections для runner и сохранение эффективных параметров
-попытки при ошибке. Проверка расписаний, запрета автоматического повтора
-при unknown и ночного DAG очистки остаётся в Р9.
+использует только вымышленные данные. В Р9.1 для runner настроено
+[подключение lab](#подключение-airflow). Сохранение параметров попытки
+при ошибке, проверка расписаний, запрета автоматического повтора
+при unknown и ночного DAG очистки остаются в следующих шагах Р9.
 
 ## Обновление с Р6
 
