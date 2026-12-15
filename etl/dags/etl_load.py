@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -20,7 +21,11 @@ class Attempt:
     direction: str
 
 
-class UncertainLoad(Exception):
+class LoadStopped(Exception):
+    """Для продолжения требуется проверка оператора."""
+
+
+class UncertainLoad(LoadStopped):
     """Нет подтверждения COMMIT или ROLLBACK. Повтор до сверки опасен."""
 
     def __init__(self, attempt: Attempt, phase: str):
@@ -64,61 +69,100 @@ def _session(connect):
         yield conn, cursor
 
 
-def run_load(connect, *, flow_id: str, profile: str, base_direction: str, dag_run=None) -> None:
-    """Выполняет один CALL через фабрику новых соединений psycopg2.
+def _record_failure(connect, attempt, status, failure):
+    # Процедура не принимает пустое сообщение, например у KeyboardInterrupt.
+    try:
+        with _session(connect) as (conn, cursor):
+            message = str(failure) or type(failure).__name__
+            cursor.execute(
+                "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)",
+                (attempt.flow_id, attempt.started_at, status, message,
+                 attempt.direction, attempt.profile),
+            )
+            conn.commit()
+    except BaseException as log_error:
+        failure.add_note(f"Запись {status} в etl.run_log не подтверждена ({type(log_error).__name__})")
 
-    Проверяет типы ручных параметров до соединения. При успехе фиксирует
-    результат ядра. После отката отдельно журналирует ошибку и передаёт
-    исходное исключение. Без подтверждения исхода возбуждает UncertainLoad.
+
+def _hold(guard, attempt, phase):
+    try:
+        guard.hold(attempt.started_at, phase)
+    except BaseException as exc:
+        # Не переносим параметры соединения с metastore в журнал загрузок.
+        raise RuntimeError(f"Сохранение признака сверки не подтверждено ({type(exc).__name__})") from None
+
+
+def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str, dag_run=None) -> None:
+    """Выполняет один CALL, если для потока нет незавершённой сверки.
+
+    После подтверждённого отката передаёт исходную ошибку для повтора.
+    Неопределённый исход и невозможность проверки требуют остановки.
+    Неуспех журналируется после закрытия первого сеанса.
     """
+    try:
+        pending = guard.pending()
+    except BaseException as exc:
+        raise LoadStopped(f"Поток {flow_id}: проверка сверки недоступна ({type(exc).__name__})") from None
+    if pending:
+        raise LoadStopped(f"Поток {flow_id}: требуется сверка предыдущей попытки")
+
     mode, delete, direction = _overrides(dag_run)
+    uncertain = None
     with _session(connect) as (conn, cursor):
         attempt = Attempt(flow_id, datetime.now(timezone.utc), profile,
                           base_direction if direction is None else direction)
-        # В Airflow 2.9 таймаут и остановка задачи наследуют BaseException.
-        # Даже прерывание во время COMMIT не означает подтверждённый откат.
+        # Таймаут и остановка задачи Airflow наследуют BaseException.
         try:
             cursor.execute("CALL etl.load(%s, %s, %s, %s)", (flow_id, mode, delete, direction))
+            _hold(guard, attempt, "COMMIT")
         except BaseException as exc:
+            failure = exc
             try:
                 conn.rollback()
             except BaseException as rollback_error:
-                raise UncertainLoad(attempt, "ROLLBACK") from rollback_error
-            failure = exc
+                uncertain = "ROLLBACK"
+                failure = rollback_error
+                try:
+                    _hold(guard, attempt, uncertain)
+                except RuntimeError as hold_error:
+                    failure.add_note(str(hold_error))
         else:
             try:
                 conn.commit()
             except BaseException as commit_error:
-                raise UncertainLoad(attempt, "COMMIT") from commit_error
-            return
+                # Даже успешный последующий rollback не доказывает откат COMMIT.
+                uncertain = "COMMIT"
+                failure = commit_error
+            else:
+                try:
+                    guard.release()
+                except BaseException as exc:
+                    raise LoadStopped(
+                        f"Поток {flow_id}: COMMIT подтверждён, снятие признака сверки "
+                        f"не подтверждено ({type(exc).__name__})"
+                    ) from None
+                return
 
-    # Здесь первый сеанс уже закрыт, а полный откат подтверждён.
-    try:
-        with _session(connect) as (log_conn, log_cursor):
-            # Процедура не принимает пустое сообщение, например у KeyboardInterrupt.
-            message = str(failure) or type(failure).__name__
-            log_cursor.execute(
-                "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)",
-                (attempt.flow_id, attempt.started_at, "error", message,
-                 attempt.direction, attempt.profile),
-            )
-            log_conn.commit()
-    except BaseException as log_error:
-        # При прерывании отдельной записи всё равно передаём исходную ошибку CALL.
-        failure.add_note(f"Запись ошибки в etl.run_log не подтверждена ({type(log_error).__name__})")
+    _record_failure(connect, attempt, "unknown" if uncertain else "error", failure)
+    if uncertain:
+        raise UncertainLoad(attempt, uncertain) from failure
     raise failure
 
 
-def execute_load(*, flow_id, profile, base_direction, postgres_conn_id, dag_run):
-    """Принимает dag_run из контекста PythonOperator и запрещает повтор при UncertainLoad."""
+def execute_load(*, flow_id, profile, base_direction, postgres_conn_id, dag_run, ti=None):
+    """Берёт запуск и попытку из контекста PythonOperator. При остановке запрещает retry."""
     from airflow.exceptions import AirflowFailException
     from airflow.providers.postgres.hooks.postgres import PostgresHook
 
+    from .etl_reconcile import Guard
+
+    guard = Guard(os.environ["ETL_ENV"], flow_id, getattr(dag_run, "run_id", None) or "direct",
+                  ti.try_number if ti is not None else 1)
     hook = PostgresHook(postgres_conn_id=postgres_conn_id)
     try:
-        run_load(hook.get_conn, flow_id=flow_id, profile=profile,
+        run_load(hook.get_conn, guard=guard, flow_id=flow_id, profile=profile,
                  base_direction=base_direction, dag_run=dag_run)
-    except UncertainLoad as exc:
+    except LoadStopped as exc:
         raise AirflowFailException(str(exc)) from exc
 
 
