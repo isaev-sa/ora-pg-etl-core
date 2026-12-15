@@ -297,18 +297,23 @@ def check_targets():
     print("physical and logical keys, explicit values and defaults OK", old, new)
 
 
-def snapshot():
-    """Возвращает полные упорядоченные наборы, включая повторы и все поля метаданных."""
+def snapshot(tables=None):
+    """Возвращает полные наборы с повторами. По умолчанию сверяет объекты Р5.2."""
+    if tables is None:
+        tables = {
+            ':"app"': ('state_src', 'versions_src', 'case_src', 'event_src',
+                       'state_dst', 'keyed_dst', 'event_dst'),
+            ':"src"': ('state_src', 'versions_src', 'case_src', 'event_src'),
+            ':"dst"': ('state_dst', 'keyed_dst', 'event_dst'),
+        }
+    # Метаданные входят в каждую проверку повторного init.
     tables = {
+        **tables,
         'etl': ('table_config', 'table_state', 'row_state', 'run_log'),
-        ':"app"': ('state_src', 'versions_src', 'case_src', 'event_src',
-                   'state_dst', 'keyed_dst', 'event_dst'),
-        ':"src"': ('state_src', 'versions_src', 'case_src', 'event_src'),
-        ':"dst"': ('state_dst', 'keyed_dst', 'event_dst'),
     }
     queries = []
     for schema, names in tables.items():
-        # Локальную event_dst читает администратор. Для FDW нужен mapping владельца.
+        # Локальные цели читает администратор. Для FDW нужен mapping владельца.
         queries.append('SET ROLE :"owner";' if schema in (':"src"', ':"dst"') else 'RESET ROLE;')
         for name in names:
             table = f"{schema}.{name}"

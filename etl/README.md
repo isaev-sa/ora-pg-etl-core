@@ -277,6 +277,44 @@ python3 -u ../tests/integration/fixtures.py --xe
 замене изменённой строки через DELETE и INSERT, нужно прочитать эти четыре поля
 до удаления и передать их явно. Тест проверяет это отдельными операциями FDW.
 
+## Фикстуры History · Р6.1
+
+На [выделенном стенде](#запуск) из `docker/` выполните
+`python3 -u ../tests/integration/history_fixtures.py --xe` (на 19c уберите
+`--xe`). Запускайте отдельно от других тестов. Нужны исходные настройки
+двух потоков, пустые цели History и пустая Oracle `case_src`. В Oracle
+`history_src` допустимы исходные `leaf`, `stone` либо пустой набор.
+
+| Отключённый поток | Приёмник в APP_SCHEMA | Профиль | Режим записи | Проверка удалений |
+|---|---|---|---|---|
+| `in_history_diff` | `history_diff_dst` | History-diff | diff_append | by_hash |
+| `in_history_generation` | `history_generation_dst` | History-generation | generation | generation |
+
+Оба потока читают `history_src` без ключа и watermark в режиме `full`.
+Переносится `label`. Обе цели требуют `load_id` и `loaded_at`, только diff
+требует `row_hash`. Повторы хэша допустимы. Владельцу ядра выданы INSERT
+и MAINTAIN для блокировки. Реальные данные цели читает администратор стенда.
+
+[Модуль фикстур](../tests/integration/history_fixtures.py) доступен следующим тестам.
+
+- `seed_history(name)` заменяет снимок в Oracle, фиксирует и сверяет все строки через
+  SQL*Plus и FDW. Для повтора дважды задайте `initial` (A,B). Для частичного
+  исчезновения и возврата задайте `single` (A), затем снова `initial`.
+  В `SNAPSHOTS` есть также `changed`, `other`, `next`, `duplicates`, `nulls`,
+  `empty` и `error`. В последнем наборе метка `reject` нарушает CHECK обеих целей.
+- Для проверки поля вне проекции укажите в конфигурации Oracle `case_src`
+  и `load_cols=ARRAY['label']`. Вызовы `seed_excluded(changed=False)` и
+  `seed_excluded(changed=True)` заменяют снимок, меняя только `id` с 1 на 2.
+- `history_rows("diff")` и `history_rows("generation")` возвращают
+  `Counter` кортежей в порядке колонок цели, включая время в UTC.
+
+Скрипт временно меняет обе конфигурации, перезаписывает два источника Oracle,
+выполняет прямые вставки PostgreSQL и дважды повторяет init. При выходе
+восстанавливает исходные наборы и настройки, очищает тестовые цели и свои
+маркеры в метаданных. Номер в последовательности журнала расходуется.
+[Результаты Р6.1](../tests/acceptance/history-fixtures.md) относятся к фикстурам.
+Вызовы `etl.load` для History остаются недоступны.
+
 ## Ключи и переносимые колонки · Р5.3
 
 Внутри `etl.begin_load` проверка выполняется до ожидания и повторяется под

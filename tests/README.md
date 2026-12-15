@@ -17,6 +17,7 @@ init, сохранение трасс и распознавание чтений
 | Наборы в `integration/` | Что проверяют |
 |---|---|
 | `servers`, `fixtures`, `keys`, `access` | Привязки, выдачи, ключи, данные, повторный init и публичный API |
+| [`history_fixtures`](../etl/README.md#фикстуры-history--р61) | Отключённые потоки History, снимки Oracle, прямые вставки, права и сохранность при init. [Протокол Р6.1](acceptance/history-fixtures.md) |
 | `dispatch`, `relations`, `integrity`, `transactions`, `replace` | Оверрайды, блокировки, видимость замены, ошибки и откат, включая две задачи Airflow |
 | `full_pg`, `full_oracle`, `delta`, `incremental`, `events` | Полное содержимое целей, watermark, версии и повторы, число чтений, pushdown и физические операции |
 | `concurrency` | Два вызова на общий OID, изменение источника во время ожидания и результат после COMMIT или ROLLBACK |
