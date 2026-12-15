@@ -6,7 +6,7 @@ from lab import initialize, pg, prepare
 
 
 # Проверяем эффективные права, в том числе через PUBLIC и членство в ролях.
-# Для трёх разрешённых вызовов проверяем точные сигнатуры.
+# Для четырёх разрешённых вызовов проверяем точные сигнатуры.
 UNEXPECTED = """
     WITH roles(who) AS (VALUES ('public'::name), (:'runner'), (:'app_owner')),
     schemas AS (
@@ -22,6 +22,7 @@ UNEXPECTED = """
     )) AND has_function_privilege(who,p.oid,'EXECUTE')
        AND NOT (who=:'runner' AND p.oid IN (
            'etl.load(text,text,text,text)'::regprocedure,
+           'etl.retention(text)'::regprocedure,
            'etl.retention_batch(text,timestamptz,text)'::regprocedure,
            'etl.log_load_error(text,timestamptz,text,text,text)'::regprocedure))
     UNION ALL
@@ -49,19 +50,35 @@ UNEXPECTED = """
 
 
 def check_contract():
-    """Требует неизменную сигнатуру Р5 и доступ runner к трём точкам входа."""
+    """Проверяет параметры, режимы безопасности и доступ runner к четырём операциям."""
     signature = pg("""
         SELECT pg_get_function_arguments(oid) FROM pg_proc
         WHERE oid='etl.load(text,text,text,text)'::regprocedure AND prokind='p'
+          AND prosecdef AND proowner=format('%I', :'owner')::regrole
           AND has_schema_privilege(:'runner','etl','USAGE')
-          AND has_function_privilege(:'runner',oid,'EXECUTE')
-          AND has_function_privilege(:'runner',
-              'etl.log_load_error(text,timestamptz,text,text,text)','EXECUTE');
+          AND has_function_privilege(:'runner',oid,'EXECUTE');
     """)
     assert signature == (
         "IN p_id text, IN p_load_mode text DEFAULT NULL::text, "
         "IN p_delete_check text DEFAULT NULL::text, IN p_direction text DEFAULT NULL::text"
     ), signature
+    logger = pg("""
+        SELECT pg_get_function_arguments(oid) FROM pg_proc
+        WHERE oid='etl.log_load_error(text,timestamptz,text,text,text)'::regprocedure
+          AND prokind='p' AND prosecdef AND proowner=format('%I', :'owner')::regrole
+          AND has_function_privilege(:'runner',oid,'EXECUTE');
+    """)
+    assert logger == (
+        "IN p_id text, IN p_started_at timestamp with time zone, IN p_status text, "
+        "IN p_error text, IN p_direction text DEFAULT NULL::text"
+    ), logger
+    retention = pg("""
+        SELECT pg_get_function_arguments(oid) FROM pg_proc
+        WHERE oid='etl.retention(text)'::regprocedure AND prokind='p'
+          AND NOT prosecdef AND proconfig IS NULL AND proowner=format('%I', :'owner')::regrole
+          AND has_function_privilege(:'runner',oid,'EXECUTE');
+    """)
+    assert retention == "IN p_id text", retention
     batch = pg("""
         SELECT pg_get_function_arguments(oid) FROM pg_proc
         WHERE oid='etl.retention_batch(text,timestamptz,text)'::regprocedure AND prokind='f'
@@ -74,7 +91,7 @@ def check_contract():
     ), batch
     extra = pg(UNEXPECTED)
     assert not extra, extra
-    print("API and privileges OK", signature, batch)
+    print("API and privileges OK", signature, logger, retention, batch)
 
 
 def check_detection():
@@ -85,6 +102,8 @@ def check_detection():
          pg("SELECT :'runner', 'execute', 'etl.retention_batch(text)';")),
         ("GRANT EXECUTE ON PROCEDURE etl.load(text,text,text,text) TO PUBLIC;",
          "public|execute|etl.load(text,text,text,text)"),
+        ("GRANT EXECUTE ON PROCEDURE etl.retention(text) TO PUBLIC;",
+         "public|execute|etl.retention(text)"),
         ('GRANT USAGE ON FOREIGN SERVER :"rs" TO :"app_owner";',
          pg("SELECT :'app_owner', 'server', :'rs';")),
     ]:

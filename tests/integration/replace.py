@@ -56,7 +56,8 @@ def check_run(flow, expected, message=None):
 def check_contract():
     """Проверяет права и отказ до записи. Тестовые изменения конфига откатываются."""
     check_access_contract()
-    for query in ('TABLE etl.table_config', 'TABLE :"src".catalog_src', 'TABLE :"dst".catalog_dst'):
+    for query in ('TABLE etl.table_config', 'TABLE :"app".retention_dst',
+                  'TABLE :"src".catalog_src', 'TABLE :"dst".catalog_dst'):
         error = pg(f'SET ROLE :"runner"; {query};', failure=True)
         assert "permission denied" in error, error
 

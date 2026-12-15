@@ -13,8 +13,8 @@ from replace import target
 
 
 @contextmanager
-def session(*, stderr=None):
-    """Держит транзакцию psql на барьере. fetch читает строку, stderr принимает трассу сеанса."""
+def session(*, stderr=None, autocommit=False):
+    """Открывает psql с BEGIN по умолчанию. Для CALL с COMMIT нужен autocommit."""
     with subprocess.Popen(
         ["docker", "compose", "exec", "-T", *PG_COMMAND],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
@@ -41,7 +41,7 @@ def session(*, stderr=None):
             assert not lines, lines
 
         try:
-            send("SET statement_timeout='30s'; BEGIN;")
+            send("SET statement_timeout='30s';" + ("" if autocommit else " BEGIN;"))
             yield send
         finally:
             process.stdin.close()
