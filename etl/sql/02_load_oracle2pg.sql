@@ -576,6 +576,79 @@ END;
 $$;
 REVOKE USAGE ON TYPE etl.load_result FROM PUBLIC, :"etl_runner";
 
+-- Стабилизируем вывод дат, чисел и двоичных данных только при хэшировании.
+-- Представления источника и триггеры приёмника сохраняют настройки сеанса.
+CREATE OR REPLACE PROCEDURE etl.stage_history_hashes(
+    p_stage text, p_columns text, p_hashes text,
+    p_id text, p_previous bigint, p_load_id bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+SET DateStyle = 'ISO, YMD' SET TimeZone = 'UTC' SET IntervalStyle = 'postgres'
+SET bytea_output = 'hex' SET extra_float_digits = 1 SET lc_monetary = 'C' AS $$
+BEGIN
+    -- В хэш входит вся строка снимка в исходном порядке. Временный набор
+    -- хранит лишь проекцию и два зарезервированных поля. Номер получают
+    -- только версии, которых не было в предыдущем успешном снимке потока.
+    EXECUTE format('
+        CREATE TEMP TABLE %I ON COMMIT DROP AS
+        SELECT h.*, CASE WHEN prev.id IS NULL THEN $3 END AS load_id
+        FROM (
+            SELECT DISTINCT ON (d.row_hash) d.*
+            FROM (SELECT md5(ROW(s.*)::text) AS row_hash, %s FROM pg_temp.%I s) d
+        ) h
+        LEFT JOIN etl.row_state prev ON prev.id = $1 AND prev.row_hash = h.row_hash
+                                    AND prev.last_seen_load = $2',
+        p_hashes, p_columns, p_stage) USING p_id, p_previous, p_load_id;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE etl.append_history_diff(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_result etl.load_result
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_stage text;
+    v_target text;
+    v_rows bigint;
+    v_load_id bigint;
+    v_loaded_at timestamptz;
+    v_hashes text := format('etl_hashes_%s', p_run_id);
+    v_expected bigint;
+    v_inserted bigint := 0;
+BEGIN
+    CALL etl.stage_history(p_config, p_columns, p_run_id, p_state,
+                           v_stage, v_target, v_rows, v_load_id, v_loaded_at);
+    IF v_rows > 0 THEN
+        CALL etl.stage_history_hashes(v_stage, p_columns, v_hashes,
+                                      p_config.id, p_state.last_load_id, v_load_id);
+        EXECUTE format('SELECT count(load_id) FROM pg_temp.%I', v_hashes) INTO v_expected;
+        IF v_expected > 0 THEN
+            EXECUTE format('INSERT INTO %s (%s, load_id, loaded_at, row_hash)
+                            SELECT %s, load_id, $1, row_hash FROM pg_temp.%I WHERE load_id IS NOT NULL',
+                           v_target, p_columns, p_columns, v_hashes) USING v_loaded_at;
+            GET DIAGNOSTICS v_inserted = ROW_COUNT;
+            -- Подавленная триггером вставка не должна попасть в состояние снимка.
+            IF v_inserted <> v_expected THEN
+                RAISE EXCEPTION 'Поток %: ожидалось % версий, вставлено %',
+                    p_config.id, v_expected, v_inserted;
+            END IF;
+        END IF;
+
+        -- Возврат строки сохраняет первое появление. Для исчезнувших строк
+        -- остаётся прежний номер, даже если текущий снимок пуст.
+        EXECUTE format('
+            INSERT INTO etl.row_state (id, row_hash, first_seen_load, last_seen_load)
+            SELECT $1, row_hash, $2, $2 FROM pg_temp.%I
+            ON CONFLICT (id, row_hash) DO UPDATE SET last_seen_load = excluded.last_seen_load',
+            v_hashes) USING p_config.id, v_load_id;
+    END IF;
+    p_result := ROW(v_inserted, 0, 0, v_inserted, NULL, v_load_id);
+END;
+$$;
+REVOKE EXECUTE ON PROCEDURE etl.stage_history_hashes(text,text,text,text,bigint,bigint),
+    etl.append_history_diff(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, :"etl_runner";
+
 -- События из перекрытия доставляются повторно. Приёмник может не иметь
 -- ключа и прав на чтение, поэтому записываем всю дельту без сопоставления.
 CREATE OR REPLACE PROCEDURE etl.append_events(
@@ -727,6 +800,11 @@ BEGIN
                  = ('Event-append', 'incremental', 'append_only', 'none') THEN
             CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
             CALL etl.append_events(v_config, v_columns, v_run_id, v_state, v_result);
+        WHEN v_config.direction = 'oracle2pg'
+             AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
+                 = ('History-diff', 'full', 'diff_append', 'by_hash') THEN
+            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.append_history_diff(v_config, v_columns, v_run_id, v_state, v_result);
         ELSE
             RAISE EXCEPTION 'Поток %: неподдерживаемые параметры %, %, %, %, %',
                 p_id, v_config.direction, v_config.profile, v_config.load_mode,
