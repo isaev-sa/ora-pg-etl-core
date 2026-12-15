@@ -1,0 +1,138 @@
+# Вымышленные объекты стенда. Потоки для планирования включает окружение.
+- id: in
+  direction: oracle2pg
+  source: oracle_filt.catalog
+  target: app_schema.catalog_dst
+  profile: State-replace
+  load_cols: null
+  enabled: false
+  schedule: "0 1 * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: out
+  direction: pg2oracle
+  source: app_schema.catalog
+  target: oracle_write.catalog_dst
+  profile: State-replace
+  load_cols: [label, id]
+  enabled: false
+  schedule: "0 2 * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: in_state
+  direction: oracle2pg
+  source: oracle_filt.active_state
+  target: app_schema.state_dst
+  profile: State-incremental
+  key_cols: [id]
+  watermark_col: changed_at
+  enabled: false
+  schedule: "*/15 * * * *"
+  timezone: Europe/Moscow
+  postgres_conn_id: lab
+
+- id: out_state
+  direction: pg2oracle
+  source: app_schema.state_src
+  target: oracle_write.state_dst
+  profile: State-incremental
+  key_cols: [id]
+  watermark_col: changed_at
+  enabled: false
+  schedule: "*/20 * * * *"
+  timezone: Europe/Moscow
+  postgres_conn_id: lab
+
+- id: in_full
+  direction: oracle2pg
+  source: oracle_read.state_src
+  target: app_schema.state_dst
+  profile: State-full
+  key_cols: [id]
+  enabled: false
+  schedule: "0 3 * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: out_full
+  direction: pg2oracle
+  source: app_schema.state_src
+  target: oracle_write.state_dst
+  profile: State-full
+  key_cols: [id]
+  enabled: false
+  schedule: "0 4 * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: in_event
+  direction: oracle2pg
+  source: oracle_read.event_src
+  target: app_schema.event_dst
+  profile: Event-append
+  watermark_col: changed_at
+  enabled: false
+  schedule: "*/5 * * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: out_event
+  direction: pg2oracle
+  source: app_schema.event_src
+  target: oracle_write.event_dst
+  profile: Event-append
+  watermark_col: changed_at
+  enabled: false
+  schedule: "*/10 * * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: in_history_diff
+  direction: oracle2pg
+  source: oracle_read.history_src
+  target: app_schema.history_diff_dst
+  profile: History-diff
+  enabled: false
+  schedule: "0 5 * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: in_history_generation
+  direction: oracle2pg
+  source: oracle_read.history_src
+  target: app_schema.history_generation_dst
+  profile: History-generation
+  enabled: false
+  schedule: "0 6 * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+# Одинаковые правила обязательны и для отключённых соседей общей цели.
+- id: in_retention
+  direction: oracle2pg
+  source: oracle_read.case_src
+  target: app_schema.retention_dst
+  profile: State-incremental
+  key_cols: [region_id, id]
+  watermark_col: changed_at
+  retention_col: changed_at
+  retention_interval: 30 days
+  enabled: false
+  schedule: "0 * * * *"
+  timezone: UTC
+  postgres_conn_id: lab
+
+- id: in_retention_full
+  direction: oracle2pg
+  source: oracle_read.case_src
+  target: app_schema.retention_dst
+  profile: State-full
+  key_cols: [region_id, id]
+  retention_col: changed_at
+  retention_interval: 30 days
+  enabled: false
+  schedule: "0 7 * * *"
+  timezone: UTC
+  postgres_conn_id: lab
