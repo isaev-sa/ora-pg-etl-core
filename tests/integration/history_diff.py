@@ -9,7 +9,7 @@ import json
 from access import check_contract
 from fixtures import oracle_admin, snapshot
 from history_fixtures import SNAPSHOTS, check_objects, history_rows, seed_excluded, seed_history
-from history_load import checked_load, parse_time, read_failure, rejected, skipped_insert
+from history_load import checked_load, parse_time, projection_probe, read_failure, rejected, skipped_insert
 from lab import initialize, last_run_id, oracle, pg, prepare, state
 
 
@@ -170,8 +170,7 @@ def check_selection():
     key = digest('(6,2,A,"2025-03-01 12:00:00")')
     before = snapshot(TABLES)
     for cols, expected_id in (("ARRAY['label']", -1), ("NULL", 2)):
-        result = pg(f"""
-            BEGIN;
+        result = projection_probe("diff", (1, 0, 0, 1), f"""
             SET LOCAL ROLE :"owner";
             CREATE TEMP TABLE projection (label text, id int DEFAULT -1, load_id bigint,
                                           loaded_at timestamptz, row_hash text);
@@ -185,11 +184,9 @@ def check_selection():
             SELECT label,id,load_id,loaded_at IS NOT NULL,row_hash FROM projection;
             SELECT id,first_seen_load,last_seen_load FROM etl.row_state
                 WHERE row_hash='{key}' AND id IN ('{FLOW}','other_diff') ORDER BY id;
-            SELECT last_load_id,last_watermark FROM etl.table_state WHERE id='{FLOW}';
-            ROLLBACK;
         """)
-        assert result.splitlines() == [
-            f"A|{expected_id}|18|t|{key}", f"{FLOW}|18|18", "other_diff|1|17", "18|2025-01-01 00:00:00",
+        assert result == [
+            f"A|{expected_id}|18|t|{key}", f"{FLOW}|18|18", "other_diff|1|17",
         ], result
         assert snapshot(TABLES) == before, "Изменения CALL сохранились после ROLLBACK"
         print(cols, "explicit rollback", result)

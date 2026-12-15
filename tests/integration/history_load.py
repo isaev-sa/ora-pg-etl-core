@@ -1,6 +1,7 @@
 """Проверки публичного вызова обоих профилей History на выделенном стенде."""
 
 from datetime import datetime
+import json
 import re
 
 from fixtures import snapshot
@@ -62,6 +63,28 @@ def checked_load(profile, number, source, size, counts, *, watermark=None, setup
     assert current["last_watermark"] == watermark, current
     assert parse_time(log["started_at"]) <= parse_time(current["updated_at"]) <= parse_time(log["finished_at"]), current
     return log, output
+
+
+def projection_probe(profile, counts, sql):
+    """Сверяет журнал пробы проекции до отката и возвращает строки проверяемой цели."""
+    # Обе пробы начинают с номера 17. После ROLLBACK запись запуска уже недоступна.
+    result = pg(f"""
+        BEGIN;
+        {sql}
+        SELECT json_build_array(r.run_id, s.last_load_id, s.last_watermark, r.profile,
+                                r.direction, r.status, r.error, r.inserted, r.updated,
+                                r.deleted, r.new_versions)
+        FROM etl.table_state s JOIN etl.run_log r ON r.run_id=s.last_run_id AND r.id=s.id
+        WHERE s.id='in_history_{profile}' AND r.started_at <= s.updated_at
+          AND s.updated_at <= r.finished_at;
+        ROLLBACK;
+    """)
+    *rows, summary = result.splitlines()
+    run, *fields = json.loads(summary)
+    assert fields == [18, "2025-01-01T00:00:00", "History-" + profile, "oracle2pg",
+                      "ok", None, *counts], summary
+    print(profile, "projection run", run, fields)
+    return rows
 
 
 def rejected(profile, tables, reason, setup=""):
