@@ -209,4 +209,38 @@ $$;
 
 REVOKE EXECUTE ON FUNCTION etl.retention_batch(text,timestamptz,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION etl.retention_batch(text,timestamptz,text) TO :"etl_runner";
+
+-- Верхнеуровневый CALL в autocommit. Права на данные нужны только функции
+-- порции. При ошибке уже зафиксированные порции остаются в силе.
+CREATE OR REPLACE PROCEDURE etl.retention(p_id text)
+LANGUAGE plpgsql SECURITY INVOKER AS $$
+DECLARE
+    v_cutoff timestamptz;
+    v_rule text;
+    v_batch_cutoff timestamptz;
+    v_batch_rule text;
+    v_deleted bigint;
+BEGIN
+    LOOP
+        SELECT b.p_cutoff, b.p_rule, b.p_deleted
+        INTO STRICT v_batch_cutoff, v_batch_rule, v_deleted
+        FROM etl.retention_batch(p_id, v_cutoff, v_rule) AS b;
+
+        IF v_cutoff IS NULL THEN
+            v_cutoff := v_batch_cutoff;
+            v_rule := v_batch_rule;
+        ELSIF v_batch_cutoff IS DISTINCT FROM v_cutoff
+           OR v_batch_rule COLLATE "C" IS DISTINCT FROM v_rule THEN
+            RAISE EXCEPTION 'Поток %: изменился порог или правило хранения', p_id;
+        END IF;
+
+        -- Даже пустая цель должна выявить вызов внутри явного BEGIN.
+        COMMIT;
+        EXIT WHEN v_deleted = 0;
+    END LOOP;
+END;
+$$;
+
+REVOKE EXECUTE ON PROCEDURE etl.retention(text) FROM PUBLIC;
+GRANT EXECUTE ON PROCEDURE etl.retention(text) TO :"etl_runner";
 RESET ROLE;

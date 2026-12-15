@@ -171,8 +171,9 @@ def check_wait():
 def check_access():
     """Проверяет эффективные права runner и отсутствие EXECUTE для PUBLIC."""
     check_access_contract()
-    error = pg('SET ROLE :"runner"; SELECT etl.load_columns(NULL);', failure=True)
-    assert "permission denied for function load_columns" in error, error
+    for name in ("load_columns", "retention_target"):
+        error = pg(f'SET ROLE :"runner"; SELECT etl.{name}(NULL);', failure=True)
+        assert f"permission denied for function {name}" in error, error
     print("internal routines private OK")
 
 
