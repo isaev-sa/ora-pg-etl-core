@@ -23,8 +23,9 @@ LEFT JOIN sources s ON s.oid = d.refobjid
 WHERE c.relkind = 'v' AND n.nspname = :'filt'
 GROUP BY c.oid HAVING bool_and(s.oid IS NOT NULL);
 
--- Проверяем объекты и перед ожиданием, и под блокировками после него.
-CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config)
+-- При сверке проекта старые версии заменяемых соседей не участвуют.
+-- Совместимость новых версий проверяет утилита на всём наборе.
+CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config, p_replaced text[])
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF p_config.direction = 'oracle2pg' THEN
@@ -42,13 +43,20 @@ BEGIN
     -- резервирует свой приёмник, иначе max(load_id) смешает разные истории.
     IF EXISTS (
         SELECT FROM etl.table_config c
-         WHERE c.target = p_config.target AND c.id <> p_config.id
+         WHERE c.target = p_config.target AND c.id <> p_config.id AND c.id <> ALL(p_replaced)
            AND (c.profile = 'History-generation' OR p_config.profile = 'History-generation')
     ) THEN
         RAISE EXCEPTION 'Поток %: History-generation требует отдельный приёмник %',
             p_config.id, p_config.target;
     END IF;
 END;
+$$;
+REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config,text[]) FROM PUBLIC, :"etl_runner";
+
+-- При загрузке действуют все зарегистрированные соседи.
+CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config)
+RETURNS void LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+    SELECT etl.validate_relations(p_config, ARRAY[]::text[]);
 $$;
 
 -- Advisory lock сериализует потоки, но сам по себе не мешает DDL.
@@ -96,7 +104,7 @@ $$;
 CREATE OR REPLACE FUNCTION etl.validate_history_target(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_column text;
+    v_column record;
 BEGIN
     IF p_config.load_cols && ARRAY['load_id', 'loaded_at', 'row_hash'] THEN
         RAISE EXCEPTION 'Поток %: служебные поля истории недопустимы в load_cols (%)',
@@ -108,20 +116,21 @@ BEGIN
         RAISE EXCEPTION 'Поток %: к приёмнику % применяется RLS', p_config.id, p_config.target;
     END IF;
 
-    SELECT required.col INTO v_column
+    SELECT required.col, required.typ, format_type(a.atttypid, a.atttypmod) AS actual,
+           a.attgenerated, a.attidentity, has_column_privilege(a.attrelid, a.attnum, 'INSERT') AS writable
+      INTO v_column
       FROM (VALUES ('load_id', 'bigint'::regtype), ('loaded_at', 'timestamptz'::regtype),
                    ('row_hash', 'text'::regtype)) AS required(col, typ)
+      LEFT JOIN pg_attribute a ON a.attrelid = p_config.target AND a.attnum > 0
+          AND NOT a.attisdropped AND a.attname = required.col
      WHERE (required.col <> 'row_hash' OR p_config.profile = 'History-diff')
-       AND NOT EXISTS (
-           SELECT FROM pg_attribute a
-            WHERE a.attrelid = p_config.target AND a.attnum > 0 AND NOT a.attisdropped
-              AND a.attname = required.col AND pg_basetype(a.atttypid) = required.typ
-              AND a.attgenerated = '' AND a.attidentity <> 'a'
-              AND has_column_privilege(a.attrelid, a.attnum, 'INSERT')
-       );
+       AND (pg_basetype(a.atttypid) IS DISTINCT FROM required.typ OR a.attgenerated <> ''
+            OR a.attidentity = 'a' OR NOT has_column_privilege(a.attrelid, a.attnum, 'INSERT'));
     IF FOUND THEN
-        RAISE EXCEPTION 'Поток %: в % требуется доступная для записи колонка % совместимого типа',
-            p_config.id, p_config.target, v_column;
+        RAISE EXCEPTION 'Поток %: в % требуется доступная для записи колонка % типа %, получено % (INSERT %, generated %, identity %)',
+            p_config.id, p_config.target, v_column.col, v_column.typ,
+            coalesce(v_column.actual, 'нет колонки'), v_column.writable,
+            v_column.attgenerated, v_column.attidentity;
     END IF;
 END;
 $$;
@@ -151,8 +160,11 @@ BEGIN
                AND attname::text = p_config.watermark_col
                AND pg_basetype(atttypid) = 'timestamp without time zone'::regtype
         ) THEN
-            RAISE EXCEPTION 'Поток %: требуется watermark_col (%) типа timestamp without time zone в источнике %',
-                p_config.id, p_config.watermark_col, p_config.source;
+            RAISE EXCEPTION 'Поток %: требуется watermark_col (%) типа timestamp without time zone в источнике %, получено %',
+                p_config.id, p_config.watermark_col, p_config.source,
+                coalesce((SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+                          WHERE attrelid = p_config.source AND attnum > 0 AND NOT attisdropped
+                            AND attname::text = p_config.watermark_col), 'нет колонки');
         END IF;
         IF p_config.safety_lag < interval '0' THEN
             RAISE EXCEPTION 'Поток %: отрицательный safety_lag (%)', p_config.id, p_config.safety_lag;

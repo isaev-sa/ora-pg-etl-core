@@ -69,6 +69,43 @@ REVOKE EXECUTE ON FUNCTION etl.retention_profile(etl.table_config), etl.retentio
     etl.retention_bound(text,interval,timestamptz)
     FROM PUBLIC, :"etl_runner";
 
+-- Одна проверка для предварительной сверки и каждой порции под блокировкой.
+CREATE OR REPLACE FUNCTION etl.retention_column(p_config etl.table_config)
+RETURNS pg_attribute LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_target regclass := p_config.target;
+    v_column pg_attribute;
+BEGIN
+    IF NOT has_table_privilege(v_target, 'SELECT') OR NOT has_table_privilege(v_target, 'DELETE')
+       OR row_security_active(v_target) THEN
+        RAISE EXCEPTION 'нужны SELECT и DELETE без RLS, получено SELECT=%, DELETE=%, RLS=%',
+            has_table_privilege(v_target, 'SELECT'), has_table_privilege(v_target, 'DELETE'),
+            row_security_active(v_target);
+    END IF;
+    IF EXISTS (SELECT FROM pg_rewrite WHERE ev_class = v_target AND ev_enabled <> 'D')
+       OR EXISTS (SELECT FROM pg_trigger WHERE tgrelid = v_target AND NOT tgisinternal
+                  AND tgenabled <> 'D' AND tgtype & 8 <> 0) THEN
+        RAISE EXCEPTION 'правило или триггер DELETE на приёмнике';
+    END IF;
+    -- Каскад может затронуть свежие строки той же таблицы за пределами LIMIT.
+    IF EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND confrelid = v_target
+               AND confdeltype IN ('c', 'n', 'd')) THEN
+        RAISE EXCEPTION 'входящий внешний ключ с изменением строк при DELETE';
+    END IF;
+
+    SELECT * INTO v_column FROM pg_attribute
+    WHERE attrelid = v_target AND attnum > 0 AND NOT attisdropped
+      AND attname::text = p_config.retention_col;
+    IF NOT FOUND OR v_column.atttypid NOT IN ('date'::regtype, 'timestamp'::regtype,
+                                              'timestamptz'::regtype) THEN
+        RAISE EXCEPTION 'недопустимая колонка retention_col %, ожидается date, timestamp или timestamptz, получено %',
+            p_config.retention_col, coalesce(format_type(v_column.atttypid, v_column.atttypmod), 'нет колонки');
+    END IF;
+    RETURN v_column;
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION etl.retention_column(etl.table_config) FROM PUBLIC, :"etl_runner";
+
 -- Одна порция на транзакцию. Возвращает порог UTC, маркер правила для
 -- продолжения и число удалённых строк. Ошибка отменяет всю порцию.
 CREATE OR REPLACE FUNCTION etl.retention_batch(
@@ -156,28 +193,7 @@ BEGIN
     IF v_name IS NULL OR to_regclass(v_name) IS DISTINCT FROM v_target THEN
         RAISE EXCEPTION 'приёмник изменился при блокировке';
     END IF;
-    IF NOT has_table_privilege(v_target, 'SELECT') OR NOT has_table_privilege(v_target, 'DELETE')
-       OR row_security_active(v_target) THEN
-        RAISE EXCEPTION 'нужны SELECT и DELETE без RLS';
-    END IF;
-    IF EXISTS (SELECT FROM pg_rewrite WHERE ev_class = v_target AND ev_enabled <> 'D')
-       OR EXISTS (SELECT FROM pg_trigger WHERE tgrelid = v_target AND NOT tgisinternal
-                  AND tgenabled <> 'D' AND tgtype & 8 <> 0) THEN
-        RAISE EXCEPTION 'правило или триггер DELETE на приёмнике';
-    END IF;
-    -- Каскад может затронуть свежие строки той же таблицы за пределами LIMIT.
-    IF EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND confrelid = v_target
-               AND confdeltype IN ('c', 'n', 'd')) THEN
-        RAISE EXCEPTION 'входящий внешний ключ с изменением строк при DELETE';
-    END IF;
-
-    SELECT * INTO v_column FROM pg_attribute
-    WHERE attrelid = v_target AND attnum > 0 AND NOT attisdropped
-      AND attname::text = v_config.retention_col;
-    IF NOT FOUND OR v_column.atttypid NOT IN ('date'::regtype, 'timestamp'::regtype,
-                                              'timestamptz'::regtype) THEN
-        RAISE EXCEPTION 'недопустимая колонка retention_col %', v_config.retention_col;
-    END IF;
+    v_column := etl.retention_column(v_config);
     v_rule := jsonb_build_array(p_id, v_config.direction, v_config.profile, v_config.load_mode,
         v_config.write_mode, v_config.delete_check_mode, v_target::oid, v_column.attname,
         v_column.attnum, v_column.atttypid, v_column.atttypmod,
