@@ -96,22 +96,29 @@ def _require(condition, field, expected, actual):
         raise DatabaseError(f"{field} — ожидается {expected}, получено {actual}")
 
 
-def _relation(cur, name, field):
+def _lookup(cur, name, field):
+    # Для заготовки DDL схема и таблица могут ещё не существовать.
+    # Регистр и двойные кавычки разбирает сам PostgreSQL.
     cur.execute("""
-        SELECT c.oid, n.nspname, c.relname, c.relkind, has_schema_privilege(n.oid, 'USAGE')
+        SELECT c.oid, parts[1], parts[2], c.relkind, has_schema_privilege(n.oid, 'USAGE')
         FROM parse_ident(%s) AS x(parts)
-        JOIN pg_namespace n ON n.nspname::text = parts[1]
-        JOIN pg_class c ON c.relnamespace = n.oid AND c.relname::text = parts[2]
-        WHERE cardinality(parts) = 2 AND c.relpersistence <> 't'
+        LEFT JOIN pg_namespace n ON n.nspname::text = parts[1]
+        LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname::text = parts[2]
+        WHERE cardinality(parts) = 2 AND c.relpersistence IS DISTINCT FROM 't'
     """, (name,))
     rel = cur.fetchone()
-    _require(rel, field, name, "объект отсутствует или временный")
+    _require(rel, field, name, "неверное имя или временный объект")
     oid, schema, table, kind, usage = rel
-    _require(usage, field, f"USAGE на {schema}", "нет права")
     _require(schema not in ("etl", "information_schema") and not schema.startswith("pg_"),
              field, "прикладная схема", schema)
+    return oid, sql.Identifier(schema, table), kind, usage
+
+
+def _relation(cur, name, field):
+    oid, identifier, kind, usage = _lookup(cur, name, field)
+    _require(oid, field, name, "объект отсутствует")
+    _require(usage, field, f"USAGE на {identifier.strings[0]}", "нет права")
     _require(kind in ("r", "f", "v"), field, "таблица или представление", f"relkind={kind}")
-    identifier = sql.Identifier(schema, table)
     # Разбор удерживает AccessShareLock и для foreign table, где LOCK TABLE
     # недоступен. Проверяем OID после возможного ожидания параллельного DDL.
     if field == "source" and kind != "f":
@@ -204,6 +211,110 @@ def _attributes(cur, oid):
     return {name: _Attribute(*attr) for name, *attr in cur}
 
 
+def _reads(row, cols, source):
+    # History-diff хэширует весь снимок, включая поля вне load_cols.
+    reads = set(source if row["write_mode"] == "diff_append" else cols)
+    if row["load_mode"] == "incremental":
+        reads.add(row["watermark_col"])
+    return reads
+
+
+class _SourceColumn(NamedTuple):
+    typ: str
+    read: bool
+    watermark: bool
+    retention: bool
+
+
+def _source_columns(cur, oid, identifier):
+    # information_schema скрывает недоступные поля. Начинаем с pg_attribute,
+    # чтобы не потерять их молча и сохранить модификаторы фактического типа.
+    cur.execute("""
+        SELECT a.attname, format_type(a.atttypid, a.atttypmod),
+               i.column_name IS NOT NULL AND has_column_privilege(a.attrelid, a.attnum, 'SELECT'),
+               pg_basetype(a.atttypid) = 'timestamp'::regtype,
+               a.atttypid IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)
+        FROM pg_attribute a
+        LEFT JOIN information_schema.columns i ON i.table_schema = %s AND i.table_name = %s
+            AND i.ordinal_position = a.attnum
+        WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped
+    """, (*identifier.strings, oid))
+    return {name: _SourceColumn(*attr) for name, *attr in cur}
+
+
+def _check_primary_key(cur, src, keys):
+    cur.execute("SELECT current_setting('max_index_keys')::int")
+    limit, = cur.fetchone()
+    _require(len(keys) <= limit, "key_cols", f"не более {limit} колонок", len(keys))
+    # Разбор ORDER BY требует стандартного порядка B-tree для каждого
+    # типа ключа. PREPARE без EXECUTE не планирует чтение удалённых строк.
+    names = sql.SQL(", ").join(map(sql.Identifier, keys))
+    try:
+        cur.execute(sql.SQL("PREPARE etl_ddl_key AS SELECT FROM {} ORDER BY {}").format(src, names))
+        cur.execute("DEALLOCATE etl_ddl_key")
+    except psycopg2.Error as exc:
+        raise DatabaseError(f"key_cols — ожидаются типы с порядком B-tree, получено {keys} "
+                            f"(SQLSTATE {exc.pgcode})") from None
+
+
+def ddl_columns(cur, table: TableConfig) -> tuple[sql.Identifier, dict[str, str]]:
+    """Возвращает имя локальной цели и типы источника в порядке будущей таблицы.
+
+    Требует проверенный YAML и курсор transaction(). При ошибке привязки,
+    проекции или прав возбуждает DatabaseError. Регистрация потока не нужна.
+    """
+    if table.direction != "oracle2pg":
+        raise DatabaseError("Генератор поддерживает только oracle2pg, DDL для pg2oracle недоступен")
+    source, src = _relation(cur, table.source, "source")
+    cur.execute("SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = %s)", (source,))
+    _require(cur.fetchone()[0], "source", "доверенный источник oracle_fdw", table.source)
+    row = asdict(table)
+    row["source"] = source
+    _binding(cur, row)
+    target, dst, kind, _ = _lookup(cur, table.target, "target")
+    _require(kind in (None, "r"), "target", "локальная таблица", table.target)
+
+    # Пока цели нет, пересечение источника с самим собой сохраняет порядок
+    # источника и использует тот же перечень исключений, что и etl.load.
+    cols = table.load_cols
+    if cols is None:
+        cur.execute("""
+            SELECT a.attname FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+            CROSS JOIN LATERAL etl.projected_attributes(c) a ORDER BY a.attnum
+        """, (Json(dict(source=source, target=target or source)),))
+        cols = tuple(name for name, in cur)
+        # В READ COMMITTED между поиском и пересечением цель могли
+        # переименовать и заменить. Не печатаем поля чужого OID.
+        if _lookup(cur, table.target, "target")[0] != target:
+            raise DatabaseError("target — объект изменился при чтении проекции, повторите генерацию")
+    _require(cols, "load_cols", "непустая проекция", cols)
+    _require(set(table.key_cols or ()).issubset(cols), "key_cols", cols, table.key_cols)
+
+    attrs = _source_columns(cur, source, src)
+    for name in cols:
+        _require(name in attrs, "load_cols", "колонка источника", name)
+        # Представление допускает такие псевдонимы, а локальная таблица уже
+        # содержит одноимённые системные колонки.
+        _require(name not in {"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"},
+                 "load_cols", "несистемное имя колонки", name)
+    if table.load_mode == "incremental":
+        mark = table.watermark_col
+        _require(mark in attrs and attrs[mark].watermark, "watermark_col", "timestamp в источнике", mark)
+    for name in _reads(row, cols, attrs):
+        _require(attrs[name].read, f"source.{name}", "SELECT", "нет права")
+    if table.write_mode == "upsert":
+        _check_primary_key(cur, src, table.key_cols)
+    if table.retention_col is not None:
+        name = table.retention_col
+        _require(name in cols and attrs[name].retention, "retention_col", "дата или время в проекции", name)
+        cur.execute("SELECT etl.retention_bound(%s, %s::interval, statement_timestamp())",
+                    (table.retention_mode, table.retention_interval))
+    cur.execute("SELECT isfinite(lag) AND lag >= interval '0' FROM (SELECT %s::interval lag) s",
+                (table.safety_lag,))
+    _require(cur.fetchone()[0] is not False, "safety_lag", "конечный неотрицательный интервал", table.safety_lag)
+    return dst, {name: attrs[name].typ for name in cols}
+
+
 def _permissions(cur, row, cols, source, target):
     local = row["direction"] == "oracle2pg"
     mode = row["write_mode"]
@@ -220,10 +331,7 @@ def _permissions(cur, row, cols, source, target):
         _require(lock, "target", "право SHARE ROW EXCLUSIVE", "нет права")
     if mode == "replace" or (not local and mode == "upsert"):
         _require(delete, "target", "DELETE", "нет права")
-    reads = set(source if mode == "diff_append" else cols)
-    if row["load_mode"] == "incremental":
-        reads.add(row["watermark_col"])
-    for name in reads:
+    for name in _reads(row, cols, source):
         _require(source[name].read, f"source.{name}", "SELECT", "нет права")
     writes = set(cols)
     if mode in ("generation", "diff_append"):

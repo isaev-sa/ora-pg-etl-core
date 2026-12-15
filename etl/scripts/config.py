@@ -327,3 +327,12 @@ def load_config(env: str | None = None, *, config_dir: str | Path = _CONFIG_DIR)
         files = f"{base_path} + {path}" if flow_id in overrides else str(base_path)
         flows.append(_integration(original | overrides.get(flow_id, {}), f"{files}: поток {flow_id!r}"))
     return tuple(flows)
+
+
+def select_tables(env: str, *, config_dir: Path, flow_id: str | None) -> list[TableConfig]:
+    """Возвращает поля БД всех потоков или одного id. Ошибки YAML и неизвестный id дают ConfigError."""
+    flows = load_config(env, config_dir=config_dir)
+    tables = [f.table for f in flows if flow_id is None or f.table.id == flow_id]
+    if flow_id is not None and not tables:
+        raise ConfigError(f"Неизвестный id {flow_id!r}")
+    return tables

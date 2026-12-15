@@ -10,10 +10,10 @@ from psycopg2 import sql
 from psycopg2.extras import Json
 
 if __package__:
-    from .config import ConfigError, TableConfig, load_config
+    from .config import ConfigError, TableConfig, select_tables
     from .config_db import DatabaseError, check_objects, differences, registered, transaction
 else:
-    from config import ConfigError, TableConfig, load_config
+    from config import ConfigError, TableConfig, select_tables
     from config_db import DatabaseError, check_objects, differences, registered, transaction
 
 
@@ -143,10 +143,7 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="сверить без записи")
     args = parser.parse_args(argv)
     try:
-        flows = load_config(args.env, config_dir=args.config_dir)
-        tables = [f.table for f in flows if args.id is None or f.table.id == args.id]
-        if args.id is not None and not tables:
-            raise ConfigError(f"Неизвестный id {args.id!r}")
+        tables = select_tables(args.env, config_dir=args.config_dir, flow_id=args.id)
         report = apply(tables, dry_run=args.dry_run)
     except (ConfigError, DatabaseError) as exc:
         print(exc, file=sys.stderr)

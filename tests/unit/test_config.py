@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from etl.scripts.config import ConfigError, load_config
+from etl.scripts.config import ConfigError, load_config, select_tables
 
 
 BASE = """\
@@ -41,6 +41,15 @@ class ReadConfig(unittest.TestCase):
 
     def read(self, env=None):
         return load_config(env, config_dir=self.directory)
+
+    def test_select_tables_after_override(self):
+        self.base.write_text(BASE + BASE.replace("in_state", "other"), encoding="utf-8")
+        first, second = self.read("qa-1")
+        for key, expected in ((None, [first.table, second.table]), ("in_state", [first.table]),
+                              ("other", [second.table])):
+            self.assertEqual(select_tables("qa-1", config_dir=self.directory, flow_id=key), expected)
+        with self.assertRaisesRegex(ConfigError, "Неизвестный id"):
+            select_tables("qa-1", config_dir=self.directory, flow_id="missing")
 
     def test_base_and_environment(self):
         original, = self.read()
