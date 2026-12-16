@@ -111,6 +111,9 @@ Airflow 2.9 с LocalExecutor, Python 3.11+, PL/pgSQL, YAML, Docker Compose с с
 
 ## Структура
 
+[Целевая структура `airflow-dags`](docs/airflow-dags.md) описывает общее ядро
+для нескольких проектов, служебные DAG и выбор настроек для DEV, STAGE и PROD.
+
 | Каталог | Назначение |
 | --- | --- |
 | `specs/` | Техническое задание |
