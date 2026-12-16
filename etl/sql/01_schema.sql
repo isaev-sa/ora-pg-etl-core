@@ -42,6 +42,26 @@ CREATE TABLE IF NOT EXISTS etl.table_config (
 -- Одна и та же миграция для новой установки и для уже настроенных потоков.
 ALTER TABLE etl.table_config ADD COLUMN IF NOT EXISTS retention_mode text NOT NULL DEFAULT 'rolling';
 
+-- Списки имён задаёт установщик. В момент установки серверов может ещё не быть.
+CREATE TABLE IF NOT EXISTS etl.oracle_policy (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  project_mode boolean NOT NULL,
+  read_servers text[] NOT NULL,
+  write_servers text[] NOT NULL,
+  filter_schemas text[] NOT NULL,
+  CONSTRAINT distinct_fdw_servers CHECK (NOT read_servers && write_servers)
+);
+
+-- Привязка принадлежит конкретному потоку. OID таблицы не меняется при
+-- ALTER FOREIGN TABLE ... OPTIONS, поэтому отдельно сохраняем назначение.
+CREATE TABLE IF NOT EXISTS etl.oracle_bindings (
+  id text PRIMARY KEY REFERENCES etl.table_config(id) ON DELETE CASCADE,
+  target oid NOT NULL,
+  server_name text NOT NULL,
+  remote_schema text NOT NULL,
+  remote_table text NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS etl.table_state (
   id text PRIMARY KEY,
   last_watermark timestamp,

@@ -1,27 +1,104 @@
 SET ROLE :"etl_owner";
 
--- Имена сервера и доверенной схемы задаёт установщик, не вызывающая роль.
--- У фильтра должна быть хотя бы одна зависимость от таблицы и все они ведут
--- прямо к источникам настроенного сервера чтения.
+-- Не приводим к name до проверки длины: усечение расширило бы список доверия.
+CREATE OR REPLACE FUNCTION etl.fdw_names(p_names jsonb)
+RETURNS text[] LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_names text[];
+BEGIN
+    IF jsonb_typeof(p_names) IS DISTINCT FROM 'array' OR EXISTS (
+        SELECT FROM jsonb_array_elements(p_names) WHERE jsonb_typeof(value) <> 'string'
+    ) THEN
+        RAISE EXCEPTION 'Для oracle_fdw требуется JSON-массив строк';
+    END IF;
+    v_names := ARRAY(SELECT jsonb_array_elements_text(p_names));
+    IF EXISTS (
+        SELECT FROM unnest(v_names) AS u(item) GROUP BY item
+        HAVING count(*) > 1 OR item !~ '[^[:space:]]'
+            OR octet_length(item) > current_setting('max_identifier_length')::int
+    ) THEN
+        RAISE EXCEPTION 'Пустое, повторное или слишком длинное имя для oracle_fdw';
+    END IF;
+    RETURN v_names;
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION etl.fdw_names(jsonb) FROM PUBLIC, :"etl_runner";
+
+-- Даже один параметр нового режима исключает подстановку из старого комплекта.
+SELECT :{?read_servers} OR :{?write_servers} OR :{?filter_schemas} AS project_mode,
+       :{?read_servers} AND :{?write_servers} AND :{?filter_schemas} AS complete_lists \gset
+\if :project_mode
+    \if :complete_lists
+        SELECT :'read_servers'::jsonb AS etl_read, :'write_servers'::jsonb AS etl_write,
+               :'filter_schemas'::jsonb AS etl_filters \gset
+    \else
+        DO $$ BEGIN RAISE EXCEPTION 'Задайте read_servers, write_servers и filter_schemas вместе'; END $$;
+    \endif
+\else
+    SELECT jsonb_build_array(:'rs'::text) AS etl_read,
+           jsonb_build_array(:'filt'::text) AS etl_filters \gset
+    \if :{?ws}
+        SELECT jsonb_build_array(:'ws'::text) AS etl_write \gset
+    \else
+        -- Установка Р9 без ws разрешает только чтение.
+        \set etl_write '[]'
+    \endif
+\endif
+
+INSERT INTO etl.oracle_policy (project_mode, read_servers, write_servers, filter_schemas)
+VALUES (:'project_mode', etl.fdw_names(:'etl_read'), etl.fdw_names(:'etl_write'),
+        etl.fdw_names(:'etl_filters'))
+ON CONFLICT (singleton) DO UPDATE SET project_mode = excluded.project_mode,
+    read_servers = excluded.read_servers, write_servers = excluded.write_servers,
+    filter_schemas = excluded.filter_schemas;
+
+-- У обычной view доступ к таблице и mapping нужны владельцу view, даже
+-- когда у владельца ядра нет прямого доступа к той же foreign table.
+CREATE OR REPLACE FUNCTION etl.oracle_access(p_table oid, p_server oid, p_role oid, p_column int)
+RETURNS boolean LANGUAGE sql STABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+    SELECT has_server_privilege(p_role, p_server, 'USAGE')
+       AND EXISTS (SELECT FROM pg_user_mappings WHERE srvid = p_server AND umuser = p_role)
+       AND CASE WHEN p_column = 0 THEN has_any_column_privilege(p_role, p_table, 'SELECT')
+                ELSE has_column_privilege(p_role, p_table, p_column::smallint, 'SELECT') END;
+$$;
+REVOKE EXECUTE ON FUNCTION etl.oracle_access(oid,oid,oid,int) FROM PUBLIC, :"etl_runner";
+
 CREATE OR REPLACE VIEW etl.oracle_sources AS
 WITH sources AS (
-    SELECT f.ftrelid AS oid
+    SELECT f.ftrelid AS oid, f.ftserver
     FROM pg_foreign_table f
     JOIN pg_foreign_server s ON s.oid = f.ftserver
     JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
-    WHERE w.fdwname = 'oracle_fdw' AND s.srvname = :'rs'
+    JOIN etl.oracle_policy p ON s.srvname::text = ANY (p.read_servers)
+    WHERE w.fdwname = 'oracle_fdw'
+      -- Внешняя политика привязывает сервер к одной системе и PDB.
+      AND NOT EXISTS (SELECT FROM pg_options_to_table(f.ftoptions)
+                      WHERE p.project_mode AND option_name = 'dblink')
+      AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhparent = f.ftrelid)
+), filters AS (
+    SELECT c.oid, CASE WHEN coalesce((
+        SELECT option_value::boolean FROM pg_options_to_table(c.reloptions)
+        WHERE option_name = 'security_invoker'
+    ), false) THEN (SELECT oid FROM pg_roles WHERE rolname = current_user) ELSE c.relowner END AS who
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN etl.oracle_policy p ON n.nspname::text = ANY (p.filter_schemas)
+    WHERE c.relkind = 'v' AND has_table_privilege(c.oid, 'SELECT')
 )
 SELECT oid FROM sources
+WHERE etl.oracle_access(oid, ftserver, (SELECT oid FROM pg_roles WHERE rolname = current_user), 0)
 UNION ALL
-SELECT c.oid
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_rewrite r ON r.ev_class = c.oid AND r.rulename = '_RETURN'
+SELECT v.oid
+FROM filters v
+JOIN pg_rewrite r ON r.ev_class = v.oid AND r.rulename = '_RETURN'
 JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
-                AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> c.oid
+                AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> v.oid
 LEFT JOIN sources s ON s.oid = d.refobjid
-WHERE c.relkind = 'v' AND n.nspname = :'filt'
-GROUP BY c.oid HAVING bool_and(s.oid IS NOT NULL);
+-- Один объект Oracle. Примесь локальных таблиц и вложенные view запрещены.
+GROUP BY v.oid HAVING count(DISTINCT d.refobjid) = 1
+    AND bool_and(etl.oracle_access(s.oid, s.ftserver, v.who, d.refobjsubid) IS TRUE);
+
+REVOKE ALL ON etl.oracle_sources FROM PUBLIC, :"etl_runner";
 
 -- При сверке проекта старые версии заменяемых соседей не участвуют.
 -- Совместимость новых версий проверяет утилита на всём наборе.
@@ -31,7 +108,8 @@ BEGIN
     IF p_config.direction = 'oracle2pg' THEN
         IF NOT EXISTS (SELECT FROM pg_class WHERE oid = p_config.target AND relkind = 'r')
            OR NOT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = p_config.source) THEN
-            RAISE EXCEPTION 'Поток %: ожидаются источник oracle_fdw и локальный приёмник', p_config.id;
+            RAISE EXCEPTION 'Поток %: ожидаются источник oracle_fdw (SELECT, USAGE, mapping) и локальный приёмник',
+                p_config.id;
         END IF;
     ELSE
         PERFORM etl.validate_pg2oracle(p_config);
@@ -55,8 +133,22 @@ REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config,text[]) FROM 
 
 -- При загрузке действуют все зарегистрированные соседи.
 CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config)
-RETURNS void LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
-    SELECT etl.validate_relations(p_config, ARRAY[]::text[]);
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    PERFORM etl.validate_relations(p_config, ARRAY[]::text[]);
+    -- Предварительная сверка YAML возможна до регистрации. В самой загрузке
+    -- сверяем маршрут до и после блокировок и после чтения источника.
+    IF p_config.direction = 'pg2oracle' AND NOT EXISTS (
+        SELECT FROM etl.oracle_policy p WHERE NOT p.project_mode OR EXISTS (
+            SELECT FROM etl.oracle_bindings b
+            JOIN etl.oracle_routes r ON r.oid = b.target AND r.server_name = b.server_name
+                AND r.remote_schema = b.remote_schema AND r.remote_table = b.remote_table
+            WHERE b.id = p_config.id AND b.target = p_config.target
+        )
+    ) THEN
+        RAISE EXCEPTION 'Поток %: назначение oracle_fdw не подтверждено или изменилось', p_config.id;
+    END IF;
+END;
 $$;
 
 -- Advisory lock сериализует потоки, но сам по себе не мешает DDL.
@@ -271,10 +363,20 @@ BEGIN
         END IF;
     END IF;
 
+    -- При ожидании INSERT running к источнику могли присоединить потомка.
+    -- Не передаём такую иерархию планировщику oracle_fdw.
+    IF p_config.direction = 'oracle2pg' AND NOT EXISTS (
+        SELECT FROM etl.oracle_sources WHERE oid = p_config.source
+    ) THEN
+        RAISE EXCEPTION 'Поток %: изменился источник oracle_fdw', p_config.id;
+    END IF;
     -- При совпадении имени с объектом вызывающей роли CREATE должен завершиться ошибкой.
     EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s%s',
                    p_stage, v_projection, v_source, v_predicate);
     GET DIAGNOSTICS p_expected = ROW_COUNT;
+    -- ACCESS SHARE допускает присоединение потомка между сверкой и чтением.
+    -- Отбрасываем такой снимок до DML, в том числе при чтении через view.
+    PERFORM etl.validate_relations(p_config);
     IF p_config.load_mode = 'incremental' THEN
         EXECUTE format('SELECT max(%I) FROM pg_temp.%I', p_config.watermark_col, p_stage)
             INTO p_candidate;
