@@ -14,7 +14,7 @@ else:
     from config_db import DatabaseError, ddl_columns, transaction
 
 
-def generate_ddl(table: TableConfig) -> str:
+def generate_ddl(table: TableConfig, *, connect=None, grant=None) -> str:
     """Возвращает SQL по проверенному потоку YAML, не выполняя его.
 
     При неверном направлении, недоступном источнике или несовместимой
@@ -22,8 +22,8 @@ def generate_ddl(table: TableConfig) -> str:
     """
     if table.direction != "oracle2pg":
         raise DatabaseError("Генератор поддерживает только oracle2pg, DDL для pg2oracle недоступен")
-    with transaction() as cur:
-        target, columns = ddl_columns(cur, table)
+    with transaction(connect=connect, rule=grant.rule if grant is not None else None) as cur:
+        target, columns = ddl_columns(cur, table, grant=grant)
         # Единственный фрагмент SQL без экранирования приходит из format_type
         # при фиксированном search_path. Имена всегда экранируем по отдельности.
         definitions = [

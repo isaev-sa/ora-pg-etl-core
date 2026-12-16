@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 import os
 from typing import TYPE_CHECKING, NamedTuple
@@ -20,26 +20,90 @@ class DatabaseError(ValueError):
     """Диагностика, которую можно вывести без реквизитов подключения."""
 
 
-@contextmanager
-def transaction(*, readonly=True):
-    """Открывает отдельный сеанс libpq и возвращает курсор владельца ядра.
+class Busy(DatabaseError):
+    """Конфигурация или состояние заняты другой транзакцией."""
 
-    Фиксирует при нормальном выходе, при исключении откатывает и закрывает
-    соединение. Ошибки подключения и SQL передаёт без текста сервера.
+
+class RolledBack(DatabaseError):
+    """Сервер подтвердил откат транзакции применения."""
+
+
+class Unknown(DatabaseError):
+    """Не удалось подтвердить итог транзакции."""
+
+
+def _verify(cur, rule, *, admin):
+    from .access_policy import SESSION_SQL, verify_session
+
+    cur.execute("SET LOCAL search_path = pg_catalog, pg_temp")
+    cur.execute(SESSION_SQL)
+    verify_session(rule, cur.fetchone(), admin=admin)
+
+
+def _open_pair(connect, rule):
+    # Не запрашиваем административное подключение при подмене runner.
+    with closing(connect(rule.conn_id)) as runner:
+        runner.set_session(readonly=True, autocommit=False)
+        with runner.cursor() as cur:
+            _verify(cur, rule, admin=False)
+        runner.rollback()
+    return connect(rule.admin_conn_id)
+
+
+@contextmanager
+def transaction(*, readonly=True, connect=None, rule=None):
+    """Выдаёт курсор владельца и закрывает оба сеанса после выхода.
+
+    Без аргументов использует libpq. Для проекта требует правило политики
+    и фабрику свежих подключений по ID. Ошибки передаёт как DatabaseError,
+    различая занятость, подтверждённый откат и потерю ответа на COMMIT.
     """
+    if (connect is None) != (rule is None):
+        raise DatabaseError("Для проекта нужны фабрика подключений и правило доступа")
+    conn = None
     try:
-        with closing(psycopg2.connect("")) as conn:
-            conn.set_session(isolation_level="READ COMMITTED", readonly=readonly)
-            with conn, conn.cursor() as cur:
-                assume_owner(cur)
+        conn = psycopg2.connect("") if rule is None else _open_pair(connect, rule)
+        conn.set_session(isolation_level="READ COMMITTED", readonly=readonly, autocommit=False)
+        try:
+            with conn.cursor() as cur:
+                if rule is not None:
+                    _verify(cur, rule, admin=True)
+                assume_owner(cur, project=rule is not None)
+                cur.execute("SELECT project_mode FROM etl.oracle_policy")
+                if cur.fetchall() != [(rule is not None,)]:
+                    raise DatabaseError("Режим установки ядра не соответствует операции")
                 yield cur
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                raise Unknown("Нет подтверждения отката. Сверьте конфигурацию.") from None
+            if not readonly and rule is not None and not isinstance(exc, Busy):
+                reason = str(exc) if isinstance(exc, DatabaseError) else "Проверьте доступ, объекты и БД."
+                raise RolledBack(reason) from None
+            raise
+        try:
+            conn.commit()
+        except Exception:
+            raise Unknown("Нет подтверждения COMMIT. До повтора сверьте конфигурацию.") from None
+    except DatabaseError:
+        raise
     except psycopg2.Error as exc:
         code = exc.pgcode or "соединение"
         raise DatabaseError(f"PostgreSQL ({code}). Проверьте подключение, права и состояние БД.") from None
+    except Exception:
+        if rule is None:
+            raise
+        raise DatabaseError("Проверьте доступ и идентичность пары подключений.") from None
+    finally:
+        if conn is not None:
+            # Ошибка закрытия уже подтверждённую фиксацию не отменяет.
+            with suppress(Exception):
+                conn.close()
 
 
-def assume_owner(cur):
-    """Устанавливает локальные настройки транзакции. Отклоняет несовпадение владельцев."""
+def assume_owner(cur, *, project=False):
+    """Находит общего владельца объектов БД. Для CLI сверяет также ETL_OWNER."""
     cur.execute("""
         SET LOCAL search_path = pg_catalog, pg_temp;
         SET LOCAL row_security = off;
@@ -54,7 +118,9 @@ def assume_owner(cur):
           AND c.relname = 'table_config' AND c.relkind = 'r'
     """)
     owner = cur.fetchone()
-    if not owner or owner[0] != os.getenv("ETL_OWNER", owner[0]):
+    if not owner:
+        raise DatabaseError("Не найден общий владелец etl, etl.load и etl.table_config")
+    if not project and owner[0] != os.getenv("ETL_OWNER", owner[0]):
         raise DatabaseError("ETL_OWNER должен совпадать с владельцем etl, etl.load и etl.table_config")
     cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner[0])))
 
@@ -134,47 +200,79 @@ def _relation(cur, name, field):
     return oid, identifier
 
 
-def _binding(cur, row):
-    writing = row["direction"] == "pg2oracle"
-    oid = row["target" if writing else "source"]
-    # У обычного представления FDW использует роль владельца представления.
-    # Для security_invoker и прямой foreign table действует владелец ядра.
+def _binding(cur, row, src, dst, grant):
+    # validate_relations и oracle_sources уже проверили OID, oracle_fdw,
+    # права и mapping владельца view либо invoker. Сверяем ту же зависимость
+    # с разрешением конкретного проекта, не читая опции подключения.
+    if grant is not None:
+        from .access_policy import Binding, verify_catalog
+
+    if row["direction"] == "pg2oracle":
+        cur.execute("""
+            SELECT server_name, remote_schema, remote_table
+            FROM etl.oracle_routes WHERE oid = %s::oid
+        """, (row["target"],))
+        routes = cur.fetchall()
+        _require(len(routes) == 1, "target", "маршрут записи oracle_fdw", "нет привязки")
+        if grant is None:
+            expected = os.getenv("WRITE_SERVER")
+            if expected is not None:
+                _require(routes[0][0] == expected, "WRITE_SERVER", expected, routes[0][0])
+            return
+        bindings = [Binding(dst.strings, *routes[0])]
+        view = False
+    elif grant is None:
+        return
+    else:
+        cur.execute("""
+            WITH deps AS (
+                SELECT %s::oid AS oid
+                UNION
+                SELECT d.refobjid FROM pg_rewrite r
+                JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                                AND d.refclassid = 'pg_class'::regclass
+                WHERE r.ev_class = %s AND r.rulename = '_RETURN'
+            )
+            SELECT c.oid, n.nspname, c.relname, s.srvname,
+                   (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'schema'),
+                   (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'table')
+            FROM deps d JOIN pg_foreign_table f ON f.ftrelid = d.oid
+            JOIN pg_foreign_server s ON s.oid = f.ftserver
+            JOIN pg_class c ON c.oid = d.oid JOIN pg_namespace n ON n.oid = c.relnamespace
+        """, (row["source"], row["source"]))
+        facts = cur.fetchall()
+        bindings = [Binding((schema, name), *route) for _, schema, name, *route in facts]
+        view = any(oid != row["source"] for oid, *_ in facts)
+    verify_catalog(grant, source=src.strings, target=dst.strings, bindings=bindings, view=view)
+
+
+def group_rule(tables, grants):
+    """Возвращает единое правило группы или отклоняет смешение маршрутов."""
+    if grants is None:
+        return None
+    rule = grants[tables[0].id].rule
+    for table in tables:
+        grant = grants[table.id]
+        if (grant.rule != rule or grant.flow_id != table.id or grant.direction != table.direction
+                or grant.retention != (table.retention_col is not None)):
+            raise DatabaseError("Потоки должны соответствовать одному маршруту политики")
+    return rule
+
+
+def expected_binding(grant, target):
+    """Возвращает ожидаемую строку oracle_bindings без id из разрешения записи."""
+    route, = (b for b in grant.rule.writes if b.relation == grant.target)
+    return target, route.server, route.schema, route.table
+
+
+def binding_matches(cur, grant, target):
+    """Проверяет подтверждение в той же БД, включая отсутствие его у чтения."""
     cur.execute("""
-        WITH src AS (
-            SELECT c.oid, CASE WHEN c.relkind = 'v' AND NOT coalesce(
-                       (SELECT option_value::boolean FROM pg_options_to_table(c.reloptions)
-                        WHERE option_name = 'security_invoker'), false)
-                   THEN c.relowner ELSE (SELECT oid FROM pg_roles WHERE rolname = current_user) END AS who
-            FROM pg_class c WHERE c.oid = %s
-        ), deps AS (
-            SELECT oid, who, 0 AS col FROM src UNION
-            SELECT d.refobjid, src.who, d.refobjsubid FROM src
-            JOIN pg_rewrite r ON r.ev_class = src.oid AND r.rulename = '_RETURN'
-            JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
-                            AND d.refclassid = 'pg_class'::regclass
-        )
-        SELECT s.srvname, has_server_privilege(d.who, s.oid, 'USAGE'),
-               EXISTS (SELECT FROM pg_user_mappings m WHERE m.srvid = s.oid AND m.umuser = d.who),
-               EXISTS (SELECT FROM etl.oracle_sources WHERE oid = f.ftrelid),
-               EXISTS (SELECT FROM pg_options_to_table(f.ftoptions)
-                       WHERE option_name = 'readonly' AND lower(option_value) IN ('true','yes','on')),
-               f.ftrelid::regclass::text,
-               CASE WHEN d.col = 0 THEN has_any_column_privilege(d.who, d.oid, 'SELECT')
-                    ELSE has_column_privilege(d.who, d.oid, d.col::smallint, 'SELECT') END
-        FROM deps d JOIN pg_foreign_table f ON f.ftrelid = d.oid
-        JOIN pg_foreign_server s ON s.oid = f.ftserver
-    """, (oid,))
-    bindings = cur.fetchall()
-    _require(bindings, "FDW", "привязка oracle_fdw", "нет сервера")
-    for server, usage, mapping, read_server, readonly, relation, read in bindings:
-        if writing:
-            expected = os.getenv("WRITE_SERVER", "demo_write")
-            _require(server == expected and not read_server, "WRITE_SERVER", expected, server)
-            _require(not readonly, "target", "запись через FDW", "readonly")
-        _require(usage and mapping, "FDW", f"USAGE и mapping на {server}",
-                 f"USAGE={usage}, mapping={mapping}")
-        # Для блокировки даже append_only ядро планирует SELECT FROM ONLY.
-        _require(read, "FDW", f"SELECT на {relation}", "нет права")
+        SELECT target, server_name, remote_schema, remote_table
+        FROM etl.oracle_bindings WHERE id = %s
+    """, (grant.flow_id,))
+    expected = expected_binding(grant, target) if grant.direction == "pg2oracle" else None
+    return cur.fetchone() == expected
 
 
 class _Attribute(NamedTuple):
@@ -257,7 +355,7 @@ def _check_primary_key(cur, src, keys):
                             f"(SQLSTATE {exc.pgcode})") from None
 
 
-def ddl_columns(cur, table: TableConfig) -> tuple[sql.Identifier, dict[str, str]]:
+def ddl_columns(cur, table: TableConfig, *, grant=None) -> tuple[sql.Identifier, dict[str, str]]:
     """Возвращает имя локальной цели и типы источника в порядке будущей таблицы.
 
     Требует проверенный YAML и курсор transaction(). При ошибке привязки,
@@ -270,8 +368,8 @@ def ddl_columns(cur, table: TableConfig) -> tuple[sql.Identifier, dict[str, str]
     _require(cur.fetchone()[0], "source", "доверенный источник oracle_fdw", table.source)
     row = asdict(table)
     row["source"] = source
-    _binding(cur, row)
     target, dst, kind, _ = _lookup(cur, table.target, "target")
+    _binding(cur, row, src, dst, grant)
     _require(kind in (None, "r"), "target", "локальная таблица", table.target)
 
     # Пока цели нет, пересечение источника с самим собой сохраняет порядок
@@ -388,7 +486,7 @@ def _retention(cur, row):
              "локальный State-upsert и положительный лимит", (state, local, row["retention_batch"]))
 
 
-def _project(cur, table, ids):
+def _project(cur, table, ids, grant):
     values = asdict(table)
     values["source"], src = _relation(cur, table.source, "source")
     values["target"], dst = _relation(cur, table.target, "target")
@@ -404,7 +502,7 @@ def _project(cur, table, ids):
     _, _, columns, lag = cur.fetchone()
     _require(lag is not False, "safety_lag", "конечный неотрицательный интервал", table.safety_lag)
     _require(set(table.key_cols or ()).issubset(columns), "key_cols", columns, table.key_cols)
-    _binding(cur, row)
+    _binding(cur, row, src, dst, grant)
     source = _attributes(cur, row["source"])
     target = _attributes(cur, row["target"])
     _permissions(cur, row, columns, source, target)
@@ -425,7 +523,7 @@ def _group_error(group):
     return None
 
 
-def check_objects(cur, tables: list[TableConfig]) -> tuple[dict[str, Project], dict[str, str]]:
+def check_objects(cur, tables: list[TableConfig], *, grants=None) -> tuple[dict[str, Project], dict[str, str]]:
     """Сверяет выбранные записи load_config и соседей по OID без записи.
 
     Возвращает проекты и ошибки по id. При любой ошибке набор применять нельзя.
@@ -438,9 +536,14 @@ def check_objects(cur, tables: list[TableConfig]) -> tuple[dict[str, Project], d
         context = f"{table.id} ({table.source} → {table.target})"
         cur.execute("SAVEPOINT etl_check")
         try:
-            project, profile = _project(cur, table, ids)
+            grant = grants[table.id] if grants is not None else None
+            project, profile = _project(cur, table, ids, grant)
         except (DatabaseError, psycopg2.Error) as exc:
             cur.execute("ROLLBACK TO SAVEPOINT etl_check")
+            if grants is not None:
+                errors[table.id] = f"{table.id} — проверьте объекты, ключи, типы и права"
+                cur.execute("RELEASE SAVEPOINT etl_check")
+                continue
             if isinstance(exc, DatabaseError):
                 reason = str(exc)
             elif exc.pgcode == "P0001":
@@ -461,9 +564,15 @@ def check_objects(cur, tables: list[TableConfig]) -> tuple[dict[str, Project], d
         groups[row["target"]].append((row, profile))
     for oid, group in groups.items():
         reason = _group_error(group)
+        if grants is not None:
+            if sum(row["retention_col"] is not None for row, _ in group) > 1:
+                reason = "несколько владельцев retention"
+            elif reason:
+                reason = "несовместимые настройки общей цели"
         if reason:
             peers = [(r["id"], r["profile"]) for r, _ in group]
             for row, _ in group:
                 if row["id"] in projects:
-                    errors[row["id"]] = f"{row['id']} (OID {oid}) — {reason}, потоки {peers}"
+                    errors[row["id"]] = (f"{row['id']} — {reason}" if grants is not None
+                                         else f"{row['id']} (OID {oid}) — {reason}, потоки {peers}")
     return projects, errors

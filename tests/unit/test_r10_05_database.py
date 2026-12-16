@@ -1,0 +1,115 @@
+"""Контракт административных групп без Docker, Airflow и подключений к БД."""
+
+from dataclasses import replace
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from etl.scripts.access_policy import PolicyError, load_policy
+from etl.scripts.project_config import load_project
+from etl.scripts.project_db import read_session, run_groups
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "tests/fixtures/r10"
+POLICY = load_policy(FIXTURES / "03/policy.json")
+FLOWS = tuple(f for name in ("crm", "billing")
+              for f in load_project(name, "DEV", FIXTURES / "02/shared" / name / "etl/config"))
+CRM, RESULTS, BILLING, PAYMENTS, BALANCES = FLOWS
+
+
+class TestGroups(unittest.TestCase):
+    def setUp(self):
+        self.connect = Mock(side_effect=RuntimeError("hidden-credentials"))
+
+    def test_scope_before_connect(self):
+        for operation, scope in (
+            ("apply", {"project": "missing"}),
+            ("apply", {"project": "crm", "flow_id": BILLING.table.id}),
+            ("preview", {"project": "crm", "postgres": "analytics"}),
+            ("generate_ddl", {"project": "crm"}),
+            ("generate_ddl", {"project": "crm", "flow_id": RESULTS.table.id}),
+            ("sql", {"project": "billing"}),
+        ):
+            with self.subTest(operation=operation, scope=scope), self.assertRaises(PolicyError):
+                run_groups(operation, FLOWS, POLICY, self.connect, **scope)
+        self.connect.assert_not_called()
+
+    def test_all_grants_checked_before_first_write(self):
+        for wrong in (
+            replace(PAYMENTS, admin_conn_id=CRM.admin_conn_id),
+            replace(PAYMENTS, table=replace(PAYMENTS.table, target="crm.clients")),
+            replace(PAYMENTS, env="STAGE"),
+            replace(PAYMENTS, table=replace(PAYMENTS.table, id=CRM.table.id)),
+        ):
+            flows = tuple(wrong if f is PAYMENTS else f for f in FLOWS)
+            result = run_groups("apply", flows, POLICY, self.connect, project="billing")
+            self.assertEqual([(r.postgres, r.status) for r in result],
+                             [("dwh", "rejected"), ("analytics", "rejected")])
+            with self.assertRaises(PolicyError):
+                read_session(wrong, POLICY, self.connect)
+        self.connect.assert_not_called()
+
+    def test_conflict_on_same_database_across_projects(self):
+        # Разные Connections и разные проекты видят одну физическую БД.
+        policy = tuple(replace(r, targets=r.targets + ("crm",))
+                       if r.project == "billing" else r for r in POLICY)
+        for changes in (dict(retention_col="updated_at", retention_interval="3 days"),
+                        dict(profile="History-generation", write_mode="generation"),
+                        dict(profile="State-replace", write_mode="replace")):
+            other = replace(BILLING, table=replace(BILLING.table, enabled=False, target='CRM."clients"', **changes))
+            result, = run_groups("apply", (CRM, other), policy, self.connect, project="crm")
+            self.assertEqual(result.status, "rejected")
+        self.connect.assert_not_called()
+
+    def test_unrelated_target_conflict(self):
+        extra = replace(BILLING, dag_id="billing_load_extra", table=replace(
+            BILLING.table, id="billing__extra", profile="History-generation",
+            write_mode="generation", delete_check_mode="generation", key_cols=None,
+        ))
+        for operation in ("preview", "apply", "check", "generate_ddl"):
+            with self.subTest(operation=operation):
+                self.connect.reset_mock()
+                result, = run_groups(operation, (*FLOWS, extra), POLICY, self.connect,
+                                     project="crm", flow_id=CRM.table.id)
+                self.assertNotEqual(result.status, "rejected")
+                self.connect.assert_called_once_with(CRM.planning.postgres_conn_id)
+                rejected, = run_groups(operation, (*FLOWS, extra), POLICY, self.connect,
+                                       project="billing", flow_id=BILLING.table.id)
+                self.assertEqual(rejected.status, "rejected")
+                self.connect.assert_called_once()
+
+    def test_retry_selects_only_one_group_including_disabled(self):
+        for scope in (dict(postgres="analytics"), dict(flow_id=PAYMENTS.table.id)):
+            self.connect.reset_mock()
+            result, = run_groups("preview", FLOWS, POLICY, self.connect, project="billing", **scope)
+            self.assertEqual((result.postgres, result.ok), ("analytics", False))
+            self.assertNotIn("hidden-credentials", str(result))
+            self.connect.assert_called_once_with(PAYMENTS.planning.postgres_conn_id)
+
+    def test_missing_pglast(self):
+        with patch.dict(sys.modules, {"pglast": None}):
+            sys.modules.pop("etl.scripts.check_db", None)
+            sys.modules.pop("etl.scripts.pushdown", None)
+            result = run_groups("check", FLOWS, POLICY, self.connect, project="billing")
+        self.assertEqual(len(result), 2)
+        self.assertTrue(all(not r.ok and "pglast" in str(r.messages) for r in result))
+        self.connect.assert_not_called()
+
+    def test_import_release_without_source_or_airflow(self):
+        with TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "ora_pg_etl/core/scripts"
+            scripts.mkdir(parents=True)
+            for source in (ROOT / "etl/scripts").glob("*.py"):
+                shutil.copyfile(source, scripts / source.name)
+            subprocess.run([sys.executable, "-I", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.modules['etl'] = None
+sys.modules['airflow'] = None
+from ora_pg_etl.core.scripts import project_db, check_db, generate_ddl, apply_config, check
+assert project_db.apply is apply_config.apply
+""", tmp], cwd=tmp, check=True)

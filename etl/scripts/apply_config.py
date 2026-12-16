@@ -11,10 +11,16 @@ from psycopg2.extras import Json
 
 if __package__:
     from .config import ConfigError, TableConfig, select_tables
-    from .config_db import DatabaseError, check_objects, differences, registered, transaction
+    from .config_db import (
+        Busy, DatabaseError, binding_matches, check_objects, differences,
+        expected_binding, group_rule, registered, transaction,
+    )
 else:
     from config import ConfigError, TableConfig, select_tables
-    from config_db import DatabaseError, check_objects, differences, registered, transaction
+    from config_db import (
+        Busy, DatabaseError, binding_matches, check_objects, differences,
+        expected_binding, group_rule, registered, transaction,
+    )
 
 
 def _lock(cur):
@@ -26,7 +32,7 @@ def _lock(cur):
         cur.execute("LOCK TABLE etl.table_config IN ACCESS EXCLUSIVE MODE NOWAIT")
         cur.execute("LOCK TABLE etl.table_state, etl.row_state IN SHARE MODE NOWAIT")
     except psycopg2.errors.LockNotAvailable:
-        raise DatabaseError("Конфигурация или состояние заняты. Повторите после завершения операции.") from None
+        raise Busy("Конфигурация или состояние заняты. Повторите после завершения операции.") from None
 
 
 def _state_error(previous, row):
@@ -47,8 +53,8 @@ def _display(value):
     return "NULL" if value is None else repr(value)
 
 
-def _plan(cur, tables):
-    projects, errors = check_objects(cur, tables)
+def _plan(cur, tables, grants):
+    projects, errors = check_objects(cur, tables, grants=grants)
     previous = registered(cur, projects)
     # Начинаем с выбранных id. У осиротевшего состояния строки config нет.
     cur.execute("""
@@ -56,8 +62,14 @@ def _plan(cur, tables):
             EXISTS (SELECT FROM etl.table_state s WHERE s.id = t.id) OR
             EXISTS (SELECT FROM etl.row_state r WHERE r.id = t.id)
     """, (list(projects),))
-    for key, in cur:
-        reason = _state_error(previous.get(key), projects[key].row)
+    for key, in cur.fetchall():
+        row = projects[key].row
+        reason = _state_error(previous.get(key), row)
+        # ALTER FOREIGN TABLE меняет удалённый объект без смены OID.
+        # Без прежней привязки перенос watermark тоже нельзя обосновать.
+        if (not reason and grants is not None and row["direction"] == "pg2oracle"
+                and not binding_matches(cur, grants[key], row["target"])):
+            reason = "есть состояние, нельзя менять подтверждение приёмника Oracle"
         if reason:
             errors[key] = f"{key} — {reason}. Используйте новый id или отдельную миграцию."
     if errors:
@@ -78,7 +90,16 @@ def _plan(cur, tables):
         else:
             status = "изменение"
         report.append(f"{key} — {status}")
+        if grants is not None and not binding_matches(cur, grants[key], project.row["target"]):
+            report.append("  Требуется обновление подтверждения маршрута Oracle")
         for field, (before, after) in diff.items():
+            if grants is not None:
+                # Не выводим произвольные значения из ранее зарегистрированной строки.
+                if field in ("source", "target"):
+                    report.append(f"  {field}  {getattr(table, field)} (OID {after})")
+                else:
+                    report.append(f"  {field}  {_display(after)}")
+                continue
             value = _display(after)
             if field in ("source", "target"):
                 value = f"{getattr(table, field)} (OID {value})"
@@ -89,7 +110,7 @@ def _plan(cur, tables):
             report.append("  Изменение load_cols может потребовать дозагрузки данных.")
         if diff:
             changes.append(project)
-    return changes, report
+    return projects, changes, report
 
 
 def _write(cur, changes):
@@ -118,18 +139,38 @@ def _write(cur, changes):
             raise DatabaseError(f"{key} — фактические поля отличаются от проекта после записи")
 
 
-def apply(tables: list[TableConfig], *, dry_run: bool) -> list[str]:
+def _confirm(cur, projects, grants):
+    # Включаем неизменённые и отключённые записи. Восстановление утраченной
+    # привязки возможно даже при полном совпадении полей table_config.
+    for key, project in projects.items():
+        grant = grants[key]
+        target = project.row["target"]
+        if grant.direction == "pg2oracle":
+            cur.execute("SELECT etl.confirm_oracle_target(%s, %s::oid, %s, %s, %s)",
+                        (key, *expected_binding(grant, target)))
+        else:
+            cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
+    for key, project in projects.items():
+        if not binding_matches(cur, grants[key], project.row["target"]):
+            raise DatabaseError(f"{key} — маршрут не подтверждён после записи")
+
+
+def apply(tables: list[TableConfig], *, dry_run: bool, connect=None, grants=None) -> list[str]:
     """Возвращает отчёт по выбранным потокам только после завершения транзакции.
 
     В dry_run не выполняет DML. При ошибке сверки или записи возбуждает
     DatabaseError и откатывает весь набор.
     """
-    with transaction(readonly=dry_run) as cur:
+    rule = group_rule(tables, grants)
+    with transaction(readonly=dry_run, connect=connect, rule=rule) as cur:
         if not dry_run:
             _lock(cur)
-        changes, report = _plan(cur, tables)
-        if not dry_run and changes:
-            _write(cur, changes)
+        projects, changes, report = _plan(cur, tables, grants)
+        if not dry_run:
+            if changes:
+                _write(cur, changes)
+            if grants is not None:
+                _confirm(cur, projects, grants)
     return report
 
 
