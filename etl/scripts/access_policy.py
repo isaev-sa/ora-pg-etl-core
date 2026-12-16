@@ -125,8 +125,17 @@ def _schemas(names):
 def load_policy(path: str | Path) -> tuple[Rule, ...]:
     """Загружает целый JSON доверенной команды. Ошибки чтения и конфликты дают PolicyError."""
     try:
-        rows = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_pairs)
-    except (OSError, ValueError, RecursionError):
+        content = Path(path).read_bytes()
+    except (OSError, ValueError):
+        raise PolicyError("Ошибка чтения политики доступа") from None
+    return parse_policy(content)
+
+
+def parse_policy(content: bytes) -> tuple[Rule, ...]:
+    """Проверяет снимок политики в UTF-8, возвращает правила или вызывает PolicyError."""
+    try:
+        rows = json.loads(content.decode("utf-8"), object_pairs_hook=_pairs)
+    except (ValueError, RecursionError):
         raise PolicyError("Ошибка чтения политики доступа") from None
     _require(isinstance(rows, list) and rows, "список разрешений")
     rules, sessions, physical, objects, servers, databases = {}, {}, {}, {}, {}, {}
