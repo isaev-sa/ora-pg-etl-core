@@ -1,0 +1,266 @@
+{
+  "orar1013clean": {
+    "101": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_101 ON COMMIT DROP AS SELECT label, region_id, id, changed_at FROM app_schema.case_src",
+      "Plan": {
+        "Node Type": "Seq Scan",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "case_src",
+        "Alias": "case_src",
+        "Startup Cost": 0.0,
+        "Total Cost": 2.7,
+        "Plan Rows": 170,
+        "Plan Width": 20,
+        "Actual Rows": 3,
+        "Actual Loops": 1
+      }
+    },
+    "123": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_123 ON COMMIT DROP AS SELECT id, label FROM oracle_filt.catalog",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "catalog_src",
+        "Alias": "catalog_src",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 36,
+        "Actual Rows": 2,
+        "Actual Loops": 1,
+        "Oracle query": "SELECT /*5ed2459fe6e0d8f5*/ r2.\"ID\", r2.\"LABEL\", r2.\"VARIANT\" FROM \"DEMO_DATA\".\"CATALOG_SRC\" r2 WHERE (r2.\"VARIANT\" = 1)"
+      }
+    },
+    "125": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_125 ON COMMIT DROP AS SELECT label, id FROM app_schema.catalog",
+      "Plan": {
+        "Node Type": "Seq Scan",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "catalog",
+        "Alias": "catalog",
+        "Startup Cost": 0.0,
+        "Total Cost": 18.5,
+        "Plan Rows": 850,
+        "Plan Width": 36,
+        "Actual Rows": 2,
+        "Actual Loops": 1
+      }
+    },
+    "133": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_133 ON COMMIT DROP AS SELECT label, changed_at FROM oracle_read.case_src WHERE changed_at > TIMESTAMP '1970-01-01 00:00:00'",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "case_src",
+        "Alias": "case_src",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 40,
+        "Actual Rows": 9,
+        "Actual Loops": 1,
+        "Oracle query": "SELECT /*7425ad8ec9b313a9*/ r1.\"LABEL\", r1.\"CHANGED_AT\" FROM \"DEMO_DATA\".\"CASE_SRC\" r1 WHERE (r1.\"CHANGED_AT\" > (CAST ('1970-01-01 00:00:00.000000 AD' AS TIMESTAMP)))"
+      }
+    },
+    "134": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_134 ON COMMIT DROP AS SELECT label, changed_at FROM app_schema.case_src WHERE changed_at > TIMESTAMP '1970-01-01 00:00:00'",
+      "Plan": {
+        "Node Type": "Seq Scan",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "case_src",
+        "Alias": "case_src",
+        "Startup Cost": 0.0,
+        "Total Cost": 3.12,
+        "Plan Rows": 170,
+        "Plan Width": 12,
+        "Actual Rows": 9,
+        "Actual Loops": 1,
+        "Filter": "(changed_at > '1970-01-01 00:00:00'::timestamp without time zone)",
+        "Rows Removed by Filter": 3
+      }
+    },
+    "155": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_155 ON COMMIT DROP AS SELECT id, label, changed_at FROM oracle_filt.active_state WHERE changed_at > TIMESTAMP '2025-01-01 02:46:35.123456'",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "state_src",
+        "Alias": "state_src",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 44,
+        "Actual Rows": 5,
+        "Actual Loops": 1,
+        "Oracle query": "SELECT /*41fb16f00309b9fa*/ r2.\"ID\", r2.\"LABEL\", r2.\"CHANGED_AT\" FROM \"DEMO_DATA\".\"STATE_SRC\" r2 WHERE (r2.\"ID\" > 50) AND (r2.\"CHANGED_AT\" > (CAST ('2025-01-01 02:46:35.123456 AD' AS TIMESTAMP)))"
+      }
+    },
+    "158": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_158 ON COMMIT DROP AS SELECT label, region_id, id, changed_at FROM oracle_read.case_src WHERE changed_at > TIMESTAMP '1969-12-31 23:55:00.000001'",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "case_src",
+        "Alias": "case_src",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 48,
+        "Actual Rows": 4,
+        "Actual Loops": 1,
+        "Oracle query": "SELECT /*e00dcf9d12804ed2*/ r1.\"REGION_ID\", r1.\"ID\", r1.\"LABEL\", r1.\"CHANGED_AT\" FROM \"DEMO_DATA\".\"CASE_SRC\" r1 WHERE (r1.\"CHANGED_AT\" > (CAST ('1969-12-31 23:55:00.000001 AD' AS TIMESTAMP)))"
+      }
+    },
+    "159": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_159 ON COMMIT DROP AS SELECT label, region_id, id, changed_at FROM app_schema.case_src WHERE changed_at > TIMESTAMP '1969-12-31 23:55:00.000001'",
+      "Plan": {
+        "Node Type": "Seq Scan",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "case_src",
+        "Alias": "case_src",
+        "Startup Cost": 0.0,
+        "Total Cost": 3.12,
+        "Plan Rows": 170,
+        "Plan Width": 20,
+        "Actual Rows": 4,
+        "Actual Loops": 1,
+        "Filter": "(changed_at > '1969-12-31 23:55:00.000001'::timestamp without time zone)",
+        "Rows Removed by Filter": 0
+      }
+    },
+    "199": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_199 ON COMMIT DROP AS SELECT label, region_id, id, changed_at FROM oracle_read.case_src",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "case_src",
+        "Alias": "case_src",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 48,
+        "Actual Rows": 3,
+        "Actual Loops": 1,
+        "Oracle query": "SELECT /*4317e3f62a7e3f15*/ r1.\"REGION_ID\", r1.\"ID\", r1.\"LABEL\", r1.\"CHANGED_AT\" FROM \"DEMO_DATA\".\"CASE_SRC\" r1"
+      }
+    },
+    "308": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_308 ON COMMIT DROP AS SELECT * FROM oracle_read.history_src",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "history_src",
+        "Alias": "history_src",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 32,
+        "Actual Rows": 1,
+        "Actual Loops": 1,
+        "Oracle query": "SELECT /*11637f9cae306883*/ r1.\"LABEL\" FROM \"DEMO_DATA\".\"HISTORY_SRC\" r1"
+      }
+    },
+    "340": {
+      "Query Text": "CREATE TEMP TABLE etl_snapshot_340 ON COMMIT DROP AS SELECT label FROM oracle_read.history_src",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "history_src",
+        "Alias": "history_src",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 32,
+        "Actual Rows": 2,
+        "Actual Loops": 1,
+        "Oracle query": "SELECT /*11637f9cae306883*/ r1.\"LABEL\" FROM \"DEMO_DATA\".\"HISTORY_SRC\" r1"
+      }
+    }
+  },
+  "orar1013config": {
+    "18": {
+      "Query Text": "SELECT label, id, \"Clock \"\"T\" FROM flt13.\"R86 active\" WHERE \"Clock \"\"T\" > TIMESTAMP '2025-01-01 02:46:35.123456'",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "state_src",
+        "Alias": "p",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 44,
+        "Oracle query": "SELECT /*96a3cd6bb882ea24*/ r2.\"ID\", r2.\"LABEL\", r2.\"CHANGED_AT\" FROM \"DEMO13\".\"STATE_SRC\" r2 WHERE (r2.\"ID\" > 50) AND ((r2.\"ID\" = 9996) OR (r2.\"ID\" > 9996)) AND (r2.\"CHANGED_AT\" > (CAST ('2025-01-01 02:46:35.123456 AD' AS TIMESTAMP)))"
+      }
+    },
+    "19": {
+      "Query Text": "SELECT * FROM flt13.\"R86 active\"",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "state_src",
+        "Alias": "p",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 44,
+        "Oracle query": "SELECT /*d52f1df43b3b0614*/ r2.\"ID\", r2.\"LABEL\", r2.\"CHANGED_AT\" FROM \"DEMO13\".\"STATE_SRC\" r2 WHERE (r2.\"ID\" > 50) AND ((r2.\"ID\" = 9996) OR (r2.\"ID\" > 9996))"
+      }
+    }
+  },
+  "orar1013standard": {
+    "18": {
+      "Query Text": "SELECT label, id, \"Clock \"\"T\" FROM oracle_filt.\"R86 active\" WHERE \"Clock \"\"T\" > TIMESTAMP '2025-01-01 02:46:35.123456'",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "state_src",
+        "Alias": "p",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 44,
+        "Oracle query": "SELECT /*27a7d096a5c74e4d*/ r2.\"ID\", r2.\"LABEL\", r2.\"CHANGED_AT\" FROM \"DEMO_DATA\".\"STATE_SRC\" r2 WHERE (r2.\"ID\" > 50) AND ((r2.\"ID\" = 9996) OR (r2.\"ID\" > 9996)) AND (r2.\"CHANGED_AT\" > (CAST ('2025-01-01 02:46:35.123456 AD' AS TIMESTAMP)))"
+      }
+    },
+    "19": {
+      "Query Text": "SELECT * FROM oracle_filt.\"R86 active\"",
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+        "Async Capable": false,
+        "Relation Name": "state_src",
+        "Alias": "p",
+        "Startup Cost": 10000.0,
+        "Total Cost": 20000.0,
+        "Plan Rows": 1000,
+        "Plan Width": 44,
+        "Oracle query": "SELECT /*a167bf5a9818af6f*/ r2.\"ID\", r2.\"LABEL\", r2.\"CHANGED_AT\" FROM \"DEMO_DATA\".\"STATE_SRC\" r2 WHERE (r2.\"ID\" > 50) AND ((r2.\"ID\" = 9996) OR (r2.\"ID\" > 9996))"
+      }
+    }
+  }
+}
