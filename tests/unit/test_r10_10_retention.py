@@ -1,0 +1,241 @@
+"""Р10.10. Общая очистка во временном пакете без Airflow и PostgreSQL."""
+
+import importlib
+import json
+from pathlib import Path
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+import yaml
+
+from etl.scripts.catalog import compile_catalog
+
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"
+CLIENTS = "clean_crm__clients"
+BILLING = "clean_billing__clients"
+PAYMENTS = "clean_billing__payments"
+RULE = dict(retention_col="updated_at", retention_interval="30 days")
+
+
+def _operator(*, dag, **kwargs):
+    dag.tasks.append(SimpleNamespace(**kwargs))
+
+
+class RetentionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.root = base / "dags"
+        self.projects = shutil.copytree(FIXTURES / "02/shared", base / "projects")
+        self.policy = base / "policy.json"
+        shutil.copyfile(FIXTURES / "03/policy.json", self.policy)
+        self.variable = Mock(return_value="DEV")
+        self.hook = Mock()
+        self.conn = self.hook.return_value.get_conn.return_value
+        self.cursor = self.conn.cursor.return_value
+        self.enterContext(patch.dict(sys.modules, {
+            "airflow": SimpleNamespace(DAG=lambda **kw: SimpleNamespace(tasks=[], **kw)),
+            "airflow.operators.python": SimpleNamespace(PythonOperator=_operator),
+            "airflow.models": SimpleNamespace(Variable=SimpleNamespace(get=self.variable)),
+            "airflow.providers.postgres.hooks.postgres": SimpleNamespace(PostgresHook=self.hook),
+            "airflow.timetables.trigger": SimpleNamespace(CronTriggerTimetable=Mock()),
+            "pendulum": SimpleNamespace(datetime=Mock()),
+        }))
+        self.enterContext(patch.object(sys, "path", [str(self.root), *sys.path]))
+
+    def rows(self, project, change):
+        path = self.projects / project / "etl/config/integrations.base.yaml"
+        data = yaml.safe_load(path.read_bytes())
+        change(data)
+        path.write_text(yaml.safe_dump(data))
+
+    def shared(self, **options):
+        # Разные логины CRM и Billing в одной БД. Имя общей цели с кавычками.
+        rules = json.loads(self.policy.read_bytes())
+        for rule in rules:
+            if rule["project"] == "billing" and rule["postgres"] == "dwh":
+                rule["targets"].append("crm")
+        self.policy.write_text(json.dumps(rules))
+        self.rows("billing", lambda rows: rows.append(dict(
+            rows[0], id="billing__peer", target='CRM."clients"', **options)))
+
+    def compile(self):
+        self.result = compile_catalog(self.projects, self.policy, self.root)
+        self.factory = importlib.import_module("ora_pg_etl.core.retention")
+        self.runtime = self.factory.runtime
+        self.metadata = self.enterContext(patch.object(self.runtime, "_metadata"))
+        self.variable.assert_not_called()
+        self.hook.assert_not_called()
+        return self.result.errors
+
+    def build(self, *expected, env="DEV"):
+        self.variable.reset_mock()
+        self.variable.return_value = env
+        dag = self.factory.build_retention(self.root)
+        self.variable.assert_called_once_with("environment")
+        self.assertEqual(dag.dag_id, "ora_pg_etl_retention")
+        self.assertFalse(dag.auto_register)
+        self.assertTrue(dag.is_paused_upon_creation)
+        self.assertEqual(dag.max_active_runs, 1)
+        self.assertFalse(dag.catchup)
+        self.assertEqual([task.task_id for task in dag.tasks], list(expected))
+        binding = self.runtime.Binding(env, self.result.version)
+        labels = {task.task_id: task.task_display_name for task in dag.tasks}
+        self.assertEqual(labels, {key: binding.task_display_name(key) for key in expected})
+        self.metadata.return_value = self.runtime.Run("run", "manual", {}), labels
+        for task in dag.tasks:
+            self.assertEqual(task.retries, 0)
+            self.assertFalse(task.do_xcom_push)
+        return [t.python_callable for t in dag.tasks]
+
+    def test_routes_and_order_across_databases(self):
+        def configure(rows):
+            rows[0].update(RULE)
+            rows[1].update(RULE, target="billing.clients")
+            rows.reverse()
+
+        self.rows("billing", configure)
+        self.assertFalse(self.compile())
+        self.build(BILLING, CLIENTS)  # payments в DEV выключен
+        self.hook.assert_not_called()
+        for env in ("STAGE", "PROD"):
+            tasks = self.build(BILLING, PAYMENTS, CLIENTS, env=env)
+            for action, route, db, flow in zip(
+                tasks, ("billing", "analytics", "crm"), ("dwh", "analytics", "dwh"),
+                ("billing__clients", "billing__payments", "crm__clients"), strict=True,
+            ):
+                self.hook.reset_mock()
+                self.cursor.fetchone.return_value = (
+                    f"r10-{env.lower()}-{db}", db, "r10_" + route, "r10_" + route)
+                action(run_id="run")
+                self.hook.assert_called_once_with(postgres_conn_id=f"pg_{route}_{env.lower()}")
+                self.cursor.execute.assert_called_with("CALL etl.retention(%s)", (flow,))
+
+    def test_no_rules(self):
+        self.rows("crm", lambda rows: rows[0].update(retention_col=None, retention_interval=None))
+        for path in (self.projects / "crm/etl/config/envs").glob("*.yaml"):
+            data = yaml.safe_load(path.read_bytes())
+            data["integrations"][0].pop("retention_interval")
+            path.write_text(yaml.safe_dump(data))
+        self.assertFalse(self.compile())
+        empty, = self.build("no_targets")
+        with self.assertLogs(self.factory.__name__, level="INFO") as log:
+            empty(run_id="run")
+        self.assertIn("Очистка не требуется", log.output[0])
+        self.variable.return_value = "PROD"
+        with self.assertRaisesRegex(self.runtime.ConfigError, "DagRun"):
+            empty(run_id="run")
+        self.hook.assert_not_called()
+
+    def test_failed_project_and_healthy_billing(self):
+        self.rows("crm", lambda rows: rows[0].update(profile="State-replace"))
+        self.rows("billing", lambda rows: rows[0].update(RULE))
+        self.assertEqual(set(self.compile()), {"crm"})
+        clean, error = self.build(BILLING, "error_crm")
+        with self.assertRaisesRegex(self.runtime.ConfigError, "crm.*integrations.base.yaml.*retention"):
+            error(run_id="run")
+        self.hook.assert_not_called()
+        self.cursor.fetchone.return_value = ("r10-dev-dwh", "dwh", "r10_billing", "r10_billing")
+        clean(run_id="run")
+        self.cursor.execute.assert_called_with("CALL etl.retention(%s)", ("billing__clients",))
+
+    def test_invalid_project_name_still_has_a_task(self):
+        invalid = "wrong name"
+        (self.projects / invalid / "etl").mkdir(parents=True)
+        self.assertEqual(set(self.compile()), {invalid})
+        task_id = self.factory._error_id(invalid)
+        self.assertRegex(task_id, r"^invalid_project_[a-f0-9]{64}$")
+        _, error = self.build(CLIENTS, task_id)
+        with self.assertRaisesRegex(self.runtime.ConfigError, "wrong name"):
+            error(run_id="run")
+        self.hook.assert_not_called()
+
+    def test_shared_target_one_owner(self):
+        self.shared(enabled=True)
+        self.assertFalse(self.compile())
+        self.build(CLIENTS)
+
+    def test_disabled_second_owner_rejected(self):
+        self.shared(**RULE)
+        self.assertEqual(set(self.compile()), {"crm", "billing"})
+        for error in self.build("error_billing", "error_crm"):
+            with self.assertRaisesRegex(self.runtime.ConfigError, "несколько владельцев retention"):
+                error(run_id="run")
+        self.hook.assert_not_called()
+
+    def test_disabled_neighbor_without_rule_still_needs_state_upsert(self):
+        self.shared(profile="State-replace")
+        self.assertEqual(set(self.compile()), {"crm", "billing"})
+        for error in self.build("error_billing", "error_crm"):
+            with self.assertRaisesRegex(self.runtime.ConfigError, "State-upsert"):
+                error(run_id="run")
+        self.hook.assert_not_called()
+
+    def test_reject_changes_before_hook(self):
+        self.assertFalse(self.compile())
+        clean, = self.build(CLIENTS)
+        run, labels = self.metadata.return_value
+        for key in ("flow_id", "cutoff", "postgres_conn_id", "environment"):
+            self.metadata.return_value = self.runtime.Run("run", "manual", {key: "other"}), labels
+            with self.assertRaisesRegex(self.runtime.ConfigError, "conf"):
+                clean(run_id="run")
+        self.metadata.return_value = run, labels
+        for value in ("PROD", None):
+            self.variable.return_value = value
+            with self.assertRaises(self.runtime.ConfigError):
+                clean(run_id="run")
+        self.variable.return_value = "DEV"
+        for name in ("crm/etl/config/envs/dev.yaml", "ora_pg_etl/catalog/policy.json",
+                     "ora_pg_etl/catalog/version"):
+            path = self.root / name
+            content = path.read_bytes()
+            path.write_bytes(content + b" ")
+            with self.assertRaises(self.runtime.ConfigError):
+                clean(run_id="run")
+            path.write_bytes(content)
+        self.hook.assert_not_called()
+
+    def test_session_rejected_before_call(self):
+        self.assertFalse(self.compile())
+        clean, = self.build(CLIENTS)
+        for facts in (None, ("r10-dev-analytics", "analytics", "r10_crm", "r10_crm"),
+                      ("r10-dev-dwh", "dwh", "r10_billing", "r10_billing"),
+                      ("r10-dev-dwh", "dwh", "r10_crm", "other")):
+            self.hook.reset_mock()
+            self.cursor.fetchone.return_value = facts
+            with self.assertRaises(self.factory.PolicyError):
+                clean(run_id="run")
+            self.cursor.execute.assert_called_once_with(self.runtime.access.SESSION_SQL)
+            self.cursor.close.assert_called_once_with()
+            self.conn.close.assert_called_once_with()
+
+    def test_call_and_failed_batch(self):
+        self.assertFalse(self.compile())
+        clean, = self.build(CLIENTS)
+        failure = RuntimeError("test-marker")
+        failure.pgcode = "23503"
+        for error in (None, failure):
+            self.hook.reset_mock()
+            self.cursor.fetchone.return_value = ("r10-dev-dwh", "dwh", "r10_crm", "r10_crm")
+            self.cursor.execute.side_effect = [None, error]
+            if error:
+                with self.assertRaisesRegex(RuntimeError, "23503") as raised:
+                    clean(run_id="run")
+                self.assertNotIn("test-marker", str(raised.exception))
+            else:
+                self.assertIsNone(clean(run_id="run"))
+            self.assertEqual(self.hook.mock_calls, [
+                call(postgres_conn_id="pg_crm_dev"), call().get_conn(),
+                call().get_conn().set_session(isolation_level="READ COMMITTED", autocommit=True),
+                call().get_conn().cursor(),
+                call().get_conn().cursor().execute(self.runtime.access.SESSION_SQL),
+                call().get_conn().cursor().fetchone(),
+                call().get_conn().cursor().execute("CALL etl.retention(%s)", ("crm__clients",)),
+                call().get_conn().cursor().close(), call().get_conn().close(),
+            ])

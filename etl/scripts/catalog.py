@@ -117,7 +117,7 @@ def grant_for(policy, flow: ProjectIntegration, direction=None) -> access.Grant:
 def _validate(projects, policy, scratch):
     rows, sources = {}, {}
     problems = defaultdict(list)
-    owners = defaultdict(list)
+    targets = defaultdict(list)
     for folder in sorted(projects.iterdir()):
         project = folder.name
         if project in _RESERVED or project.startswith("."):
@@ -159,20 +159,34 @@ def _validate(projects, policy, scratch):
                 except access.PolicyError as exc:
                     problems[project].append(f"{where}: {exc}")
                     continue
-                if grant.retention:
-                    owners[grant.rule.identity, grant.target].append((grant, where))
+                targets[grant.rule.identity, grant.target].append((grant, flow.table, where))
 
     all_flows = (flow for group in rows.values() for flows in group.values() for flow in flows)
     for project, messages in name_conflicts(all_flows).items():
         problems[project].extend(messages)
     # Проверяем каждую физическую цель отдельно, чтобы исключить всех
     # конфликтующих владельцев и сохранить независимые проекты.
-    for claims in owners.values():
+    for members in targets.values():
+        claims = [(grant, where) for grant, _, where in members if grant.retention]
+        if not claims:
+            continue
         try:
             access.verify_retention(grant for grant, _ in claims)
         except access.PolicyError as exc:
             for grant, where in claims:
                 problems[grant.rule.project].append(f"{where}: {exc}")
+
+        # Р7 сверяет всех соседей по OID, в том числе выключенных без правила.
+        # Оси load/write/delete уже проверены по профилю при чтении YAML.
+        incompatible = [
+            (grant, where) for grant, table, where in members
+            if table.direction != "oracle2pg" or table.profile not in ("State-incremental", "State-full")
+        ]
+        if incompatible:
+            for grant, where in claims + incompatible:
+                problems[grant.rule.project].append(
+                    f"{where}: retention общей цели требует oracle2pg State-upsert у всех соседей"
+                )
     return rows, sources, {p: tuple(messages) for p, messages in problems.items()}
 
 
