@@ -30,9 +30,15 @@ def _execute_load(*, project, flow_id, config_dir, ti):
             # Даже поиск Connection откладываем до проверки признака сверки.
             return PostgresHook(postgres_conn_id=route.grant.rule.conn_id).get_conn()
 
+        def before_call(cursor):
+            runtime.lock_runner(cursor, flow_id)
+            current = runtime.check_load(project, flow_id, config_dir, run_id=ti.run_id)
+            if current != route:
+                raise runtime.ConfigError("Маршрут изменился перед CALL")
+
         guard = Guard(flow.env, table.id, run.run_id, ti.try_number)
         run_load(connect, guard=guard, flow_id=table.id, profile=table.profile,
-                 base_direction=table.direction, dag_run=run,
+                 base_direction=table.direction, dag_run=run, before_call=before_call,
                  verify_session=lambda cursor: runtime.verify_runner(cursor, route.grant))
     except (runtime.ConfigError, runtime.access.PolicyError, LoadStopped) as exc:
         raise AirflowFailException(str(exc)) from None

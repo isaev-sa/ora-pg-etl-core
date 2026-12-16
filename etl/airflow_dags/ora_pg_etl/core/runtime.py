@@ -1,22 +1,29 @@
-"""Выбор среды при разборе DAG и допуск конкретного запуска до получения Connection."""
+"""Привязка запуска к YAML, версии кода и подтверждению в метаданных Airflow."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
 from pathlib import Path
+import re
+from uuid import uuid4
 
-from .scripts import access_policy as access, catalog
+from .scripts import access_policy as access, project_config as config
 from .scripts.config import ConfigError
-from .scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, ProjectIntegration, load_project
+from .scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, Project, ProjectIntegration
+
+
+def digest(value):
+    """Стабильный SHA-256. Порядок полей и оформление исходного YAML несущественны."""
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
 class Binding:
-    """Идентификатор среды и проверяемой части поставки без реквизитов подключения."""
-
     env: str
     version: str
 
     def task_display_name(self, task_id: str) -> str:
-        """Передайте это значение каждому оператору как task_display_name при создании DAG."""
+        """Метка исходного TaskInstance переживает повторный разбор DAG исполнителем."""
         return f"{task_id} [{self.env} {self.version}]"
 
 
@@ -24,20 +31,6 @@ class Binding:
 class Load:
     binding: Binding
     flow: ProjectIntegration
-
-
-@dataclass(frozen=True)
-class Project:
-    project: str
-    config_dir: Path | None
-    flows: tuple[ProjectIntegration, ...]
-    errors: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class Projects:
-    binding: Binding
-    projects: tuple[Project, ...]
 
 
 @dataclass(frozen=True)
@@ -54,9 +47,122 @@ class Route:
     dag_run: Run
 
 
+@dataclass(frozen=True)
+class Snapshot:
+    root: Path
+    env: str
+    policy: tuple[access.Rule, ...]
+    projects: tuple[Project, ...]
+    code: str
+
+    @property
+    def flows(self):
+        return tuple(f for p in self.projects for f in p.flows)
+
+    @property
+    def binding(self):
+        """Привязка административной операции к проверяемому набору."""
+        return Binding(self.env, digest([self.code, [asdict(r) for r in self.policy],
+                                         [asdict(f) for f in self.flows]]))
+
+
+@dataclass(frozen=True)
+class Record:
+    """Состояние допуска. Только ready разрешает CALL после снятия паузы."""
+
+    env: str
+    project: str
+    flow_id: str
+    dag_id: str
+    database: str
+    registration: str
+    schedule: str
+    generation: str
+    phase: str
+
+    @property
+    def key(self):
+        return record_key(self.env, self.flow_id)
+
+
+def record_key(env, flow_id):
+    """Пространство ключей отделено от признаков неопределённого исхода загрузки."""
+    return f"ora_pg_etl_sync_{env}_" + digest(flow_id)
+
+
+def candidate(flow, policy):
+    """Версия регистрации включает только правило выбранной БД проекта."""
+    rule = config.grant_for(policy, flow).rule
+    registration = digest([flow.env, flow.project, asdict(flow.table), asdict(rule)])
+    schedule = digest([flow.planning.schedule, flow.planning.timezone])
+    return Record(flow.env, flow.project, flow.table.id, flow.dag_id, digest(rule.identity),
+                  registration, schedule, uuid4().hex, "pending")
+
+
+def _decode(row, env):
+    record = Record(**json.loads(row.val))
+    if (record.env != env or record.key != row.key
+            or not re.fullmatch("[a-f0-9]{32}", record.generation)
+            or not record.flow_id.startswith(record.project + "__")
+            or record.dag_id != record.project + "_load_" + record.flow_id[len(record.project) + 2:]):
+        raise ConfigError("Повреждена запись допуска")
+    return record
+
+
+def records(env, ids=None):
+    """Читает записи за один запрос. Кэш и резервные backend здесь недопустимы."""
+    from airflow.models.variable import Variable
+    from airflow.utils.session import create_session
+
+    try:
+        with create_session() as session:
+            query = session.query(Variable)
+            if ids is None:
+                query = query.filter(Variable.key.startswith(f"ora_pg_etl_sync_{env}_", autoescape=True))
+            else:
+                query = query.filter(Variable.key.in_([record_key(env, key) for key in ids]))
+            return {record.flow_id: record for record in (_decode(row, env) for row in query)}
+    except Exception:
+        raise ConfigError("Недоступна подтверждённая версия потока") from None
+
+
+def transition(changes, *, pause=True):
+    """Сохраняет пары (прежняя запись или None, новая) вместе с паузами.
+
+    Изменившееся поколение отменяет всю группу. При гонке первого INSERT
+    ограничение уникальности Variable также откатит всю транзакцию.
+    """
+    from airflow.models.dag import DagModel
+    from airflow.models.variable import Variable
+    from airflow.utils.session import create_session
+
+    with create_session() as session:
+        for old, new in sorted(changes, key=lambda pair: pair[1].key):
+            row = session.query(Variable).filter_by(key=new.key).with_for_update().one_or_none()
+            if (None if row is None else _decode(row, new.env)) != old:
+                raise ConfigError("Конкурирующее изменение версии потока")
+            if pause:
+                model = session.query(DagModel).filter_by(dag_id=new.dag_id).with_for_update().one_or_none()
+                if model is not None:
+                    model.is_paused = True
+            value = json.dumps(asdict(new), sort_keys=True)
+            if row is None:
+                session.add(Variable(key=new.key, val=value))
+            elif old != new:
+                row.val = value
+
+
+def active(dag_id):
+    """Возвращает True только для активного DAG со снятой паузой."""
+    from airflow.models.dag import DagModel
+    from airflow.utils.session import create_session
+
+    with create_session() as session:
+        return session.query(DagModel).filter_by(dag_id=dag_id, is_active=True, is_paused=False).first() is not None
+
+
 def _environment():
     from airflow.models import Variable
-
     try:
         value = Variable.get("environment")
     except Exception:
@@ -66,62 +172,46 @@ def _environment():
     return value
 
 
-def _open(dags_root):
+def parse_projects(dags_root, *, only=None):
+    """Загружает доступные проекты. Ошибки отдельных проектов остаются в снимке."""
     root = Path(dags_root).resolve()
-    if __package__ == "ora_pg_etl.core" and Path(__file__).resolve() != root / "ora_pg_etl/core/runtime.py":
-        raise ConfigError("Библиотека и настройки из разных каталогов поставки")
-    return catalog.Catalog.open(root)
-
-
-def _load(project, flow_id, config_dir, *, execute):
+    if Path(__file__).resolve() != root / "ora_pg_etl/core/runtime.py":
+        raise ConfigError("Библиотека и настройки из разных каталогов")
     env = _environment()
+    policy = config.read_policy(root)
+    package = root / "ora_pg_etl/core"
+    code = digest([(str(p.relative_to(package)), sha256(p.read_bytes()).hexdigest())
+                   for p in sorted(package.rglob("*.py"))])
+    return Snapshot(root, env, policy, config.projects(root, env, policy, only=only), code)
+
+
+def binding(snapshot, flow, record, *, require=False):
+    """Связывает задачу с конкретным поколением. Черновик доступен только для разбора."""
+    wanted = candidate(flow, snapshot.policy)
+    ready = (record is not None and record.phase == "ready" and record.registration == wanted.registration
+             and record.dag_id == flow.dag_id and record.project == flow.project and flow.table.enabled)
+    if require and not ready:
+        raise ConfigError("Нет подтверждения действующей регистрации")
+    token = record.generation if ready else "pending"
+    return Binding(flow.env, digest([snapshot.code, wanted.registration, wanted.schedule, token]))
+
+
+def _project(project, config_dir):
     directory = Path(config_dir).absolute()
-    root = directory.parent.parent.parent
-    if directory != root / catalog.config_path(project) or ".." in directory.parts:
-        raise ConfigError("Ожидается каталог <project>/etl/config")
-    data = _open(root)
-    if not isinstance(flow_id, str):
-        raise ConfigError("Требуется полный ID потока")
-    flow, = data.flows(project, env, flow_id, verify_sources=execute)
-    return data, Load(Binding(env, data.load_version(project, env)), flow)
-
-
-def parse_loads(project, config_dir) -> tuple[Load, ...]:
-    """Читает одну пару YAML и проверяет все потоки проекта до создания DAG.
-
-    Ошибки конфигурации и политики прерывают разбор всего проекта.
-    """
-    from .scripts import project_config
-
-    env = _environment()
-    directory = Path(config_dir).absolute()
-    root = directory.parent.parent.parent
+    root = directory.parents[2]
     if directory != root / project / "etl/config" or ".." in directory.parts:
         raise ConfigError("Ожидается каталог <project>/etl/config")
-    policy = project_config.read_policy(root)
-    parsed, = project_config.projects(root, env, policy, only=project)
-    if parsed.errors:
-        raise ConfigError("\n".join(parsed.errors))
-    return tuple(Load(Binding(env, "pending"), flow) for flow in parsed.flows)
+    snapshot = parse_projects(root, only=project)
+    if snapshot.projects[0].errors:
+        raise ConfigError(f"Проект {project}: проверьте YAML и политику")
+    return snapshot
 
 
-def parse_flow(project, flow_id, config_dir) -> Load:
-    """Читает одну запись, включая выключенную. Ошибки среды и проекта вызывают ConfigError."""
-    return _load(project, flow_id, config_dir, execute=False)[1]
-
-
-def parse_projects(dags_root) -> Projects:
-    """Читает общий индекс один раз. Ошибка проекта сохраняется отдельно, без его потоков."""
-    env = _environment()
-    data = _open(dags_root)
-    projects = []
-    for project in sorted(data.index["projects"]):
-        try:
-            flows = data.flows(project, env)
-            projects.append(Project(project, data.root / catalog.config_path(project), flows))
-        except ConfigError as exc:
-            projects.append(Project(project, None, (), tuple(str(exc).splitlines())))
-    return Projects(Binding(env, data.version), tuple(projects))
+def parse_loads(project, config_dir):
+    """Один снимок проекта и одна выборка допусков независимо от числа загрузок."""
+    snapshot = _project(project, config_dir)
+    known = records(snapshot.env, [f.table.id for f in snapshot.flows])
+    return tuple(Load(binding(snapshot, f, known.get(f.table.id)), f) for f in snapshot.flows)
 
 
 def _metadata(dag_id, run_id):
@@ -156,75 +246,28 @@ def _check_run(binding, dag_id, task_id, run_id, allowed_conf):
 
 
 def check_load(project, flow_id, config_dir, *, run_id) -> Route:
-    """Повторно проверяет среду, задачу load, исходники и эффективное направление.
-
-    До создания Guard и получения Connection передайте run_id из контекста.
-    При ConfigError или PolicyError на этом запуске нельзя выполнять CALL.
-    """
-    data, parsed = _load(project, flow_id, config_dir, execute=True)
-    flow = parsed.flow
-    if not flow.table.enabled:
-        raise ConfigError("Загрузка выключена")
-    run = _check_run(parsed.binding, flow.dag_id, "load", run_id, ("load_mode", "delete_check", "direction"))
-    grant = catalog.grant_for(data.verify(), flow, run.conf.get("direction"))
-    return Route(flow, grant, run)
-
-
-@dataclass(frozen=True)
-class Service:
-    env: str
-    version: str
-    dag_run: Run
-    policy: tuple[access.Rule, ...]
-    _catalog: catalog.Catalog
-
-    def project(self, project: str) -> Project:
-        """Для admin проверяет исходный YAML и возвращает записи 02 в порядке базы.
-
-        При повреждении проекта, несовпадении с каталогом или отказе политики
-        вызывает ConfigError или PolicyError до обращения к ETL.
-        """
-        flows = self._catalog.flows(project, self.env, verify_sources=True)
-        directory = self._catalog.root / catalog.config_path(project)
-        source = load_project(project, self.env, directory)
-        if sorted(source, key=lambda f: f.table.id) != list(flows):
-            raise ConfigError(f"проект {project}, среда {self.env}: {directory}: YAML расходится с каталогом")
-        for flow in source:
-            catalog.grant_for(self.policy, flow)
-        return Project(project, directory, source)
+    """Запрещает чужой или устаревший запуск до запроса Connection."""
+    snapshot = _project(project, config_dir)
+    flow = next((f for f in snapshot.flows if f.table.id == flow_id), None)
+    if flow is None:
+        raise ConfigError("Поток отсутствует")
+    record = records(flow.env, [flow_id]).get(flow_id)
+    original = binding(snapshot, flow, record, require=True)
+    run = _check_run(original, flow.dag_id, "load", run_id, ("load_mode", "delete_check", "direction"))
+    if not active(flow.dag_id):
+        raise ConfigError("Загрузка приостановлена")
+    return Route(flow, config.grant_for(snapshot.policy, flow, run.conf.get("direction")), run)
 
 
-def check_service(dags_root, dag_id, task_id, run_id, *, allowed_conf=()) -> Service:
-    """Сверяет служебный DagRun, его параметры и поставку до выбора проекта.
-
-    Используйте постоянные dag_id, task_id и run_id запуска Airflow. Ошибки
-    среды, версии, доступа и контекста вызывают ConfigError либо PolicyError.
-    """
-    if dag_id not in SERVICE_DAGS:
-        raise ConfigError("Неизвестный служебный DAG")
-    env = _environment()
-    data = _open(dags_root)
-    run = _check_run(Binding(env, data.version), dag_id, task_id, run_id, allowed_conf)
-    return Service(env, data.version, run, data.verify(), data)
-
-
-def check_retention(dags_root, project, flow_id, *, run_id) -> Route:
-    """Подтверждает допуск задачи очистки до подключения, иначе ConfigError или PolicyError."""
-    if not isinstance(flow_id, str):
-        raise ConfigError("Требуется полный ID потока")
-    service = check_service(dags_root, "ora_pg_etl_retention", "clean_" + flow_id, run_id)
-    flow, = service._catalog.flows(project, service.env, flow_id, verify_sources=True)
-    grant = catalog.grant_for(service.policy, flow)
-    if not flow.table.enabled or not grant.retention:
-        raise ConfigError("Очистка выключена")
-    return Route(flow, grant, service.dag_run)
-
-
-def verify_runner(cursor, grant: access.Grant) -> None:
-    """Проверяет установку, БД и роль на том же курсоре до CALL, иначе PolicyError.
-
-    Вызывающая сторона настраивает сеанс (для очистки с autocommit) и
-    закрывает его при любой ошибке. Здесь нет управления транзакциями.
-    """
+def verify_runner(cursor, grant):
+    """Сверяет БД и роль на каждом соединении, включая сеанс записи ошибки."""
     cursor.execute(access.SESSION_SQL)
     access.verify_session(grant.rule, cursor.fetchone(), admin=False)
+
+
+def lock_runner(cursor, flow_id):
+    """Удерживает допуск до закрытия соединения, включая COMMIT порций очистки."""
+    cursor.execute("SELECT pg_catalog.pg_try_advisory_lock_shared(pg_catalog.hashtextextended(%s, 0))",
+                   (flow_id,))
+    if cursor.fetchone() != (True,):
+        raise ConfigError("Регистрация занята")

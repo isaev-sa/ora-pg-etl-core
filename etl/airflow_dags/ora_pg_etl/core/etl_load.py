@@ -106,7 +106,7 @@ def _hold(guard, attempt, phase):
 
 
 def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
-             dag_run=None, verify_session=None) -> None:
+             dag_run=None, verify_session=None, before_call=None) -> None:
     """Выполняет один CALL, если для потока нет незавершённой сверки.
 
     Если задан verify_session, передаёт ему курсор каждого сеанса до CALL,
@@ -126,6 +126,9 @@ def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
     session = partial(_session, connect, verify_session)
     uncertain = None
     with session() as (conn, cursor):
+        # Проверка допуска не относится к отдельному журналу ошибки.
+        if before_call is not None:
+            before_call(cursor)
         attempt = Attempt(flow_id, datetime.now(timezone.utc), profile,
                           base_direction if direction is None else direction)
         # Таймаут и остановка задачи Airflow наследуют BaseException.

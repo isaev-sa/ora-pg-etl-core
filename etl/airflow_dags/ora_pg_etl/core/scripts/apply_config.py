@@ -23,12 +23,18 @@ else:
     )
 
 
-def _lock(cur):
+def _lock(cur, tables):
     # load читает config ДО advisory lock, retention берёт SHARE уже ПОСЛЕ него.
     # Не ждём ни одного из них и не занимаем advisory lock. Даже читатель,
     # ещё не создавший первое состояние, удерживает AccessShare до конца
     # транзакции. Состояние дополнительно защищаем от прямого DML.
     try:
+        # Тот же ключ, что у сеанса runner. Удерживаем до COMMIT регистрации.
+        for flow_id in sorted(t.id for t in tables):
+            cur.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0))",
+                        (flow_id,))
+            if cur.fetchone() != (True,):
+                raise Busy(f"{flow_id} — операция ещё выполняется")
         cur.execute("LOCK TABLE etl.table_config IN ACCESS EXCLUSIVE MODE NOWAIT")
         cur.execute("LOCK TABLE etl.table_state, etl.row_state IN SHARE MODE NOWAIT")
     except psycopg2.errors.LockNotAvailable:
@@ -164,7 +170,7 @@ def apply(tables: list[TableConfig], *, dry_run: bool, connect=None, grants=None
     rule = group_rule(tables, grants)
     with transaction(readonly=dry_run, connect=connect, rule=rule) as cur:
         if not dry_run:
-            _lock(cur)
+            _lock(cur, tables)
         projects, changes, report = _plan(cur, tables, grants)
         if not dry_run:
             if changes:

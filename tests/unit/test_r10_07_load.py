@@ -1,7 +1,7 @@
 """Р10.07. Исполнитель из временной поставки с подстановками Airflow и PostgreSQL."""
 
 from importlib import import_module
-import os
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import sys
@@ -10,10 +10,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, MagicMock, Mock, call, patch
 
-from etl.airflow_dags.ora_pg_etl.core.scripts.catalog import compile_catalog
 
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"
+
+DAGS = Path(__file__).resolve().parents[2] / "etl/airflow_dags"
 LOAD = "CALL etl.load(%s, %s, %s, %s)"
 LOG = "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)"
 SESSION = dict(isolation_level="READ COMMITTED", autocommit=False)
@@ -37,8 +37,7 @@ class Factory(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "dags"
-        built = compile_catalog(FIXTURES / "02/shared", FIXTURES / "03/policy.json", self.root)
-        self.assertFalse(built.errors)
+        shutil.copytree(DAGS, self.root)
         self.variable = Mock(return_value="DEV")
         self.hook, self.operator = Mock(), Mock()
         self.connect = self.hook.return_value.get_conn
@@ -53,9 +52,14 @@ class Factory(unittest.TestCase):
         }
         self.enterContext(patch.dict(sys.modules, modules))
         self.enterContext(patch.object(sys, "path", [str(self.root), *sys.path]))
-        self.enterContext(patch.dict(os.environ, ETL_ENV="wrong"))
+        for name in list(sys.modules):
+            if name == "ora_pg_etl" or name.startswith("ora_pg_etl."):
+                del sys.modules[name]
         self.factory = import_module("ora_pg_etl.core.factory")
         self.runtime = self.factory.runtime
+        self.active = self.enterContext(patch.object(self.runtime, "active", return_value=True))
+        self.records = self.enterContext(patch.object(self.runtime, "records"))
+        self.lock = self.enterContext(patch.object(self.runtime, "lock_runner"))
         self.probe = self.runtime.access.SESSION_SQL
         self.metadata = self.enterContext(patch.object(self.runtime, "_metadata"))
         self.guard_cls = self.enterContext(patch.object(self.factory, "Guard"))
@@ -64,8 +68,14 @@ class Factory(unittest.TestCase):
 
     def prepare(self, uid=CLIENT, *, project="crm", conf=None, kind="manual"):
         directory = self.root / project / "etl/config"
-        self.factory.build_load(project, uid, directory)
-        task = self.operator.call_args.kwargs
+        snapshot = self.runtime.parse_projects(self.root, only=project)
+        self.records.return_value = {
+            f.table.id: replace(self.runtime.candidate(f, snapshot.policy), phase="ready")
+            for f in snapshot.flows
+        }
+        self.operator.reset_mock()
+        self.factory.build_project_dags(directory.parent / f"dag_{project}_etl.py")
+        task = next(c.kwargs for c in self.operator.call_args_list if c.kwargs["op_kwargs"]["flow_id"] == uid)
         self.assertEqual(task["op_kwargs"], dict(project=project, flow_id=uid, config_dir=str(directory)))
         self.ti = SimpleNamespace(dag_id=f"{project}_load_{uid.removeprefix(project + '__')}",
                                   task_id="load", run_id="run", try_number=2)
@@ -73,18 +83,27 @@ class Factory(unittest.TestCase):
         self.metadata.return_value = self.run, {"load": task["task_display_name"]}
         self.execute = lambda: task["python_callable"](**task["op_kwargs"], ti=self.ti)
 
-    def test_parse_and_disabled(self):
-        self.variable.assert_not_called()
+    def test_rejected_and_superseded(self):
         self.prepare()
-        self.variable.assert_called_once_with("environment")
-        self.assertIsNone(self.factory.build_load("billing", "billing__payments", self.root / "billing/etl/config"))
-        self.operator.assert_called_once()
-        self.variable.side_effect = KeyError()
-        with self.assertRaises(self.runtime.ConfigError):
-            self.factory.build_load("crm", CLIENT, self.root / "crm/etl/config")
-        self.metadata.assert_not_called()
-        self.guard_cls.assert_not_called()
+        old = self.records.return_value[CLIENT]
+        for change in (dict(phase="pending"), dict(generation="b"*32), dict(registration="")):
+            self.records.return_value[CLIENT] = replace(old, **change)
+            with self.assertRaises(Stopped):
+                self.execute()
+        self.records.return_value.clear()
+        with self.assertRaises(Stopped):
+            self.execute()
         self.hook.assert_not_called()
+
+    def test_pause_after_connect(self):
+        self.prepare()
+        self.active.side_effect = [True, False]
+        conn = self.connect.return_value = connection()
+        with self.assertRaises(Stopped):
+            self.execute()
+        self.lock.assert_called_once()
+        conn.cursor.return_value.execute.assert_called_once_with(self.probe)
+        conn.close.assert_called_once()
 
     def test_scheduled_inbound_and_manual_outbound(self):
         for uid, run, conf, params in (
@@ -126,24 +145,15 @@ class Factory(unittest.TestCase):
                 self.execute()
             self.assertNotIn("private", str(failure.exception))
         self.variable.side_effect = None
-        for name in ("ora_pg_etl/catalog/version", "ora_pg_etl/catalog/policy.json",
-                     "ora_pg_etl/core/factory.py", "crm/etl/config/envs/dev.yaml"):
+        for name, old, new in (("ora_pg_etl/core/factory.py", b"load", b"load2"),
+                               ("crm/etl/config/envs/dev.yaml", b"0 9 ", b"0 8 "),
+                               ("crm/etl/config/integrations.base.yaml", b"crm.clients", b"crm.other")):
             path = self.root / name
             content = path.read_bytes()
-            path.write_bytes(content + b" ")
+            path.write_bytes(content.replace(old, new))
             with self.subTest(path=name), self.assertRaises(Stopped):
                 self.execute()
             path.write_bytes(content)
-        # Заменяем каталог полноценной следующей сборкой и оставляем
-        # привязку созданного ранее запуска в метаданных.
-        projects = shutil.copytree(FIXTURES / "02/shared", self.root.with_name("projects"))
-        yaml = projects / "crm/etl/config/envs/dev.yaml"
-        yaml.write_bytes(yaml.read_bytes() + b"\n")
-        self.root.rename(self.root.with_name("previous"))
-        built = compile_catalog(projects, FIXTURES / "03/policy.json", self.root)
-        self.assertFalse(built.errors)
-        with self.assertRaisesRegex(Stopped, "DagRun"):
-            self.execute()
         self.guard_cls.assert_not_called()
         self.hook.assert_not_called()
 

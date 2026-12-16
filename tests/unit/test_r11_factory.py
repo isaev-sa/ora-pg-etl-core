@@ -35,6 +35,7 @@ class Factory(unittest.TestCase):
         }))
         self.enterContext(patch.object(sys, "path", [str(self.root), *sys.path]))
         self.factory = import_module("ora_pg_etl.core.factory")
+        self.enterContext(patch.object(self.factory.runtime, "records", return_value={}))
         self.addCleanup(self.hook.assert_not_called)
 
     def parse(self, project="crm"):
