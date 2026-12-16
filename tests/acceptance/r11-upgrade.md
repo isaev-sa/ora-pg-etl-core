@@ -109,16 +109,22 @@ docker compose down
 export COMPOSE_FILE="$PWD/docker/docker-compose.yml"
 docker compose up -d --no-build oracle
 docker compose up -d --no-build --no-deps postgres
+ready=0
 for attempt in $(seq 1 120); do
   if docker compose exec -T postgres pg_isready -U postgres -d dwh >/dev/null &&
     printf 'whenever sqlerror exit failure\nalter session set container=XEPDB1;\nselect count(*) from r10_billing.lab_seed where id=1;\n' |
       docker compose exec -T oracle sqlplus -s -L / as sysdba |
       grep -Eq '^[[:space:]]*1[[:space:]]*$'
   then
+    ready=1
     break
   fi
   sleep 3
 done
+if (( ! ready )); then
+  echo "Истекло время ожидания PostgreSQL и PDB" >&2
+  exit 1
+fi
 python3.11 -B -u tests/integration/r11_upgrade.py --xe --upgrade "$TMPDIR/before.json"
 docker compose up -d --no-build --wait oracle postgres
 docker compose ps
