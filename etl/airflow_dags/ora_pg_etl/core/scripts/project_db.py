@@ -109,7 +109,7 @@ def _execute(operation, postgres, tables, grants, connect):
         return GroupResult(postgres, "failed", ("Проверьте пару подключений, режим ядра и объекты БД.",))
 
 
-def run_groups(operation, flows, policy, connect, *, project, flow_id=None, postgres=None):
+def run_groups(operation, flows, policy, connect, *, project, flow_id=None, postgres=None, ids=None):
     """Выполняет запрос к одной среде и возвращает кортеж GroupResult в порядке YAML.
 
     Передайте записи исправных проектов текущей среды, включая отключённые,
@@ -123,7 +123,8 @@ def run_groups(operation, flows, policy, connect, *, project, flow_id=None, post
     flows = tuple(flows)
     groups = defaultdict(list)
     for flow in flows:
-        if (flow.project == project and (flow_id is None or flow_id == flow.table.id)
+        if (flow.project == project and (ids is None or flow.table.id in ids)
+                and (flow_id is None or flow_id == flow.table.id)
                 and (postgres is None or postgres == flow.postgres)):
             groups[flow.postgres].append(flow.table)
     if not groups:

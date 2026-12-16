@@ -109,8 +109,12 @@ def _decode(row, env):
     return record
 
 
-def records(env, ids=None):
-    """Читает записи за один запрос. Кэш и резервные backend здесь недопустимы."""
+def records(env, ids=None, *, corrupt=None):
+    """Читает допуски за один запрос без кэша и резервных backend.
+
+    По умолчанию повреждённое значение блокирует вызов. При обходе нескольких
+    проектов передают множество для сбора ключей, требующих ручной проверки.
+    """
     from airflow.models.variable import Variable
     from airflow.utils.session import create_session
 
@@ -121,7 +125,17 @@ def records(env, ids=None):
                 query = query.filter(Variable.key.startswith(f"ora_pg_etl_sync_{env}_", autoescape=True))
             else:
                 query = query.filter(Variable.key.in_([record_key(env, key) for key in ids]))
-            return {record.flow_id: record for record in (_decode(row, env) for row in query)}
+            result = {}
+            for row in query:
+                try:
+                    record = _decode(row, env)
+                except (ValueError, TypeError, AttributeError, ConfigError):
+                    if corrupt is None:
+                        raise
+                    corrupt.add(row.key)
+                else:
+                    result[record.flow_id] = record
+            return result
     except Exception:
         raise ConfigError("Недоступна подтверждённая версия потока") from None
 
@@ -144,6 +158,9 @@ def transition(changes, *, pause=True):
             if pause:
                 model = session.query(DagModel).filter_by(dag_id=new.dag_id).with_for_update().one_or_none()
                 if model is not None:
+                    expected = Path(__file__).resolve().parents[2] / new.project / "etl" / f"dag_{new.project}_etl.py"
+                    if Path(model.fileloc).resolve() != expected:
+                        raise ConfigError("Имя DAG уже занято другой фабрикой")
                     model.is_paused = True
             value = json.dumps(asdict(new), sort_keys=True)
             if row is None:
