@@ -80,9 +80,9 @@ def _process(snapshot, flows, known, database, connect, operation):
     changes, uncertain, stable, existing = [], [], [], []
     for new, flow in zip(wanted, flows):
         old = known.get(new.flow_id)
-        if old and old.database != new.database:
+        if old and (old.project != new.project or old.database != new.database):
             runtime.transition([(old, replace(old, phase=old.phase if old.phase in _UNCERTAIN else "blocked"))])
-            return report("rejected", "Смена БД требует отдельной миграции")
+            return report("rejected", f"{new.flow_id} — смена проекта или БД требует отдельной миграции")
         if old and old.phase in _UNCERTAIN:
             uncertain.append(old)
         phase = "ready" if flow.table.enabled else "disabled"
@@ -101,6 +101,15 @@ def _process(snapshot, flows, known, database, connect, operation):
     if operation == "check":
         checked = perform("check", wanted)
         if not checked.ok:
+            # После обнаружения расхождения нельзя полагаться на прежнее
+            # подтверждение, даже если сам YAML не менялся. При общем отказе
+            # сеанса результат недостоверен для всей выбранной группы.
+            runtime.transition([
+                (old, replace(old, phase="blocked"))
+                for old, new in existing + changes
+                if old and old.phase == "ready"
+                and (not checked.failed_ids or old.flow_id in checked.failed_ids)
+            ])
             return checked
         changes = [(old, new) for old, new in changes if old and old.phase in _UNCERTAIN]
         if not changes:
@@ -159,6 +168,16 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
     groups = defaultdict(list)
     results = []
     with _writer():
+        # У DagModel общая пауза для всех сред. Возврат к прежней среде
+        # не должен оживить её старый допуск после включения DAG в другой.
+        for env in runtime.ENVIRONMENTS:
+            if env == snapshot.env:
+                continue
+            previous = runtime.records(env, corrupt=set())
+            revoke = [(old, replace(old, phase="blocked"))
+                      for old in previous.values() if old.phase == "ready"]
+            if revoke:
+                runtime.transition(revoke)
         corrupt = set()
         known = runtime.records(snapshot.env, corrupt=corrupt)
         if operation == "sync":

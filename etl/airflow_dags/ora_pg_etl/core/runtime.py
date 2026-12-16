@@ -144,6 +144,16 @@ def records(env, ids=None, *, corrupt=None):
         raise ConfigError("Недоступна подтверждённая версия потока") from None
 
 
+def _pause(model, new):
+    expected = Path(__file__).resolve().parents[2] / new.project / "etl" / f"dag_{new.project}_etl.py"
+    if model.fileloc and Path(model.fileloc).resolve() == expected:
+        model.is_paused = True
+    elif new.phase not in {"blocked", "removed"}:
+        raise ConfigError("Имя DAG уже занято другой фабрикой")
+    # Отзыв прежнего допуска возможен и после смены владельца имени DAG.
+    # Чужой DagModel нельзя приостанавливать или считать подтверждённым.
+
+
 def transition(changes, *, pause=True):
     """Сохраняет пары (прежняя запись или None, новая) вместе с паузами.
 
@@ -162,10 +172,7 @@ def transition(changes, *, pause=True):
             if pause:
                 model = session.query(DagModel).filter_by(dag_id=new.dag_id).with_for_update().one_or_none()
                 if model is not None:
-                    expected = Path(__file__).resolve().parents[2] / new.project / "etl" / f"dag_{new.project}_etl.py"
-                    if Path(model.fileloc).resolve() != expected:
-                        raise ConfigError("Имя DAG уже занято другой фабрикой")
-                    model.is_paused = True
+                    _pause(model, new)
             value = json.dumps(asdict(new), sort_keys=True)
             if row is None:
                 session.add(Variable(key=new.key, val=value))

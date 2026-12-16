@@ -17,6 +17,7 @@ class GroupResult:
     postgres: str
     status: str
     messages: tuple[str, ...]
+    failed_ids: tuple[str, ...] = ()
 
     @property
     def ok(self):
@@ -83,7 +84,8 @@ def _execute(operation, postgres, tables, grants, connect):
                     messages.append(f"{key} — OK. PK и UNIQUE в Oracle проверяет администратор.")
                 else:
                     messages.append(f"{key} — OK, pushdown подтверждён")
-            return GroupResult(postgres, "failed" if any(errors.values()) else "ok", tuple(messages))
+            failed = tuple(key for key, issues in errors.items() if issues)
+            return GroupResult(postgres, "failed" if failed else "ok", tuple(messages), failed)
         preview = operation == "preview"
         report = apply(tables, dry_run=preview, connect=connect, grants=grants)
         return GroupResult(postgres, "ok" if preview else "committed", tuple(report))

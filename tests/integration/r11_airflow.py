@@ -1,0 +1,361 @@
+"""Р11.11. Проверки scheduler на одноразовой копии DAG с реальными подключениями."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+from uuid import uuid4
+
+import yaml
+
+from lab import execute, pg, verify_mounts
+
+ROOT = Path(__file__).resolve().parents[2]
+DAGS = ROOT / "etl/airflow_dags"
+CRM = DAGS / "crm/etl/config/integrations.base.yaml"
+BILLING = DAGS / "billing/etl/config/envs/dev.yaml"
+ADMIN = "ora_pg_etl_admin"
+SYNC = "ora_pg_etl_sync"
+RETENTION = "ora_pg_etl_retention"
+ORDERS = "crm_load_orders"
+PRODUCTS = "crm_load_products"
+ORDER = dict(id="crm__orders", postgres="dwh", direction="oracle2pg", source="oracle_crm.orders",
+             target="crm.orders", profile="State-incremental", key_cols=["id"], watermark_col="updated_at",
+             schedule="0 * * * *", timezone="Europe/Moscow", enabled=True)
+
+
+def log(event, **values):
+    """Печатает машиночитаемые результаты без параметров подключений."""
+    print(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), event=event, **values),
+                     ensure_ascii=False), flush=True)
+
+
+def meta(sql):
+    """Читает метаданные локального стенда, включая незашифрованные тестовые Variable."""
+    return pg(sql + ";", database="airflow")
+
+
+def wait(label, probe, timeout=300):
+    """Ожидает наблюдаемого эффекта в метаданных или БД до таймаута."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        result = probe()
+        if result:
+            log(label, value=result, seconds=round(time.monotonic() - start, 2))
+            return result
+        time.sleep(3)
+    raise AssertionError("Таймаут " + label)
+
+
+def write(path, data):
+    """Атомарно заменяет только YAML на стороне хоста."""
+    new = path.with_suffix(".tmp")
+    new.write_text(data if isinstance(data, str) else yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    new.replace(path)
+
+
+def pause(dag, paused=True):
+    """Имитирует действие оператора через CLI Airflow."""
+    execute("airflow", "airflow", "dags", "pause" if paused else "unpause", dag)
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == ("t" if paused else "f")
+
+
+def trigger(dag, conf=None, *, queued=False):
+    """Запускает ручной DagRun, возвращает его уникальный идентификатор."""
+    number = "manual__r11_" + uuid4().hex
+    execute("airflow", "airflow", "dags", "trigger", "-r", number, "-c", json.dumps(conf or {}), dag)
+    if not queued:
+        finished(dag, number)
+    return number
+
+
+def finished(dag, number, expected="success"):
+    """Проверяет фактический терминальный статус указанного запуска."""
+    state = wait(dag + " " + number, lambda: meta(
+        f"SELECT state FROM dag_run WHERE dag_id='{dag}' AND run_id='{number}' AND state IN ('success','failed')"))
+    assert state == expected, (number, state)
+
+
+def record(flow):
+    """Читает подтверждение из метаданных после очередного цикла."""
+    result = meta("SELECT val FROM variable WHERE key LIKE 'ora_pg_etl_sync_DEV_%' "
+                  f"AND val::json->>'flow_id'='{flow}'")
+    return json.loads(result) if result else {}
+
+
+def version(flow, phase="ready", previous=None):
+    """Ждёт смены фазы и поколения при изменении регистрации."""
+    def probe():
+        item = record(flow)
+        return item.get("phase") == phase and item.get("generation") != previous and item["generation"]
+    return wait(flow + " " + phase, probe)
+
+
+def parsed(dag, *, after=None):
+    """Ждёт записи актуальной метки задачи scheduler после изменения YAML."""
+    condition = "" if not after else f" AND last_updated > '{after}'"
+    return wait("parsed " + dag, lambda: meta(
+        "SELECT data->'dag'->'tasks'->0->>'_task_display_property_value' FROM serialized_dag "
+        f"WHERE dag_id='{dag}'" + condition))
+
+
+def fingerprint():
+    """Идентификатор и время старта выявляют и замену, и перезапуск контейнера."""
+    container = subprocess.check_output(["docker", "compose", "ps", "-q", "airflow"], text=True).strip()
+    return subprocess.check_output(["docker", "inspect", "--format",
+                                    "{{.Id}} {{.State.StartedAt}}", container], text=True).strip()
+
+
+def payload():
+    """Возвращает все подтверждённые загрузки демонстрационных потоков."""
+    return pg("SELECT run_id,id,status,inserted,updated,deleted,new_versions FROM etl.run_log "
+              "WHERE starts_with(id,'crm__') OR starts_with(id,'billing__') ORDER BY run_id;").splitlines()
+
+
+def scheduled(dag):
+    """Проверяет раздельный запуск scheduler по расписанию."""
+    return wait(dag + " scheduled", lambda: meta(
+        f"SELECT run_id FROM dag_run WHERE dag_id='{dag}' AND run_type='scheduled' "
+        "AND state='success' ORDER BY id DESC LIMIT 1"))
+
+
+def flow_suite():
+    """Проверяет добавление, два cron, ручной запуск, ожидание БД и смену допуска."""
+    base = yaml.safe_load(CRM.read_text(encoding="utf-8"))
+    assert len(base) == 3 and not record("crm__orders")
+    assert pg("SELECT count(*) FROM crm.orders;") == "0"
+    rows = base + [ORDER.copy()]
+    write(CRM, rows)
+    initial = version("crm__orders")
+    parsed(ORDERS)
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{ORDERS}'") == "t"
+    xmin = pg("SELECT xmin FROM etl.table_config WHERE id='crm__orders';")
+    assert xmin and pg("SELECT count(*) FROM crm.orders;") == "0"
+    before = meta("SELECT clock_timestamp()")
+    rows[-1]["schedule"] = "* * * * *"
+    rows[-2].update(schedule="*/2 * * * *", timezone="UTC")
+    write(CRM, rows)
+    for dag in (PRODUCTS, ORDERS):
+        parsed(dag, after=before)
+        plan = meta("SELECT data->'dag'->'timetable'->'__var', data->'dag'->>'max_active_runs', "
+                    f"data->'dag'->>'catchup' FROM serialized_dag WHERE dag_id='{dag}'")
+        timetable, active, catchup = plan.split("|")
+        spec = json.loads(timetable)
+        row = rows[-1 if dag == ORDERS else -2]
+        assert spec["expression"] == row["schedule"] and spec["timezone"] == row["timezone"]
+        assert (active, catchup) == ("1", "false")
+        log("plan", dag=dag, plan=plan)
+        pause(dag, False)
+    for dag in (ORDERS, PRODUCTS):
+        scheduled(dag)
+    assert pg("SELECT count(*) FROM crm.orders;") == "2"
+    assert int(pg("SELECT count(*) FROM crm.products;")) > 0
+    pause(PRODUCTS)
+    trigger(ORDERS, {"direction": "oracle2pg", "load_mode": "incremental", "delete_check": "none"})
+    assert record("crm__orders")["generation"] == initial
+    assert pg("SELECT xmin FROM etl.table_config WHERE id='crm__orders';") == xmin
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{ORDERS}'") == "f"
+    log("loads", records=payload(), xmin=xmin)
+
+    # Запуск на паузе хранит исходную метку TaskInstance. Изменение БД и
+    # повторное включение не должны превратить его в запуск новой версии.
+    pause(ORDERS)
+    queued = trigger(ORDERS, queued=True)
+    assert meta(f"SELECT state FROM dag_run WHERE run_id='{queued}'") == "queued"
+    rows[-1].update(schedule="0 8 * * *", safety_lag="8 minutes")
+    write(CRM, rows)
+    generation = version("crm__orders", previous=initial)
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{ORDERS}'") == "t"
+    assert pg("SELECT safety_lag=interval '8 minutes' FROM etl.table_config WHERE id='crm__orders';") == "t"
+    pause(ORDERS, False)
+    finished(ORDERS, queued, "failed")
+    assert "версия" in execute("airflow", "bash", "-ec",
+        'cat /opt/airflow/logs/dag_id=crm_load_orders/run_id="$1"/task_id=load/*.log', "--", queued)
+    rows[-1]["safety_lag"] = "6 minutes"
+    write(CRM, rows)
+    generation = version("crm__orders", previous=generation)
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{ORDERS}'") == "t"
+    rows[-1]["enabled"] = False
+    write(CRM, rows)
+    version("crm__orders", "disabled")
+    assert pg("SELECT enabled FROM etl.table_config WHERE id='crm__orders';") == "f"
+    rows[-1]["enabled"] = True
+    write(CRM, rows)
+    version("crm__orders", previous=generation)
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{ORDERS}'") == "t"
+    state = pg("SELECT to_json(s) FROM etl.table_state s WHERE id='crm__orders';")
+    assert state
+    write(CRM, base)
+    version("crm__orders", "removed")
+    assert pg("SELECT to_json(s) FROM etl.table_state s WHERE id='crm__orders';") == state
+    assert pg("SELECT enabled FROM etl.table_config WHERE id='crm__orders';") == "t"
+    assert pg("SELECT count(*) FROM crm.orders;") == "2"
+    log("removed", state=state)
+
+
+def probe(mode):
+    """Выполняет контрольную пробу без добавления файлов в каталог DAG."""
+    source = Path(__file__).with_name("r11_probe.py").read_text(encoding="utf-8")
+    binary = "/opt/airflow/admin/bin/python" if mode in ("measure", "busy") else "python"
+    output = execute("airflow", binary, "-", mode, sql=source)
+    line, = [row for row in output.splitlines() if row.startswith("RESULT ")]
+    result = json.loads(line[7:])
+    log(mode, **result)
+    return result
+
+
+def isolation():
+    """Ошибка чтения CRM не мешает применению Billing и не меняет ручные паузы."""
+    original = CRM.read_text(encoding="utf-8")
+    env = yaml.safe_load(BILLING.read_text(encoding="utf-8"))
+    billing = "billing__clients"
+    crm = "crm__clients"
+    old = record(billing)["generation"]
+    write(CRM, "[invalid")
+    env["integrations"][0]["safety_lag"] = "9 minutes"
+    write(BILLING, env)
+    version(crm, "blocked")
+    version(billing, previous=old)
+    assert pg("SELECT safety_lag=interval '9 minutes' FROM etl.table_config WHERE id='billing__clients';") == "t"
+    assert meta("SELECT is_paused FROM dag WHERE dag_id='billing_load_clients'") == "t"
+    wait("CRM import error", lambda: meta("SELECT filename FROM import_error WHERE filename LIKE '%dag_crm_etl.py'"))
+    write(CRM, original)
+    version(crm)
+    wait("CRM restored", lambda: meta("SELECT count(*) FROM import_error") == "0")
+
+
+def admin_suite():
+    """Проверяет все семь операций, успешные вызовы runner и ручную сверку."""
+    probe("writer")
+    for name in ("validate", "preview", "apply", "check", "generate_ddl"):
+        conf = dict(operation=name, project="crm")
+        if name == "generate_ddl":
+            conf.update(flow_id="crm__clients")
+        trigger(ADMIN, conf)
+        log("admin", operation=name)
+    for dag in ("crm_load_export_results", "crm_load_clients"):
+        pause(dag, False)
+        trigger(dag)
+    # Срок тестовой строки не зависит от даты запуска стенда.
+    pg("INSERT INTO crm.clients VALUES (99001, 'expired', now() - interval '5 days');")
+    cleanup = trigger(RETENTION)
+    assert meta("SELECT state FROM task_instance WHERE task_id='clean_crm__clients' "
+                f"AND dag_id='{RETENTION}' AND run_id='{cleanup}'") == "success"
+    assert pg("SELECT count(*) FROM crm.clients WHERE id=99001;") == "0"
+    pause("crm_load_export_results")
+    # Моделируем постороннюю запись администратора и проверяем отзыв
+    # допуска до следующего sync. В рабочей БД конфигурацию меняет только ETL.
+    pause(SYNC)
+    wait("writer idle", lambda: meta("SELECT count(*) FROM dag_run WHERE dag_id='ora_pg_etl_sync' "
+                                   "AND state='running'") == "0")
+    pg("UPDATE etl.table_config SET retention_interval='1 day' WHERE id='crm__clients';")
+    check = dict(project="crm", operation="check")
+    finished(ADMIN, trigger(ADMIN, check, queued=True), "failed")
+    assert record("crm__clients")["phase"] == "blocked"
+    assert record("crm__products")["phase"] == "ready"
+    assert meta("SELECT is_paused FROM dag WHERE dag_id='crm_load_clients'") == "t"
+    trigger(ADMIN, dict(project="crm", operation="apply", flow_id="crm__clients"))
+    assert pg("SELECT retention_interval=interval '3 days' FROM etl.table_config WHERE id='crm__clients';") == "t"
+    assert record("crm__clients")["phase"] == "ready"
+    assert meta("SELECT is_paused FROM dag WHERE dag_id='crm_load_clients'") == "t"
+    pause(SYNC, False)
+    log("drift blocked and repaired")
+    attempt = probe("unknown")["attempt_id"]
+    prior = payload()
+    assert "|crm__products|unknown|" in prior[-1] and "|crm__products|ok|" in prior[-2]
+    pause(PRODUCTS, False)
+    number = trigger(PRODUCTS, queued=True)
+    finished(PRODUCTS, number, "failed")
+    pause(PRODUCTS)
+    assert "требуется сверка предыдущей попытки" in execute("airflow", "bash", "-ec",
+        'cat /opt/airflow/logs/dag_id=crm_load_products/run_id="$1"/task_id=load/*.log', "--", number)
+    assert payload() == prior
+    scope = dict(project="crm", flow_id="crm__products")
+    trigger(ADMIN, dict(operation="reconcile_status", **scope))
+    # Только для синтетического тестового сбоя. Сверяем цель с источником
+    # и факт успешного COMMIT до явного снятия признака этой попытки.
+    assert pg("""SET ROLE etl_owner;
+        SELECT count(*) FROM ((TABLE crm.products EXCEPT ALL TABLE oracle_crm.products)
+            UNION ALL (TABLE oracle_crm.products EXCEPT ALL TABLE crm.products)) diff;""") == "0"
+    trigger(ADMIN, dict(operation="reconcile_release", confirmed=True, attempt_id=attempt, **scope))
+    assert meta("SELECT count(*) FROM variable WHERE key LIKE 'etl_reconcile_%'") == "0"
+    log("reconciled", records=payload())
+
+
+def benchmark():
+    """Отделяет длительность sync от ожидания scheduler и запуска процесса."""
+    pause(SYNC)
+    wait("sync idle", lambda: meta("SELECT count(*) FROM dag_run WHERE dag_id='ora_pg_etl_sync' "
+                                  "AND state='running'") == "0")
+    override = CRM.with_name("envs") / "dev.yaml"
+    dev = yaml.safe_load(override.read_text(encoding="utf-8"))
+    dev["integrations"][0]["retention_batch"] = 701
+    write(override, dev)
+    probe("busy")
+    assert pg("SELECT retention_batch FROM etl.table_config WHERE id='crm__clients';") == "701"
+    projects = {}
+    for name in ("billing", "crm"):
+        folder = DAGS / name / "etl/config"
+        path = folder / "integrations.base.yaml"
+        env = folder / "envs/dev.yaml"
+        settings = yaml.safe_load(env.read_text(encoding="utf-8"))
+        settings["integrations"] = []
+        write(env, settings)
+        rows = []
+        ddl = []
+        for i in range(50):
+            target = f"{name}.bench_{i:02d}"
+            ddl.append(f"CREATE TABLE {target} (LIKE {name}.clients INCLUDING ALL); "
+                       f"GRANT SELECT, INSERT, UPDATE ON {target} TO etl_owner;")
+            rows.append(dict(id=f"{name}__bench_{i:02d}", postgres="dwh", direction="oracle2pg",
+                             source=f"oracle_{name}.clients", target=target, profile="State-full",
+                             key_cols=["id"], schedule="0 8 * * *", timezone="UTC", enabled=True))
+        pg("\n".join(ddl))
+        write(path, rows)
+        projects[name] = rows
+    initial = probe("measure")
+    assert initial["status"] == ["committed", "committed"]
+    query = "SELECT id,xmin FROM etl.table_config WHERE id LIKE '%__bench_%' ORDER BY id;"
+    before = dict(row.split("|") for row in pg(query).splitlines())
+    assert len(before) == 100
+    for _ in range(3):
+        probe("parse")
+        steady = probe("measure")
+        assert steady["etl_connections"] == steady["etl_execute"] == 0
+    projects["crm"][0]["safety_lag"] = "7 minutes"
+    write(CRM, projects["crm"])
+    changed = probe("measure")
+    assert changed["status"] == ["ok", "committed"]
+    after = dict(row.split("|") for row in pg(query).splitlines())
+    assert before.keys() == after.keys()
+    assert [key for key in before if before[key] != after[key]] == ["crm__bench_00"]
+    wait("100 paused", lambda: meta("SELECT count(*) FROM dag WHERE dag_id LIKE '%_load_bench_%' "
+                                    "AND is_active AND is_paused") == "100")
+    log("bench verified", rows=100, changed=1)
+
+
+def main():
+    """Запускает проверки в отдельной копии, оставляя исходные YAML в Git неизменными."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--xe", action="store_true")
+    parser.add_argument("--suite", choices=("all", "flows", "admin", "isolation", "bench"), default="all")
+    args = parser.parse_args()
+    if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
+        raise SystemExit("Только в отдельной временной копии по инструкции tests/README.md")
+    verify_mounts("/container-entrypoint-initdb.d" if args.xe else "/opt/oracle/scripts/setup")
+    started = fingerprint()
+    log("start", container=started)
+    version("crm__clients")
+    for name, function in (("flows", flow_suite), ("admin", admin_suite), ("isolation", isolation),
+                           ("bench", benchmark)):
+        if args.suite in ("all", name):
+            function()
+            assert fingerprint() == started
+            log("done", suite=name, container=started)
+
+
+if __name__ == "__main__":
+    main()

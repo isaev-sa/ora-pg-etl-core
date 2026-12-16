@@ -79,6 +79,9 @@ class Rule:
     targets: tuple[str, ...]
     reads: tuple[Binding, ...]
     writes: tuple[Binding, ...]
+    # Система и PDB задаются доверенной командой. Даже при прежних именах
+    # сервера и таблицы их смена должна отменять прежнее подтверждение.
+    destinations: tuple[tuple[str, str, str], ...]
 
     @property
     def identity(self):
@@ -154,6 +157,7 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
             _unique(sessions, _token(row[prefix + "conn_id"]),
                     (db, kind, digest), "назначение Connection")
         values = dict(row, sources=_schemas(row["sources"]), targets=_schemas(row["targets"]))
+        destinations = set()
         for mode in ("reads", "writes"):
             _require(isinstance(row[mode], list), mode)
             bindings = []
@@ -165,6 +169,7 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
                 remote = (_token(item["system"]), _string(item["pdb"]),
                           _string(item["schema"]), _string(item["table"]))
                 _unique(servers, (db, server), (mode, remote[:2]), "назначение сервера")
+                destinations.add((server, *remote[:2]))
                 _unique(objects, (db, obj), (server, remote), "назначение foreign table")
                 if mode == "writes":
                     # Конкуренция разрешается общей блокировкой только на одном локальном OID.
@@ -173,7 +178,7 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
             _require(len(set(bindings)) == len(bindings), "повтор объекта")
             values[mode] = tuple(bindings)
         _require(values["reads"] or values["writes"], "нет разрешённых направлений")
-        rules[key] = Rule(**values)
+        rules[key] = Rule(**values, destinations=tuple(sorted(destinations)))
     return tuple(rules.values())
 
 

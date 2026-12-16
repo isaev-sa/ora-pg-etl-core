@@ -23,7 +23,9 @@ class Cycles(unittest.TestCase):
         self.memory, self.calls, self.paused = {}, [], set()
         self.enterContext(patch.object(sync, "_writer", nullcontext))
         self.enterContext(patch.object(runtime, "transition", self.transition))
-        self.enterContext(patch.object(runtime, "records", return_value=self.memory))
+        self.other = {}
+        self.enterContext(patch.object(runtime, "records", side_effect=lambda env, **kw:
+                                       {"DEV": self.memory, "STAGE": self.other}.get(env, {})))
         self.running = self.enterContext(patch.object(sync, "_running", return_value=False))
         self.marker = self.enterContext(patch.object(sync, "marker", return_value=None))
         self.fresh = self.enterContext(patch.object(runtime, "parse_projects", return_value=self.snapshot))
@@ -32,8 +34,9 @@ class Cycles(unittest.TestCase):
 
     def transition(self, changes, *, pause=True):
         for old, new in changes:
-            self.assertEqual(self.memory.get(new.flow_id), old)
-            self.memory[new.flow_id] = new
+            memory = self.memory if new.env == "DEV" else self.other
+            self.assertEqual(memory.get(new.flow_id), old)
+            memory[new.flow_id] = new
             if pause:
                 self.paused.add(new.flow_id)
 
@@ -82,6 +85,8 @@ class Cycles(unittest.TestCase):
 
     def test_damaged_metadata_blocks_only_its_group(self):
         def read(env, *, corrupt):
+            if env != "DEV":
+                return {}
             corrupt.add(runtime.record_key(env, "crm__clients"))
             return self.memory
 
@@ -93,6 +98,31 @@ class Cycles(unittest.TestCase):
             self.assertEqual({c[1] for c in self.calls}, {"billing"})
             self.assertNotIn("crm__clients", self.memory)
 
+    def test_changing_environment_revokes_previous_generation(self):
+        self.cycle()
+        flow_id = "crm__clients"
+        self.other[flow_id] = replace(self.memory[flow_id], env="STAGE")
+        self.cycle()
+        self.assertEqual(self.other[flow_id].phase, "blocked")
+        self.assertEqual(self.paused, {flow_id})
+        self.assertEqual(self.memory[flow_id].phase, "ready")
+        self.assertFalse(self.calls)
+
+    def test_removed_record_still_belongs_to_its_project(self):
+        flow = self.snapshot.projects[1].flows[0]
+        key = "crm__region__clients"
+        self.edit_crm(table=replace(flow.table, id=key), dag_id="crm_load_region__clients")
+        self.cycle()
+        for phase in ("removed", "blocked", "unknown"):
+            self.memory[key] = replace(self.memory[key], phase=phase, project="crm__region",
+                                       dag_id="crm__region_load_clients")
+            result, = self.cycle(flow_id=key)
+            self.assertEqual(result.status, "rejected")
+            self.assertFalse(self.calls)
+            self.assertEqual(self.memory[key].project, "crm__region")
+            if phase == "unknown":
+                self.assertEqual(self.memory[key].phase, phase)
+
     def test_unknown_until_manual_check(self):
         self.status["apply", "analytics"] = "unknown"
         self.cycle()
@@ -103,6 +133,19 @@ class Cycles(unittest.TestCase):
         self.cycle(operation="check", project="billing", postgres="analytics")
         self.assertEqual(self.memory["billing__payments"].phase, "ready")
         self.assertEqual(self.paused, {"billing__payments"})
+
+    def test_manual_check_revokes_stale_registration(self):
+        self.cycle()
+        old = self.memory["crm__clients"]
+        self.db.run_groups = Mock(return_value=(GroupResult("dwh", "failed", (), (old.flow_id,)),))
+        self.cycle(operation="check", project="crm")
+        self.assertEqual(self.paused, {old.flow_id})
+        self.assertEqual(self.memory[old.flow_id].phase, "blocked")
+        self.db.run_groups = self.run_db
+        self.cycle()
+        self.assertEqual([call[0] for call in self.calls], ["apply", "check"])
+        self.assertEqual(self.paused, {old.flow_id})
+        self.assertNotEqual(self.memory[old.flow_id].generation, old.generation)
 
     def test_busy_and_reconcile(self):
         self.running.return_value = True

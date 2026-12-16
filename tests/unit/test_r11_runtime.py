@@ -38,6 +38,29 @@ class Versions(unittest.TestCase):
         self.assertNotEqual(runtime.binding(self.snapshot, self.flow, self.approved),
                             runtime.binding(self.snapshot, self.flow, new))
 
+    def test_change_remote_system_requires_new_confirmation(self):
+        flow = next(f for f in self.snapshot.flows if f.table.id == "crm__export_results")
+        before = runtime.candidate(flow, self.snapshot.policy)
+        for field in ("system", "pdb"):
+            raw = json.loads((ROOT / "ora_pg_etl/policy.json").read_bytes())
+            crm = next(r for r in raw if r["project"] == "crm" and r["env"] == "DEV")
+            crm["writes"][0][field] = "OTHER"
+            policy = runtime.access.parse_policy(json.dumps(raw).encode())
+            self.assertNotEqual(runtime.candidate(flow, policy).registration, before.registration)
+            self.assertEqual(runtime.candidate(self.flow, policy).registration, self.approved.registration)
+
+    def test_foreign_dag_does_not_prevent_revocation(self):
+        model = Mock(fileloc="/other/dag.py", is_paused=False)
+        for phase in ("blocked", "removed"):
+            runtime._pause(model, replace(self.approved, phase=phase))
+        with self.assertRaises(runtime.ConfigError):
+            runtime._pause(model, self.approved)
+        self.assertFalse(model.is_paused)
+        project = self.approved.project
+        model.fileloc = ROOT / project / "etl" / f"dag_{project}_etl.py"
+        runtime._pause(model, self.approved)
+        self.assertTrue(model.is_paused)
+
     def test_no_lock_no_call(self):
         cursor = Mock()
         cursor.fetchone.return_value = (False,)

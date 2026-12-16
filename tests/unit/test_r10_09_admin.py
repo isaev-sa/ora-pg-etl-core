@@ -29,6 +29,7 @@ class TestAdmin(unittest.TestCase):
         self.enterContext(patch.object(runtime, "__file__", str(self.root / "ora_pg_etl/core/runtime.py")))
         self.env = self.enterContext(patch.object(runtime, "_environment", return_value="DEV"))
         self.metadata = self.enterContext(patch.object(runtime, "_metadata"))
+        self.records = self.enterContext(patch.object(runtime, "records", return_value={}))
         self.names = {}
         self.bind()
         self.connect = self.enterContext(patch.object(admin, "_connect", side_effect=RuntimeError("private")))
@@ -185,6 +186,9 @@ class TestAdmin(unittest.TestCase):
 
     def test_release_is_explicit_and_no_etl(self):
         with patch.object(reconcile, "reconcile_release") as release, patch.object(admin, "_database") as db:
+            self.records.return_value = {"billing__payments": Mock(project="other")}
+            self.reject(_RELEASE)
+            self.records.return_value = {}
             for options in (dict(confirmed="true"), dict(confirmed=1), dict(confirmed=False),
                             dict(attempt_id="A" * 32), dict(attempt_id=None), dict(postgres="analytics"),
                             dict(flow_id="crm__clients")):
