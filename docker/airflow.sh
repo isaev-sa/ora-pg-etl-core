@@ -9,5 +9,7 @@ then
     --firstname Demo --lastname Operator --email demo@example.invalid
 fi
 airflow scheduler &
-airflow webserver &
+# После остановки контейнера прежний PID может принадлежать уже другому процессу.
+# Docker создаёт /dev/shm заново при каждом старте.
+airflow webserver --pid /dev/shm/airflow-webserver.pid &
 wait -n

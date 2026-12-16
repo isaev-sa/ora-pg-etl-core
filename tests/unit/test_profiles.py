@@ -140,9 +140,10 @@ class Profiles(unittest.TestCase):
         self.rejected("watermark_col", enabled=False, profile="Event-append")
 
     def test_dag_and_connection_names(self):
-        self.assertEqual(len("etl_load_" + self.read({"id": "x" * 241}).table.id), 250)
-        for value in ("", " ", "a/b", "a b", "name!", "x" * 242):
+        self.assertEqual(len("DAG:etl_load_" + self.read({"id": "x" * 237}).table.id), 250)
+        for value in ("", " ", "a/b", "a b", "name!", "x" * 238, "x" * 241, "x" * 242):
             self.rejected("id:", id=value)
+        self.rejected("максимум 237", enabled=False, id="x" * 238)
         for value in ("", " ", "a/b", "a b", "postgresql://example", "x" * 251):
             self.rejected("postgres_conn_id", postgres_conn_id=value)
         self.assertEqual(self.read({"postgres_conn_id": "qa-1.pg"}).planning.postgres_conn_id, "qa-1.pg")

@@ -2,7 +2,9 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 
 if not __debug__:
@@ -114,6 +116,34 @@ def full_probe(flow, profile, direction, counts, *, setup, readback):
     return rows
 
 
+def _verify_airflow(root):
+    env = os.environ.get("ETL_ENV") or "dev"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", env) or execute("airflow", "printenv", "ETL_ENV") != env:
+        raise AssertionError("airflow: проверьте ETL_ENV и пересоздайте контейнер")
+    # Compose разрешает относительные пути от каталога docker-compose.yml.
+    config = root / "docker" / (os.environ.get("ETL_CONFIG_DIR") or "../etl/config")
+    home = Path("/opt/airflow")
+    files = {
+        home / "lab.sh": root / "docker/airflow.sh",
+        home / "lab_secrets.py": root / "docker/lab_secrets.py",
+        home / "etl/scripts/config.py": root / "etl/scripts/config.py",
+        home / "etl/config/integrations.base.yaml": config / "integrations.base.yaml",
+        home / f"etl/config/envs/{env}.yaml": config / "envs" / f"{env}.yaml",
+    }
+    # Лишний файл старой фабрики тоже может создать DAG, даже при пустом etl/dags.
+    dags = root / "etl/dags"
+    expected = {home / "dags" / path.relative_to(dags): path for path in dags.rglob("*.py")}
+    mounted = execute("airflow", "find", str(home / "dags"), "-name", "*.py")
+    if set(map(Path, mounted.splitlines())) != expected.keys():
+        raise AssertionError("airflow: отличается состав /opt/airflow/dags")
+    files.update(expected)
+    hashes = execute("airflow", "sha256sum", *map(str, files))
+    actual = {Path(name): digest for digest, name in (row.split(maxsplit=1) for row in hashes.splitlines())}
+    for remote, path in files.items():
+        if sha256(path.read_bytes()).hexdigest() != actual.get(remote):
+            raise AssertionError(f"airflow: отличается {remote}")
+
+
 def verify_mounts(setup):
     """Отклоняет контейнеры с файлами другой рабочей копии до изменения данных."""
     root = Path(__file__).resolve().parents[2]
@@ -123,13 +153,14 @@ def verify_mounts(setup):
          ("01_lab.sh", "sql/lab.sql")),
         ("postgres", "etl/sql", "/etl",
          ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql", "04_retention.sql")),
-        ("airflow", "tests/integration", "/opt/airflow/tests", ("failure_dag.py",)),
+        ("airflow", "tests/integration", "/opt/airflow/tests", ("failure_dag.py", "airflow_probe.py")),
     ]:
         for name in names:
             digest = sha256((root / local / name).read_bytes()).hexdigest()
             mounted = execute(service, "sha256sum", f"{remote}/{name}").split()[0]
             if digest != mounted:
                 raise AssertionError(f"{service}: отличается {remote}/{name}")
+    _verify_airflow(root)
 
 
 def initialize(setup):

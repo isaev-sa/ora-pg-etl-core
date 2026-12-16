@@ -24,7 +24,7 @@ UNEXPECTED = """
            'etl.load(text,text,text,text)'::regprocedure,
            'etl.retention(text)'::regprocedure,
            'etl.retention_batch(text,timestamptz,text)'::regprocedure,
-           'etl.log_load_error(text,timestamptz,text,text,text)'::regprocedure))
+           'etl.log_load_error(text,timestamptz,text,text,text,text)'::regprocedure))
     UNION ALL
     SELECT who, 'schema', nspname FROM roles CROSS JOIN schemas
     WHERE NOT (who=:'app_owner' AND nspname=:'app')
@@ -64,13 +64,19 @@ def check_contract():
     ), signature
     logger = pg("""
         SELECT pg_get_function_arguments(oid) FROM pg_proc
-        WHERE oid='etl.log_load_error(text,timestamptz,text,text,text)'::regprocedure
+        WHERE oid='etl.log_load_error(text,timestamptz,text,text,text,text)'::regprocedure
           AND prokind='p' AND prosecdef AND proowner=format('%I', :'owner')::regrole
+          AND proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+          AND EXISTS (SELECT FROM aclexplode(proacl)
+                      WHERE grantee=format('%I', :'runner')::regrole
+                        AND privilege_type='EXECUTE' AND NOT is_grantable)
+          AND NOT EXISTS (SELECT FROM pg_proc other WHERE other.pronamespace='etl'::regnamespace
+                          AND other.proname='log_load_error' AND other.oid<>pg_proc.oid)
           AND has_function_privilege(:'runner',oid,'EXECUTE');
     """)
     assert logger == (
         "IN p_id text, IN p_started_at timestamp with time zone, IN p_status text, "
-        "IN p_error text, IN p_direction text DEFAULT NULL::text"
+        "IN p_error text, IN p_direction text DEFAULT NULL::text, IN p_profile text DEFAULT NULL::text"
     ), logger
     retention = pg("""
         SELECT pg_get_function_arguments(oid) FROM pg_proc
@@ -97,6 +103,12 @@ def check_contract():
 def check_detection():
     """Временные выдачи из CR-021 должны обнаруживаться до отката каждой пробы."""
     for grant, expected in [
+        ("""CREATE PROCEDURE etl.log_load_error(text,timestamptz,text,text,text)
+            LANGUAGE plpgsql AS 'BEGIN END';
+            GRANT EXECUTE ON PROCEDURE etl.log_load_error(text,timestamptz,text,text,text) TO :"runner";""",
+         pg("SELECT :'runner', 'execute', 'etl.log_load_error(text,timestamp with time zone,text,text,text)';")),
+        ("GRANT EXECUTE ON PROCEDURE etl.log_load_error(text,timestamptz,text,text,text,text) TO PUBLIC;",
+         "public|execute|etl.log_load_error(text,timestamp with time zone,text,text,text,text)"),
         ("""CREATE FUNCTION etl.retention_batch(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
             GRANT EXECUTE ON FUNCTION etl.retention_batch(text) TO :"runner";""",
          pg("SELECT :'runner', 'execute', 'etl.retention_batch(text)';")),

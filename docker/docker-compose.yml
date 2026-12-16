@@ -11,7 +11,7 @@ x-oracle: &oracle
 x-postgres: &postgres
   ETL_OWNER: ${ETL_OWNER:-etl_owner}
   ETL_RUNNER: ${ETL_RUNNER:-etl_runner}
-  RUNNER_PASS: TestRun421
+  RUNNER_PASS: ${RUNNER_PASS:-TestRun421}
   APP_OWNER: ${APP_OWNER:-app_owner}
   APP_SCHEMA: ${APP_SCHEMA:-app_schema}
   READ_SCHEMA: ${READ_SCHEMA:-oracle_read}
@@ -79,15 +79,20 @@ services:
         condition: service_healthy
     environment:
       <<: *postgres
+      PYTHONPATH: /opt/airflow
+      ETL_ENV: ${ETL_ENV:-dev}
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__PARALLELISM: "4"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AF_USER:-airflow}:TestFlow421@postgres/airflow
-      AIRFLOW_CONN_LAB: postgres://${ETL_RUNNER:-etl_runner}:TestRun421@postgres/lab
+      AIRFLOW__SECRETS__BACKEND: lab_secrets.LabBackend
       WEB_USER: ${WEB_USER:-lab}
       WEB_PASS: TestWeb421
     volumes:
       - ../etl/dags:/opt/airflow/dags:ro
+      - ../etl/scripts:/opt/airflow/etl/scripts:ro
+      - ${ETL_CONFIG_DIR:-../etl/config}:/opt/airflow/etl/config:ro
+      - ./lab_secrets.py:/opt/airflow/lab_secrets.py:ro
       - ./airflow.sh:/opt/airflow/lab.sh:ro
       - ../tests/integration:/opt/airflow/tests:ro
     command: ["bash", "/opt/airflow/lab.sh"]

@@ -864,9 +864,15 @@ BEGIN
 END;
 $$;
 
--- Вызывается отдельно после отката либо при неопределённом исходе фиксации.
+-- В транзакции установки заменяем только прежнюю сигнатуру. С двумя
+-- перегрузками и DEFAULT прежние вызовы стали бы неоднозначными.
+DROP PROCEDURE IF EXISTS etl.log_load_error(text,timestamptz,text,text,text);
+
+-- После отката или при неопределённом исходе фиксации вызывающая сторона
+-- передаёт параметры попытки. Настройка к этому времени могла измениться.
 CREATE OR REPLACE PROCEDURE etl.log_load_error(
-    p_id text, p_started_at timestamptz, p_status text, p_error text, p_direction text DEFAULT NULL
+    p_id text, p_started_at timestamptz, p_status text, p_error text,
+    p_direction text DEFAULT NULL, p_profile text DEFAULT NULL
 )
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -877,7 +883,8 @@ BEGIN
     END IF;
     INSERT INTO etl.run_log (id, profile, direction, started_at, finished_at, status, error,
                              inserted, updated, deleted, new_versions)
-    SELECT p_id, c.profile, coalesce(p_direction, c.direction), p_started_at, clock_timestamp(),
+    SELECT p_id, coalesce(p_profile, c.profile), coalesce(p_direction, c.direction),
+           p_started_at, clock_timestamp(),
            p_status, p_error, v_count, v_count, v_count, v_count
       FROM (VALUES (p_id)) AS attempt(id) LEFT JOIN etl.table_config c USING (id);
 END;
@@ -885,5 +892,5 @@ $$;
 
 REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA etl FROM PUBLIC;
 GRANT EXECUTE ON PROCEDURE etl.load(text,text,text,text),
-    etl.log_load_error(text,timestamptz,text,text,text) TO :"etl_runner";
+    etl.log_load_error(text,timestamptz,text,text,text,text) TO :"etl_runner";
 RESET ROLE;

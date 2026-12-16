@@ -192,8 +192,12 @@ def _apply_profile(values: dict, location: str, errors: list[str]) -> None:
 
 def _check_planning(flow: Integration, location: str, errors: list[str]) -> None:
     plan = flow.planning
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", flow.table.id) or len("etl_load_" + flow.table.id) > 250:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", flow.table.id):
         errors.append(f"{location}: id: недопустимое имя DAG etl_load_<id>")
+    # В Airflow 2.9.3 переполнение ab_view_menu.name при создании разрешений
+    # откатывает запись serialized_dag даже при успешном импорте файла.
+    if len("DAG:etl_load_" + flow.table.id) > 250:
+        errors.append(f"{location}: id: максимум 237 символов для разрешений DAG:etl_load_<id>")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,250}", plan.postgres_conn_id):
         errors.append(f"{location}: postgres_conn_id: требуется имя подключения")
     try:
