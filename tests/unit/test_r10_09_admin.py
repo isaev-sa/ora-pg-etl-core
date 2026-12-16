@@ -1,6 +1,7 @@
 """Р11.08. Административные запросы и допуск без Airflow и сервера PostgreSQL."""
 
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import os
 import runpy
@@ -20,6 +21,7 @@ DAGS = Path(__file__).resolve().parents[2] / "etl/airflow_dags"
 _APPLY = dict(project="billing", operation="apply")
 _RELEASE = dict(project="billing", operation="reconcile_release", flow_id="billing__payments",
                 attempt_id="a" * 32, confirmed=True)
+_STATUS = dict(project="billing", operation="reconcile_status", flow_id="billing__payments")
 
 
 class TestAdmin(unittest.TestCase):
@@ -29,7 +31,11 @@ class TestAdmin(unittest.TestCase):
         self.enterContext(patch.object(runtime, "__file__", str(self.root / "ora_pg_etl/core/runtime.py")))
         self.env = self.enterContext(patch.object(runtime, "_environment", return_value="DEV"))
         self.metadata = self.enterContext(patch.object(runtime, "_metadata"))
-        self.records = self.enterContext(patch.object(runtime, "records", return_value={}))
+        snapshot = runtime.parse_projects(self.root)
+        payments = next(f for f in snapshot.flows if f.table.id == _STATUS["flow_id"])
+        # При неизвестном исходе сверка нужна и после отзыва допуска.
+        record = replace(runtime.candidate(payments, snapshot.policy), phase="blocked")
+        self.records = self.enterContext(patch.object(runtime, "records", return_value={record.flow_id: record}))
         self.names = {}
         self.bind()
         self.connect = self.enterContext(patch.object(admin, "_connect", side_effect=RuntimeError("private")))
@@ -166,8 +172,30 @@ class TestAdmin(unittest.TestCase):
             db.run_groups.assert_called_once_with(
                 "generate_ddl", snap.flows, snap.policy, self.connect,
                 project="crm", flow_id="crm__products", postgres=None)
-            self.invoke(dict(project="billing", operation="reconcile_status", flow_id="billing__payments"))
+            self.invoke(_STATUS)
             status.assert_called_once_with("DEV", "billing__payments", read_session=db.read_session.return_value)
+
+    def test_reconcile_requires_original_database(self):
+        path = self.root / "billing/etl/config/integrations.base.yaml"
+        path.write_text(path.read_text().replace("postgres: analytics", "postgres: dwh"), encoding="utf-8")
+        self.bind()
+        snapshot = runtime.parse_projects(self.root)
+        flow = next(f for f in snapshot.flows if f.table.id == _STATUS["flow_id"])
+        self.assertEqual(runtime.config.grant_for(snapshot.policy, flow).rule.database, "dwh")
+        with patch.object(admin, "_database") as db, patch.object(reconcile, "reconcile_release") as release:
+            for request in (_STATUS, _RELEASE):
+                with self.subTest(operation=request["operation"]):
+                    self.reject(request)
+            db.assert_not_called()
+            release.assert_not_called()
+
+    def test_reconcile_requires_known_registration(self):
+        self.records.return_value = {}
+        with patch.object(admin, "_database") as db, patch.object(reconcile, "reconcile_release") as release:
+            self.reject(_STATUS)
+            self.reject(_RELEASE)
+            db.assert_not_called()
+            release.assert_not_called()
 
     def test_missing_dependencies_and_connection_failure(self):
         with patch.object(admin, "version", side_effect=ImportError("private")) as lookup:
@@ -186,9 +214,8 @@ class TestAdmin(unittest.TestCase):
 
     def test_release_is_explicit_and_no_etl(self):
         with patch.object(reconcile, "reconcile_release") as release, patch.object(admin, "_database") as db:
-            self.records.return_value = {"billing__payments": Mock(project="other")}
-            self.reject(_RELEASE)
-            self.records.return_value = {}
+            with patch.dict(self.records.return_value, {"billing__payments": Mock(project="other")}):
+                self.reject(_RELEASE)
             for options in (dict(confirmed="true"), dict(confirmed=1), dict(confirmed=False),
                             dict(attempt_id="A" * 32), dict(attempt_id=None), dict(postgres="analytics"),
                             dict(flow_id="crm__clients")):

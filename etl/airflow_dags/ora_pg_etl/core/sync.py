@@ -80,6 +80,10 @@ def _process(snapshot, flows, known, database, connect, operation):
     changes, uncertain, stable, existing = [], [], [], []
     for new, flow in zip(wanted, flows):
         old = known.get(new.flow_id)
+        # Если сохранился только признак сверки, по новому YAML нельзя
+        # установить, в какой БД выполнялась исходная попытка.
+        if old is None and operation != "check" and marker(new.env, new.flow_id):
+            return report("rejected", f"{new.flow_id} — восстановите исходную регистрацию для сверки")
         if old and (old.project != new.project or old.database != new.database):
             runtime.transition([(old, replace(old, phase=old.phase if old.phase in _UNCERTAIN else "blocked"))])
             return report("rejected", f"{new.flow_id} — смена проекта или БД требует отдельной миграции")
@@ -94,8 +98,10 @@ def _process(snapshot, flows, known, database, connect, operation):
         changes.append((old, new))
 
     if operation == "apply" and existing:
-        if not perform("check", [new for old, new in existing]).ok:
-            changes.extend(existing)
+        checked = perform("check", [new for old, new in existing])
+        if not checked.ok:
+            changes.extend((old, new) for old, new in existing
+                           if not checked.failed_ids or old.flow_id in checked.failed_ids)
         elif not changes:
             return report("committed", "Изменений регистрации нет")
     if operation == "check":

@@ -285,6 +285,52 @@ def admin_suite():
     log("reconciled", records=payload())
 
 
+def reconcile_scope():
+    """Имитирует смену БД между потерей ответа на COMMIT и ручной сверкой."""
+    key = "billing__payments"
+    original = BILLING.read_text(encoding="utf-8")
+    config = yaml.safe_load(original)
+    row, = [r for r in config["integrations"] if r["id"] == key]
+    row["postgres"] = "dwh"
+    attempt = probe("payments")["attempt_id"]
+    scope = dict(project="billing", flow_id=key)
+    status = dict(operation="reconcile_status", **scope)
+    release = dict(operation="reconcile_release", confirmed=True, attempt_id=attempt, **scope)
+    pending = ("SELECT count(*) FROM variable WHERE starts_with(key,'etl_reconcile_') "
+               f"AND val::json->>'attempt_id'='{attempt}'")
+    assert meta(pending) == "1"
+    try:
+        before = meta("SELECT clock_timestamp()")
+        write(BILLING, config)
+        version(key, "blocked")
+        parsed(ADMIN, after=before)
+        for request in (status, release):
+            number = trigger(ADMIN, request, queued=True)
+            finished(ADMIN, number, "failed")
+            assert "Для сверки восстановите исходную БД потока" in execute("airflow", "bash", "-ec",
+                'cat /opt/airflow/logs/dag_id=ora_pg_etl_admin/run_id="$1"/task_id=admin/*.log', "--", number)
+            assert meta(pending) == "1"
+            log("wrong database rejected", operation=request["operation"])
+    finally:
+        before = meta("SELECT clock_timestamp()")
+        write(BILLING, original)
+    parsed(ADMIN, after=before)
+    trigger(ADMIN, status)
+    # Сверка исходного приёмника и журнала до снятия тестового признака.
+    assert pg("""SET ROLE etl_owner;
+        SELECT count(*) FROM ((TABLE billing.payments EXCEPT ALL TABLE oracle_billing.payments)
+            UNION ALL (TABLE oracle_billing.payments EXCEPT ALL TABLE billing.payments)) diff;""",
+        database="analytics") == "0"
+    records = pg("""SELECT run_id,id,status,inserted,updated,deleted,new_versions
+        FROM etl.run_log WHERE id='billing__payments' ORDER BY run_id;""", database="analytics").splitlines()
+    assert "|billing__payments|unknown|" in records[-1] and "|billing__payments|ok|" in records[-2]
+    trigger(ADMIN, release)
+    assert meta(pending) == "0"
+    version(key)
+    assert meta("SELECT is_paused FROM dag WHERE dag_id='billing_load_payments'") == "t"
+    log("reconciled original database", database="analytics", records=records)
+
+
 def benchmark():
     """Отделяет длительность sync от ожидания scheduler и запуска процесса."""
     pause(SYNC)
@@ -341,7 +387,7 @@ def main():
     """Запускает проверки в отдельной копии, оставляя исходные YAML в Git неизменными."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xe", action="store_true")
-    parser.add_argument("--suite", choices=("all", "flows", "admin", "isolation", "bench"), default="all")
+    parser.add_argument("--suite", choices=("all", "flows", "admin", "reconcile", "isolation", "bench"), default="all")
     args = parser.parse_args()
     if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
         raise SystemExit("Только в отдельной временной копии по инструкции tests/README.md")
@@ -349,8 +395,8 @@ def main():
     started = fingerprint()
     log("start", container=started)
     version("crm__clients")
-    for name, function in (("flows", flow_suite), ("admin", admin_suite), ("isolation", isolation),
-                           ("bench", benchmark)):
+    for name, function in (("flows", flow_suite), ("admin", admin_suite), ("reconcile", reconcile_scope),
+                           ("isolation", isolation), ("bench", benchmark)):
         if args.suite in ("all", name):
             function()
             assert fingerprint() == started

@@ -36,10 +36,10 @@ def writer():
     RESULT["lock"] = True
 
 
-def unknown():
+def unknown(flow_id="crm__products"):
     """Теряет ответ после реального COMMIT и проверяет устойчивость признака."""
     snapshot = runtime.parse_projects(ROOT)
-    flow = next(f for f in snapshot.flows if f.table.id == "crm__products")
+    flow = next(f for f in snapshot.flows if f.table.id == flow_id)
     grant = runtime.config.grant_for(snapshot.policy, flow)
     guard = Guard(snapshot.env, flow.table.id, "manual__r11_probe", 1)
 
@@ -159,5 +159,6 @@ def measure():
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Требуется Python без оптимизации")
-    {"writer": writer, "unknown": unknown, "parse": parse, "measure": measure, "busy": busy}[sys.argv[1]]()
+    {"writer": writer, "unknown": unknown, "payments": lambda: unknown("billing__payments"),
+     "parse": parse, "measure": measure, "busy": busy}[sys.argv[1]]()
     print("RESULT", json.dumps(RESULT))

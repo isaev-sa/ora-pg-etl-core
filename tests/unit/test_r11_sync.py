@@ -147,6 +147,32 @@ class Cycles(unittest.TestCase):
         self.assertEqual(self.paused, {old.flow_id})
         self.assertNotEqual(self.memory[old.flow_id].generation, old.generation)
 
+    def test_manual_apply_repairs_only_reported_drift(self):
+        self.cycle()
+        before = self.memory.copy()
+        group = {f.table.id for f in self.snapshot.projects[1].flows}
+        for failed, expected in [(("crm__clients",), {"crm__clients"}), ((), group)]:
+            with self.subTest(failed=failed):
+                self.db.run_groups = Mock(side_effect=[
+                    (GroupResult("dwh", "failed", (), failed),),
+                    (GroupResult("dwh", "committed", ()),),
+                    (GroupResult("dwh", "ok", ()),),
+                ])
+                result, = self.cycle(operation="apply", project="crm")
+                self.assertTrue(result.ok)
+                self.assertEqual(self.paused, expected)
+                self.assertEqual({key for key in before if before[key] != self.memory[key]}, expected)
+                self.assertEqual([c.kwargs["ids"] for c in self.db.run_groups.call_args_list],
+                                 [group, expected, expected])
+
+    def test_missing_registration_with_marker_cannot_acquire_new_database(self):
+        self.marker.return_value = {"attempt_id": "pending"}
+        for operation in ("sync", "apply"):
+            with self.subTest(operation=operation):
+                result, = self.cycle(operation=operation, flow_id="billing__payments")
+                self.assertEqual(result.status, "rejected")
+                self.assertFalse(self.memory or self.calls)
+
     def test_busy_and_reconcile(self):
         self.running.return_value = True
         self.cycle()

@@ -89,11 +89,16 @@ def _execute(dags_root, run_id):
         raise _Rejected("Проверьте доступность проекта, принадлежность полного ID и логической БД")
     flow = selected[0]
     if operation in ("reconcile_status", "reconcile_release"):
-        # При двух разделителях в ID соседний проект может иметь тот же
-        # префикс. Признак принадлежит исходному владельцу регистрации.
+        # Признак привязан только к среде и ID. Свежий YAML может указывать
+        # на другую БД, пока sync блокирует миграцию. Для сверки нужен
+        # исходный владелец и его БД, в том числе при отозванном допуске.
         record = runtime.records(snapshot.env, [flow_id]).get(flow_id)
-        if record and record.project != project:
+        if record is None:
+            raise _Rejected("Нет сведений об исходной регистрации потока")
+        if record.project != project:
             raise _Rejected("Поток зарегистрирован в другом проекте")
+        if record.database != runtime.candidate(flow, snapshot.policy).database:
+            raise _Rejected("Для сверки восстановите исходную БД потока")
     if operation == "validate":
         _report(project=project, status="ok", flows=len(selected))
         return
