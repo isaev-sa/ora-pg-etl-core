@@ -1,0 +1,147 @@
+SELECT current_database() = 'dwh' AS dwh, :'mode' = 'multi' AS multi,
+       shobj_description(oid, 'pg_database') IS DISTINCT FROM :'installation' AS wrong_db
+FROM pg_database WHERE datname = current_database() AND datname = :'db'
+\gset
+\if :wrong_db
+  DO $$ BEGIN RAISE EXCEPTION 'Проверьте идентификатор установки и среду тома'; END $$;
+\endif
+
+-- Для Р9 задаётся ровно одна пара, для 01 — только JSON-массивы.
+\if :multi
+  \if :dwh
+    \set read_servers '["crm_read","billing_read"]'
+    \set write_servers '["crm_write","billing_write"]'
+    \set filter_schemas '["filter_crm","filter_billing"]'
+  \else
+    \set read_servers '["billing_read"]'
+    \set write_servers '[]'
+    \set filter_schemas '["filter_billing"]'
+  \endif
+\else
+  \if :dwh
+    \set rs crm_read
+    \set ws crm_write
+    \set filt filter_crm
+  \else
+    \set rs billing_read
+    \set ws billing_write
+    \set filt filter_billing
+  \endif
+\endif
+
+BEGIN;
+\i /etl/01_schema.sql
+\i /etl/02_load_oracle2pg.sql
+\i /etl/03_load_pg2oracle.sql
+\i /etl/04_retention.sql
+
+-- config_db.assume_owner разрешает regprocedure до SET LOCAL ROLE.
+-- EXECUTE и чтение метаданных через сами логины для этого не нужны.
+\if :dwh
+  GRANT USAGE ON SCHEMA etl TO r10_crm_admin, r10_billing_admin, "R10 odd@:#? admin";
+\else
+  GRANT USAGE ON SCHEMA etl TO r10_analytics_admin;
+\endif
+\if :multi
+  -- Исключаем молчаливую установку Р9 при выборе multi.
+  SELECT oid FROM etl.oracle_targets LIMIT 0;
+\endif
+CREATE EXTENSION IF NOT EXISTS oracle_fdw;
+SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', d.objid::regprocedure)
+FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+WHERE d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
+  AND e.extname = 'oracle_fdw' AND d.deptype = 'e'
+\gexec
+GRANT EXECUTE ON FUNCTION public.oracle_close_connections() TO etl_owner;
+
+-- Все пароли Oracle тестовые, mappings только для владельца ядра.
+CREATE SERVER IF NOT EXISTS billing_read FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+CREATE USER MAPPING IF NOT EXISTS FOR etl_owner SERVER billing_read
+    OPTIONS (user 'BILLING_READER', password 'TestBillRead');
+GRANT USAGE ON FOREIGN SERVER billing_read TO etl_owner;
+CREATE SCHEMA IF NOT EXISTS oracle_billing AUTHORIZATION etl_owner;
+CREATE SCHEMA IF NOT EXISTS filter_billing AUTHORIZATION etl_owner;
+CREATE SCHEMA IF NOT EXISTS billing AUTHORIZATION app_owner;
+GRANT USAGE ON SCHEMA billing TO etl_owner;
+
+\if :dwh
+  CREATE SERVER IF NOT EXISTS crm_read FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+  CREATE SERVER IF NOT EXISTS crm_write FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+  CREATE SERVER IF NOT EXISTS billing_write FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+  CREATE USER MAPPING IF NOT EXISTS FOR etl_owner SERVER crm_read
+      OPTIONS (user 'CRM_READER', password 'TestCrmRead');
+  CREATE USER MAPPING IF NOT EXISTS FOR etl_owner SERVER crm_write
+      OPTIONS (user 'CRM_WRITER', password 'TestCrmWrite');
+  CREATE USER MAPPING IF NOT EXISTS FOR etl_owner SERVER billing_write
+      OPTIONS (user 'BILLING_WRITER', password 'TestBillWrite');
+  GRANT USAGE ON FOREIGN SERVER crm_read, crm_write, billing_write TO etl_owner;
+  CREATE SCHEMA IF NOT EXISTS oracle_crm AUTHORIZATION etl_owner;
+  CREATE SCHEMA IF NOT EXISTS filter_crm AUTHORIZATION etl_owner;
+  CREATE SCHEMA IF NOT EXISTS crm AUTHORIZATION app_owner;
+  GRANT USAGE ON SCHEMA crm TO etl_owner;
+
+  SET LOCAL ROLE etl_owner;
+  CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.clients (id int, label text, updated_at timestamp)
+      SERVER crm_read OPTIONS (schema 'R10_CRM', table 'CLIENTS');
+  CREATE FOREIGN TABLE IF NOT EXISTS oracle_billing.clients (id int, label text, updated_at timestamp)
+      SERVER billing_read OPTIONS (schema 'R10_BILLING', table 'CLIENTS');
+  CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.results (
+      id int OPTIONS (key 'true'), label text, updated_at timestamp
+  ) SERVER crm_write OPTIONS (schema 'R10_CRM', table 'RESULTS');
+  CREATE FOREIGN TABLE IF NOT EXISTS oracle_billing.balances (
+      id int OPTIONS (key 'true'), label text, updated_at timestamp
+  ) SERVER billing_write OPTIONS (schema 'R10_BILLING', table 'BALANCES');
+  CREATE OR REPLACE VIEW filter_crm.clients AS SELECT * FROM oracle_crm.clients WHERE id > 1;
+  CREATE OR REPLACE VIEW filter_billing.clients AS SELECT * FROM oracle_billing.clients WHERE id > 11;
+
+  SET LOCAL ROLE app_owner;
+  CREATE TABLE IF NOT EXISTS crm.clients (id int PRIMARY KEY, label text, updated_at timestamp);
+  CREATE TABLE IF NOT EXISTS billing.clients (LIKE crm.clients INCLUDING ALL);
+  CREATE TABLE IF NOT EXISTS crm.results (LIKE crm.clients INCLUDING ALL);
+  CREATE TABLE IF NOT EXISTS billing.balances (LIKE crm.clients INCLUDING ALL);
+  GRANT SELECT, INSERT, UPDATE, DELETE ON crm.clients TO etl_owner;
+  GRANT SELECT, INSERT, UPDATE ON billing.clients TO etl_owner;
+  GRANT SELECT ON crm.results, billing.balances TO etl_owner;
+  CREATE TABLE IF NOT EXISTS billing.lab_seed (id int PRIMARY KEY);
+  SELECT NOT EXISTS (SELECT FROM billing.lab_seed WHERE id=1) AS seed \gset
+  \if :seed
+    INSERT INTO crm.results VALUES (31, 'ash', '2026-01-07'), (32, 'elm', '2026-01-08');
+    INSERT INTO billing.balances VALUES (41, 'bay', '2026-01-09'), (42, 'sea', '2026-01-10');
+    INSERT INTO billing.lab_seed VALUES (1);
+  \endif
+\else
+  SET LOCAL ROLE etl_owner;
+  CREATE FOREIGN TABLE IF NOT EXISTS oracle_billing.payments (payment_id int, label text, updated_at timestamp)
+      SERVER billing_read OPTIONS (schema 'R10_BILLING', table 'PAYMENTS');
+  CREATE OR REPLACE VIEW filter_billing.payments AS SELECT * FROM oracle_billing.payments WHERE payment_id > 21;
+  SET LOCAL ROLE app_owner;
+  CREATE TABLE IF NOT EXISTS billing.payments (payment_id int PRIMARY KEY, label text, updated_at timestamp);
+  GRANT SELECT, INSERT, UPDATE ON billing.payments TO etl_owner;
+\endif
+RESET ROLE;
+
+-- IF NOT EXISTS сохраняет и неверную привязку. Проверяем сервер, mapping
+-- и удалённый объект без печати опций и без доступа к рабочим строкам.
+WITH expected(db, rel, srv, remote_owner, remote_name, mapping) AS (
+  VALUES ('dwh', 'oracle_crm.clients', 'crm_read', 'R10_CRM', 'CLIENTS', 'CRM_READER'),
+         ('dwh', 'oracle_billing.clients', 'billing_read', 'R10_BILLING', 'CLIENTS', 'BILLING_READER'),
+         ('dwh', 'oracle_crm.results', 'crm_write', 'R10_CRM', 'RESULTS', 'CRM_WRITER'),
+         ('dwh', 'oracle_billing.balances', 'billing_write', 'R10_BILLING', 'BALANCES', 'BILLING_WRITER'),
+         ('analytics', 'oracle_billing.payments', 'billing_read', 'R10_BILLING', 'PAYMENTS', 'BILLING_READER')
+)
+SELECT EXISTS (
+  SELECT FROM expected e WHERE e.db=current_database() AND NOT EXISTS (
+    SELECT FROM pg_foreign_table t JOIN pg_foreign_server s ON s.oid=t.ftserver
+    JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw
+    JOIN pg_user_mapping m ON m.umserver=s.oid
+    WHERE t.ftrelid=to_regclass(e.rel) AND s.srvname=e.srv AND w.fdwname='oracle_fdw'
+      AND ('dbserver=' || :'dbserver')=ANY(s.srvoptions)
+      AND ('schema=' || e.remote_owner)=ANY(t.ftoptions)
+      AND ('table=' || e.remote_name)=ANY(t.ftoptions)
+      AND m.umuser='etl_owner'::regrole AND ('user=' || e.mapping)=ANY(m.umoptions)
+  )
+) AS wrong_binding \gset
+\if :wrong_binding
+  DO $$ BEGIN RAISE EXCEPTION 'Проверьте привязки oracle_fdw на тестовом томе'; END $$;
+\endif
+COMMIT;
