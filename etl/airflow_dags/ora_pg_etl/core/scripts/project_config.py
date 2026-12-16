@@ -1,4 +1,4 @@
-"""Проектные YAML для сборки и проверки поставки без Airflow и подключений к БД."""
+"""Чтение проектов и проверка связей между потоками без Airflow и драйвера БД."""
 
 from collections import defaultdict
 from collections.abc import Container, Iterable
@@ -8,12 +8,12 @@ import re
 
 from yaml.nodes import MappingNode, Node, SequenceNode
 
-from . import config
+from . import config, access_policy as access
 from .config import ConfigError, Planning, TableConfig
 
 
 ENVIRONMENTS = ("DEV", "STAGE", "PROD")
-SERVICE_DAGS = frozenset({"ora_pg_etl_admin", "ora_pg_etl_retention"})
+SERVICE_DAGS = frozenset({"ora_pg_etl_admin", "ora_pg_etl_retention", "ora_pg_etl_sync"})
 _FIELDS = (config._FIELDS.keys() - {"postgres_conn_id"}) | {"postgres"}
 _PAIR = ("conn_id", "admin_conn_id")
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
@@ -222,3 +222,91 @@ def name_conflicts(flows: Iterable[ProjectIntegration]) -> dict[str, tuple[str, 
                 f"поток {flow.table.id}: {field} {name}: {issue}"
             )
     return {project: tuple(messages) for project, messages in errors.items()}
+
+
+@dataclass(frozen=True)
+class Project:
+    """Все потоки одного проекта либо диагностика без частичной конфигурации."""
+
+    project: str
+    config_dir: Path
+    flows: tuple[ProjectIntegration, ...]
+    errors: tuple[str, ...] = ()
+
+
+def grant_for(policy, flow: ProjectIntegration, direction=None) -> access.Grant:
+    """Проверяет пару, объекты и эффективное направление до получения Connection."""
+    table = flow.table
+    return access.authorize(
+        policy, project=flow.project, env=flow.env, postgres=flow.postgres,
+        conn_id=flow.planning.postgres_conn_id, admin_conn_id=flow.admin_conn_id,
+        flow_id=table.id, direction=table.direction if direction is None else direction,
+        source=table.source, target=table.target, retention=table.retention_col is not None,
+    )
+
+
+def read_policy(root: Path) -> tuple[access.Rule, ...]:
+    """Читает только доверенный файл рядом с пакетом, отказ блокирует всю среду."""
+    path = root / "ora_pg_etl/policy.json"
+    try:
+        if path.resolve() != path or not path.is_file():
+            raise ConfigError("Недоступна доверенная политика")
+    except (OSError, RuntimeError):
+        raise ConfigError("Ошибка пути к политике") from None
+    return access.load_policy(path)
+
+
+def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
+    """Один проход по выбранной среде. Для фабрики only ограничивает чтение её проектом.
+
+    Общие DAG проверяют все пересечения, включая выключенных соседей. Ошибка
+    одного проекта сохраняется у него и не исключает независимые проекты.
+    """
+    if env not in ENVIRONMENTS:
+        raise ConfigError("Неизвестная среда")
+    issues = defaultdict(list)
+    if only is not None:
+        names = {only}
+    else:
+        names = {rule.project for rule in policy if rule.env == env}
+        try:
+            folders = list(root.iterdir())
+        except OSError:
+            raise ConfigError("Ошибка чтения каталога DAG") from None
+        for folder in folders:
+            name = folder.name
+            if name.startswith(".") or name in {"ora_pg_etl", "__pycache__"}:
+                continue
+            try:
+                if (folder / "etl/config").exists() or (folder / "etl" / f"dag_{name}_etl.py").exists():
+                    names.add(name)
+            except OSError:
+                names.add(name)
+                issues[name].append("Нет доступа к каталогу проекта")
+    entries = {}
+    targets = defaultdict(list)
+    for name in sorted(names):
+        try:
+            rows = load_project(name, env, root / name / "etl/config")
+            grants = [grant_for(policy, flow) for flow in rows]
+        except (ConfigError, access.PolicyError) as exc:
+            issues[name].append(str(exc))
+            continue
+        entries[name] = rows
+        for flow, grant in zip(rows, grants):
+            targets[grant.rule.identity, grant.target].append(flow)
+    for key, errors in name_conflicts(f for group in entries.values() for f in group).items():
+        issues[key].extend(errors)
+    for group in targets.values():
+        owners = [f for f in group if f.table.retention_col is not None]
+        if len(owners) > 1:
+            for flow in owners:
+                issues[flow.project].append(f"{flow.table.id}: несколько владельцев retention")
+        if owners and any(f.table.direction != "oracle2pg" or f.table.write_mode != "upsert" for f in group):
+            for flow in group:
+                issues[flow.project].append(f"{flow.table.id}: несовместимая цель retention")
+        if len(group) > 1 and any(f.table.profile == "History-generation" for f in group):
+            for flow in group:
+                issues[flow.project].append(f"{flow.table.id}: History-generation требует отдельной цели")
+    return tuple(Project(name, root / name / "etl/config", () if issues[name] else entries[name],
+                         tuple(issues[name])) for name in sorted(names))

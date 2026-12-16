@@ -35,6 +35,7 @@ class Examples(unittest.TestCase):
             (directory / "integrations.base.yaml").write_text(base)
             (directory / "envs/dev.yaml").write_text(override)
             flow, = load_project("crm", "DEV", directory)
+            self.assertTrue(flow.table.enabled)
             self.assertEqual(flow.dag_id, "crm_load_orders")
             self.assertEqual(flow.table.load_mode, "incremental")
             self.assertEqual(flow.admin_conn_id, "pg_crm_dev_admin")
