@@ -1,8 +1,9 @@
 """Одна попытка etl.load. Импорт и создание задачи не открывают соединений."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 import logging
 import os
 from typing import TYPE_CHECKING
@@ -54,11 +55,11 @@ def _close(resource):
     try:
         resource.close()
     except BaseException:
-        logging.getLogger(__name__).warning("Не удалось закрыть ресурс PostgreSQL")
+        _warn("Не удалось закрыть ресурс PostgreSQL")
 
 
 @contextmanager
-def _session(connect):
+def _session(connect, verify_session):
     # Контекстный менеджер соединения psycopg2 сам завершил бы транзакцию.
     with ExitStack() as stack:
         conn = connect()
@@ -66,13 +67,25 @@ def _session(connect):
         conn.set_session(isolation_level="READ COMMITTED", autocommit=False)
         cursor = conn.cursor()
         stack.callback(_close, cursor)
+        if verify_session is not None:
+            verify_session(cursor)
         yield conn, cursor
 
 
-def _record_failure(connect, attempt, status, failure):
+def _warn(message, *, failure=None):
+    # В Р10 Airflow не показывает текст исходного исключения PostgreSQL.
+    # Сообщаем отдельно о сбое самого журнала или признака сверки.
+    if failure is not None:
+        failure.add_note(message)
+    # Сбой обработчика лога не должен разрешить новый CALL после COMMIT.
+    with suppress(BaseException):
+        logging.getLogger(__name__).warning(message)
+
+
+def _record_failure(session, attempt, status, failure):
     # Процедура не принимает пустое сообщение, например у KeyboardInterrupt.
     try:
-        with _session(connect) as (conn, cursor):
+        with session() as (conn, cursor):
             message = str(failure) or type(failure).__name__
             cursor.execute(
                 "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)",
@@ -81,7 +94,7 @@ def _record_failure(connect, attempt, status, failure):
             )
             conn.commit()
     except BaseException as log_error:
-        failure.add_note(f"Запись {status} в etl.run_log не подтверждена ({type(log_error).__name__})")
+        _warn(f"Запись {status} в etl.run_log не подтверждена ({type(log_error).__name__})", failure=failure)
 
 
 def _hold(guard, attempt, phase):
@@ -92,9 +105,12 @@ def _hold(guard, attempt, phase):
         raise RuntimeError(f"Сохранение признака сверки не подтверждено ({type(exc).__name__})") from None
 
 
-def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str, dag_run=None) -> None:
+def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
+             dag_run=None, verify_session=None) -> None:
     """Выполняет один CALL, если для потока нет незавершённой сверки.
 
+    Если задан verify_session, передаёт ему курсор каждого сеанса до CALL,
+    включая отдельный журнал. При отказе закрывает сеанс без вызова процедуры.
     После подтверждённого отката передаёт исходную ошибку для повтора.
     Неопределённый исход и невозможность проверки требуют остановки.
     Неуспех журналируется после закрытия первого сеанса.
@@ -107,8 +123,9 @@ def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
         raise LoadStopped(f"Поток {flow_id}: требуется сверка предыдущей попытки")
 
     mode, delete, direction = _overrides(dag_run)
+    session = partial(_session, connect, verify_session)
     uncertain = None
-    with _session(connect) as (conn, cursor):
+    with session() as (conn, cursor):
         attempt = Attempt(flow_id, datetime.now(timezone.utc), profile,
                           base_direction if direction is None else direction)
         # Таймаут и остановка задачи Airflow наследуют BaseException.
@@ -125,7 +142,7 @@ def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
                 try:
                     _hold(guard, attempt, uncertain)
                 except RuntimeError as hold_error:
-                    failure.add_note(str(hold_error))
+                    _warn(str(hold_error), failure=failure)
         else:
             try:
                 conn.commit()
@@ -143,7 +160,7 @@ def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
                     ) from None
                 return
 
-    _record_failure(connect, attempt, "unknown" if uncertain else "error", failure)
+    _record_failure(session, attempt, "unknown" if uncertain else "error", failure)
     if uncertain:
         raise UncertainLoad(attempt, uncertain) from failure
     raise failure
