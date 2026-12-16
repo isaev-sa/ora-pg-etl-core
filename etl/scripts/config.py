@@ -64,6 +64,7 @@ _FIELDS = _TABLE | _PLANNING
 _NULLABLE = {"key_cols", "load_cols", "watermark_col", "safety_lag",
              "retention_col", "retention_interval", "retention_batch"}
 _TAG = "tag:yaml.org,2002:"
+_CONNECTION_ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
 _PROFILES = {
     "State-incremental": ("incremental", "upsert", "none"),
     "State-full": ("full", "upsert", "none"),
@@ -75,7 +76,7 @@ _PROFILES = {
 _SERVICE_COLUMNS = {"load_id", "loaded_at", "row_hash"}
 
 
-def _string(node: Node) -> TypeGuard[ScalarNode]:
+def _string(node: Node | None) -> TypeGuard[ScalarNode]:
     return (isinstance(node, ScalarNode) and node.tag == _TAG + "str"
             and not re.search(r"[\x00\ud800-\udfff]", node.value))
 
@@ -132,16 +133,19 @@ def _read_fields(row, location, errors):
     return values if len(errors) == start else None
 
 
-def _read_file(path: Path, errors: list[str]) -> dict[str, dict | None]:
+def _compose(path: Path) -> Node | None:
     try:
         # До построения dict сохраняются все вхождения ключей, включая повторы.
-        root = yaml.compose(path.read_text(encoding="utf-8"), Loader=yaml.SafeLoader)
+        return yaml.compose(path.read_text(encoding="utf-8"), Loader=yaml.SafeLoader)
     except (OSError, ValueError, OverflowError, yaml.YAMLError, RecursionError) as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f":{mark.line + 1}:{mark.column + 1}" if mark else ""
         reason = exc.strerror if isinstance(exc, OSError) else "ошибка YAML или UTF-8"
         raise ConfigError(f"{path}{where}: {reason}") from None
 
+
+def _read_file(path: Path, errors: list[str]) -> dict[str, dict | None]:
+    root = _compose(path)
     if not isinstance(root, SequenceNode) or root.tag != _TAG + "seq":
         raise ConfigError(f"{path}: требуется список потоков")
     result = {}
@@ -179,7 +183,7 @@ def _environment_path(directory: Path, env: str) -> Path:
     return path
 
 
-def _apply_profile(values: dict, location: str, errors: list[str]) -> None:
+def _apply_profile(values: dict, location: str, errors: list[str], *, show_actual: bool) -> None:
     profile = values["profile"]
     load, write, delete = _PROFILES[profile]
     expected = dict(load_mode=load, write_mode=write, delete_check_mode=delete,
@@ -187,18 +191,21 @@ def _apply_profile(values: dict, location: str, errors: list[str]) -> None:
     for name, mode in expected.items():
         actual = values.setdefault(name, mode)
         if actual != mode:
-            errors.append(f"{location}: {name}: для {profile} ожидается {mode!r}, получено {actual!r}")
+            details = f", получено {actual!r}" if show_actual else ""
+            errors.append(f"{location}: {name}: для {profile} ожидается {mode!r}{details}")
 
 
-def _check_planning(flow: Integration, location: str, errors: list[str]) -> None:
-    plan = flow.planning
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", flow.table.id):
+def _check_legacy_id(flow_id: str, location: str, errors: list[str]) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", flow_id):
         errors.append(f"{location}: id: недопустимое имя DAG etl_load_<id>")
     # В Airflow 2.9.3 переполнение ab_view_menu.name при создании разрешений
     # откатывает запись serialized_dag даже при успешном импорте файла.
-    if len("DAG:etl_load_" + flow.table.id) > 250:
+    if len("DAG:etl_load_" + flow_id) > 250:
         errors.append(f"{location}: id: максимум 237 символов для разрешений DAG:etl_load_<id>")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,250}", plan.postgres_conn_id):
+
+
+def _check_planning(plan: Planning, location: str, errors: list[str]) -> None:
+    if not _CONNECTION_ID.fullmatch(plan.postgres_conn_id):
         errors.append(f"{location}: postgres_conn_id: требуется имя подключения")
     try:
         if len(plan.schedule.split()) != 5:
@@ -215,7 +222,7 @@ def _check_planning(flow: Integration, location: str, errors: list[str]) -> None
         if plan.timezone.split("/")[0] in {"posix", "right", "localtime", "posixrules"}:
             raise ValueError
         ZoneInfo(plan.timezone)
-    except (ZoneInfoNotFoundError, ValueError, OSError):
+    except (ZoneInfoNotFoundError, ValueError, OSError, RecursionError):
         errors.append(f"{location}: timezone: требуется часовой пояс IANA")
 
 
@@ -308,12 +315,12 @@ def _check_retention(table: TableConfig, location: str, errors: list[str]) -> No
         _check_interval(table.retention_interval, table.retention_mode, f"{location}: retention_interval", errors)
 
 
-def _integration(values: dict, location: str, errors: list[str]) -> Integration | None:
+def _integration(values: dict, location: str, errors: list[str], *, project: bool = False) -> Integration | None:
     start = len(errors)
     if values.get("profile") not in _PROFILES:
         errors.append(f"{location}: profile: требуется известный профиль")
         return None
-    _apply_profile(values, location, errors)
+    _apply_profile(values, location, errors, show_actual=not project)
     missing = [name for name, field in _FIELDS.items() if name not in values and field.default is MISSING]
     if missing:
         errors.extend(f"{location}: отсутствует поле {name}" for name in missing)
@@ -324,7 +331,9 @@ def _integration(values: dict, location: str, errors: list[str]) -> Integration 
         errors.append(f"{location}: direction: неизвестное направление")
     if table.direction == "pg2oracle" and table.delete_check_mode != "none":
         errors.append(f"{location}: direction: для {table.profile} ожидается oracle2pg, получено pg2oracle")
-    _check_planning(flow, location, errors)
+    if not project:
+        _check_legacy_id(table.id, location, errors)
+    _check_planning(flow.planning, location, errors)
     _check_columns(table, location, errors)
     if table.safety_lag is not None:
         _check_interval(table.safety_lag, "rolling", f"{location}: safety_lag", errors, allow_zero=True)

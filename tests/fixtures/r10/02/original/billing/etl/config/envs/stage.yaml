@@ -1,0 +1,13 @@
+postgres:
+  dwh:
+    conn_id: pg_billing_stage
+    admin_conn_id: pg_billing_stage_admin
+  analytics:
+    conn_id: pg_analytics_stage
+    admin_conn_id: pg_analytics_stage_admin
+
+integrations:
+  - id: billing__clients
+    enabled: true
+  - id: billing__payments
+    enabled: true
