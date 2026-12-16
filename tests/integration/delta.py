@@ -61,6 +61,14 @@ def attempt(flow, setup="", *, zone="UTC", probe_id=None, fail_insert=False):
         BEGIN
             SELECT * INTO STRICT v_config FROM etl.table_config WHERE id='{flow}';
             v_config.id := '{probe_id}';
+            -- У временного ID своя привязка. Для проверки маршрута берём
+            -- ранее подтверждённое назначение исходного потока.
+            IF v_config.id <> '{flow}' AND v_config.direction = 'pg2oracle' THEN
+                INSERT INTO etl.table_config SELECT (v_config).*;
+                PERFORM etl.confirm_oracle_target(
+                    v_config.id, b.target, b.server_name, b.remote_schema, b.remote_table
+                ) FROM etl.oracle_bindings b WHERE b.id = '{flow}';
+            END IF;
             CALL etl.begin_load(v_config, clock_timestamp(), v_columns, v_state, v_run);
             CALL etl.stage_source(v_config, v_columns, v_run, v_state, v_stage, v_target,
                                   v_count, v_result.watermark_candidate);

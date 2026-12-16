@@ -55,7 +55,8 @@ class Projects(unittest.TestCase):
     def test_missing_grant(self):
         policy = tuple(r for r in self.policy if r.postgres != "analytics")
         billing, crm = self.api.projects(self.root, "DEV", policy)
-        self.assertTrue(billing.errors)
+        self.assertIn("billing__payments", str(billing.errors))
+        self.assertNotIn("pg_analytics_dev", str(billing.errors))
         self.assertFalse(billing.flows)
         self.assertEqual(len(crm.flows), 3)
 

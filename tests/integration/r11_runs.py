@@ -1,4 +1,4 @@
-"""Р10.13. Восстанавливает подтверждённые строки тестового run_log до снятия фикстур."""
+"""Р11.12. Восстанавливает подтверждённые строки тестового run_log до снятия фикстур."""
 
 import argparse
 import csv
@@ -46,7 +46,7 @@ def _validate(row):
 
 def _stand(directory):
     stand, database = (directory / "identity").read_text().strip().split("|")
-    assert stand and database == "lab"
+    assert stand and database == "dwh"
     records, present = {}, set()
     for suite in (directory / "order").read_text().splitlines():
         for line in (directory / f"{suite}.wal").read_text(encoding="utf-8").splitlines():
@@ -68,10 +68,6 @@ def _stand(directory):
             expected = [{k: records[n][1][k] for k in COLUMNS} for n in sorted(present)]
             assert list(observed) == expected, (stand, suite, "COPY отличается от WAL")
     for number, (suite, row) in sorted(records.items()):
-        # Явно вставленная контрольная строка config_ddl не является вызовом API.
-        if number == -85 and row["id"] == "r85_probe":
-            assert number not in present
-            continue
         assert number > 0
         _validate(row)
         digest = sha256(row["error"].encode()).hexdigest() if row["error"] else ""

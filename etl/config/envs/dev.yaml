@@ -1,8 +1,0 @@
-- id: in
-  enabled: true
-  schedule: "*/15 * * * *"
-  timezone: Europe/Moscow
-
-- id: out
-  enabled: true
-  schedule: "5 * * * *"

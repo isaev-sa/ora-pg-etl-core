@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 import yaml
-from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+from yaml.nodes import Node, ScalarNode, SequenceNode
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,7 @@ class Planning:
 
     schedule: str
     timezone: str
-    postgres_conn_id: str = "lab"
+    postgres_conn_id: str
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,6 @@ class ConfigError(ValueError):
     """Ошибка файла или записи без вывода исходных строк YAML."""
 
 
-_CONFIG_DIR = Path(__file__).resolve().parents[4] / "config"
 _TABLE = {f.name: f for f in fields(TableConfig)}
 _PLANNING = {f.name: f for f in fields(Planning)}
 _FIELDS = _TABLE | _PLANNING
@@ -110,29 +109,6 @@ def _value(node: Node, field: str, location: str):
     return node.value
 
 
-def _read_fields(row, location, errors):
-    start = len(errors)
-    values = {}
-    seen = set()
-    for key, node in row.value:
-        if not _string(key):
-            errors.append(f"{location}: требуется строковое имя поля")
-            continue
-        field = key.value
-        if field not in _FIELDS:
-            errors.append(f"{location}: неизвестное поле {field!r}")
-            continue
-        if field in seen:
-            errors.append(f"{location}: повтор поля {field!r}")
-            continue
-        seen.add(field)
-        try:
-            values[field] = _value(node, field, f"{location}: {field}")
-        except ConfigError as exc:
-            errors.append(str(exc))
-    return values if len(errors) == start else None
-
-
 def _compose(path: Path) -> Node | None:
     try:
         # До построения dict сохраняются все вхождения ключей, включая повторы.
@@ -144,46 +120,7 @@ def _compose(path: Path) -> Node | None:
         raise ConfigError(f"{path}{where}: {reason}") from None
 
 
-def _read_file(path: Path, errors: list[str]) -> dict[str, dict | None]:
-    root = _compose(path)
-    if not isinstance(root, SequenceNode) or root.tag != _TAG + "seq":
-        raise ConfigError(f"{path}: требуется список потоков")
-    result = {}
-    for index, row in enumerate(root.value, 1):
-        location = f"{path}: поток #{index}"
-        flow_id = None
-        try:
-            if not isinstance(row, MappingNode) or row.tag != _TAG + "map":
-                raise ConfigError(f"{location}: требуется словарь")
-            flow_id = next((v.value for k, v in row.value
-                            if _string(k) and k.value == "id" and _string(v)), None)
-            if not flow_id or not flow_id.strip():
-                raise ConfigError(f"{location}: id: требуется непустая строка")
-            location = f"{path}: поток {flow_id!r}"
-            if flow_id in result:
-                raise ConfigError(f"{location}: повтор id")
-            result[flow_id] = _read_fields(row, location, errors)
-        except ConfigError as exc:
-            errors.append(str(exc))
-            if flow_id:
-                # Нельзя проверять базу так, будто ошибочного оверрайда не было.
-                result[flow_id] = None
-    return result
-
-
-def _environment_path(directory: Path, env: str) -> Path:
-    if not isinstance(env, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", env):
-        raise ConfigError(f"{directory}: env: недопустимое имя окружения")
-    path = directory / "envs" / f"{env}.yaml"
-    try:
-        if path.resolve().parent != directory.resolve() / "envs":
-            raise ConfigError(f"{path}: env: выход за каталог окружений")
-    except (OSError, RuntimeError):
-        raise ConfigError(f"{path}: env: не удалось разрешить путь") from None
-    return path
-
-
-def _apply_profile(values: dict, location: str, errors: list[str], *, show_actual: bool) -> None:
+def _apply_profile(values: dict, location: str, errors: list[str]) -> None:
     profile = values["profile"]
     load, write, delete = _PROFILES[profile]
     expected = dict(load_mode=load, write_mode=write, delete_check_mode=delete,
@@ -191,17 +128,7 @@ def _apply_profile(values: dict, location: str, errors: list[str], *, show_actua
     for name, mode in expected.items():
         actual = values.setdefault(name, mode)
         if actual != mode:
-            details = f", получено {actual!r}" if show_actual else ""
-            errors.append(f"{location}: {name}: для {profile} ожидается {mode!r}{details}")
-
-
-def _check_legacy_id(flow_id: str, location: str, errors: list[str]) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", flow_id):
-        errors.append(f"{location}: id: недопустимое имя DAG etl_load_<id>")
-    # В Airflow 2.9.3 переполнение ab_view_menu.name при создании разрешений
-    # откатывает запись serialized_dag даже при успешном импорте файла.
-    if len("DAG:etl_load_" + flow_id) > 250:
-        errors.append(f"{location}: id: максимум 237 символов для разрешений DAG:etl_load_<id>")
+            errors.append(f"{location}: {name}: для {profile} ожидается {mode!r}")
 
 
 def _check_planning(plan: Planning, location: str, errors: list[str]) -> None:
@@ -315,12 +242,12 @@ def _check_retention(table: TableConfig, location: str, errors: list[str]) -> No
         _check_interval(table.retention_interval, table.retention_mode, f"{location}: retention_interval", errors)
 
 
-def _integration(values: dict, location: str, errors: list[str], *, project: bool = False) -> Integration | None:
+def _integration(values: dict, location: str, errors: list[str]) -> Integration | None:
     start = len(errors)
     if values.get("profile") not in _PROFILES:
         errors.append(f"{location}: profile: требуется известный профиль")
         return None
-    _apply_profile(values, location, errors, show_actual=not project)
+    _apply_profile(values, location, errors)
     missing = [name for name, field in _FIELDS.items() if name not in values and field.default is MISSING]
     if missing:
         errors.extend(f"{location}: отсутствует поле {name}" for name in missing)
@@ -331,67 +258,9 @@ def _integration(values: dict, location: str, errors: list[str], *, project: boo
         errors.append(f"{location}: direction: неизвестное направление")
     if table.direction == "pg2oracle" and table.delete_check_mode != "none":
         errors.append(f"{location}: direction: для {table.profile} ожидается oracle2pg, получено pg2oracle")
-    if not project:
-        _check_legacy_id(table.id, location, errors)
     _check_planning(flow.planning, location, errors)
     _check_columns(table, location, errors)
     if table.safety_lag is not None:
         _check_interval(table.safety_lag, "rolling", f"{location}: safety_lag", errors, allow_zero=True)
     _check_retention(table, location, errors)
     return flow if len(errors) == start else None
-
-
-def load_config(env: str | None = None, *, config_dir: str | Path = _CONFIG_DIR) -> tuple[Integration, ...]:
-    """Читает базу и при заданном env накладывает envs/<env>.yaml по id.
-
-    Возвращает проверенные потоки в порядке базы с режимами по профилю.
-    При ошибке чтения, структуры, объединения или параметров возбуждает
-    ConfigError без частичного результата. К БД не обращается.
-    """
-    errors = []
-    flows = _flows(env, config_dir, errors)
-    if errors:
-        raise ConfigError("\n".join(errors))
-    return flows
-
-
-def _flows(env, config_dir, errors, selected=None):
-    directory = Path(config_dir)
-    base_path = directory / "integrations.base.yaml"
-    base = _read_file(base_path, errors)
-    overrides = {}
-    path = _environment_path(directory, env) if env is not None else None
-    if path is not None:
-        overrides = _read_file(path, errors)
-        for flow_id in overrides:
-            if flow_id not in base:
-                errors.append(f"{path}: поток {flow_id!r}: неизвестный id")
-
-    if selected is not None and selected not in base:
-        errors.append(f"Неизвестный id {selected!r}")
-    flows = []
-    for flow_id, original in base.items():
-        # При конфликте двух полей важны оба файла, например профиль
-        # из оверрайда и явно заданный режим из базы.
-        files = f"{base_path} + {path}" if flow_id in overrides else str(base_path)
-        override = overrides.get(flow_id, {})
-        if original is None or override is None:
-            continue
-        flow = _integration(original | override, f"{files}: поток {flow_id!r}", errors)
-        if flow is not None and (selected is None or flow_id == selected):
-            flows.append(flow)
-    return tuple(flows)
-
-
-def select_tables(env: str, *, config_dir: Path, flow_id: str | None,
-                  errors: list[str] | None = None) -> list[TableConfig]:
-    """Выбирает один или все потоки. По умолчанию любая ошибка даёт ConfigError.
-
-    Только для диагностики можно передать список ошибок и получить оставшиеся
-    корректные записи. При невозможности прочитать файл всегда даёт ConfigError.
-    """
-    issues = [] if errors is None else errors
-    flows = _flows(env, config_dir, issues, flow_id)
-    if errors is None and issues:
-        raise ConfigError("\n".join(issues))
-    return [flow.table for flow in flows]

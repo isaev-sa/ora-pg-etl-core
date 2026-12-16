@@ -1,13 +1,13 @@
-"""Административные операции Р10. Граница транзакции — одна логическая БД проекта."""
+"""Административные операции проекта. Граница транзакции — одна логическая БД проекта."""
 
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .access_policy import PolicyError, authorize, verify_retention
+from .access_policy import PolicyError, verify_retention
 from .apply_config import apply
 from .config_db import Busy, DatabaseError, RolledBack, Unknown, transaction
 from .generate_ddl import generate_ddl
-from .project_config import ProjectIntegration, name_conflicts
+from .project_config import ProjectIntegration, grant_for, name_conflicts
 
 
 @dataclass(frozen=True)
@@ -24,23 +24,13 @@ class GroupResult:
         return self.status in {"ok", "committed"}
 
 
-def _authorize(flow, policy):
-    table = flow.table
-    return authorize(
-        policy, project=flow.project, env=flow.env, postgres=flow.postgres,
-        conn_id=flow.planning.postgres_conn_id, admin_conn_id=flow.admin_conn_id,
-        flow_id=table.id, direction=table.direction, source=table.source, target=table.target,
-        retention=table.retention_col is not None,
-    )
-
-
 def read_session(flow: ProjectIntegration, policy, connect):
     """Возвращает фабрику контекста READ ONLY для диагностики конкретного потока.
 
     Без разрешения возбуждает PolicyError. Каждый вход заново сверяет оба
     подключения и выдаёт курсор владельца либо возбуждает DatabaseError.
     """
-    grant = _authorize(flow, policy)
+    grant = grant_for(policy, flow)
 
     def session():
         return transaction(readonly=True, connect=connect, rule=grant.rule)
@@ -53,7 +43,7 @@ def _authorize_all(flows, policy, selected):
         raise PolicyError("Требуется одна среда и уникальные имена потоков")
     grants, neighbors = {}, defaultdict(list)
     for flow in flows:
-        grant = _authorize(flow, policy)
+        grant = grant_for(policy, flow)
         grants[flow.table.id] = grant
         neighbors[grant.rule.identity, grant.target].append(flow.table)
     for tables in neighbors.values():
@@ -106,7 +96,7 @@ def _execute(operation, postgres, tables, grants, connect):
     except Unknown as exc:
         return GroupResult(postgres, "unknown", (str(exc),))
     except DatabaseError:
-        return GroupResult(postgres, "failed", ("Проверьте пару подключений, режим ядра и объекты БД.",))
+        return GroupResult(postgres, "failed", ("Проверьте пару подключений и объекты БД.",))
 
 
 def run_groups(operation, flows, policy, connect, *, project, flow_id=None, postgres=None, ids=None):

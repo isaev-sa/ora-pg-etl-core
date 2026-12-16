@@ -32,11 +32,6 @@ class ProjectIntegration:
     dag_id: str
 
     @property
-    def dag_filename(self) -> str:
-        """Имя точки входа в каталоге проекта."""
-        return f"dag_{self.dag_id}.py"
-
-    @property
     def retention_task_id(self) -> str:
         """Имя задачи в общем DAG очистки при наличии правила хранения."""
         return f"clean_{self.table.id}"
@@ -159,7 +154,7 @@ def _load(project: str, env: str, directory: Path) -> tuple[ProjectIntegration, 
         name = values.pop("postgres")
         runner, admin = connections[name]
         values["postgres_conn_id"] = runner
-        flow = config._integration(values, where, errors, project=True)
+        flow = config._integration(values, where, errors)
         if flow is None:
             continue
         # У названий проекта и потока могут быть свои __ и _load_.
@@ -168,8 +163,8 @@ def _load(project: str, env: str, directory: Path) -> tuple[ProjectIntegration, 
         entry = ProjectIntegration(project, env, flow.table, flow.planning, name, admin, dag_id)
         if len(f"DAG:{dag_id}") > 250:
             errors.append(f"{where}: id: разрешение DAG:<dag_id> длиннее 250 символов")
-        if len(entry.dag_filename.encode()) > 255 or len(entry.retention_task_id) > 250:
-            errors.append(f"{where}: id: слишком длинное имя файла или задачи очистки")
+        if len(entry.retention_task_id) > 250:
+            errors.append(f"{where}: id: слишком длинное имя задачи очистки")
         result.append(entry)
     if errors:
         raise ConfigError("\n".join(errors))
@@ -288,9 +283,17 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
     for name in sorted(names):
         try:
             rows = load_project(name, env, root / name / "etl/config")
-            grants = [grant_for(policy, flow) for flow in rows]
-        except (ConfigError, access.PolicyError) as exc:
+        except ConfigError as exc:
             issues[name].append(str(exc))
+            continue
+        grants = []
+        for flow in rows:
+            try:
+                grants.append(grant_for(policy, flow))
+            except access.PolicyError as exc:
+                # ID уже проверен в _rows. Значения Connection и YAML не выводим.
+                issues[name].append(f"{flow.table.id}: {exc}")
+        if issues[name]:
             continue
         entries[name] = rows
         for flow, grant in zip(rows, grants):

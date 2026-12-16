@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
-import os
 from typing import TYPE_CHECKING, NamedTuple
 
 import psycopg2
@@ -51,34 +50,35 @@ def _open_pair(connect, rule):
 
 
 @contextmanager
-def transaction(*, readonly=True, connect=None, rule=None):
+def transaction(*, connect, rule, readonly=True):
     """Выдаёт курсор владельца и закрывает оба сеанса после выхода.
 
-    Без аргументов использует libpq. Для проекта требует правило политики
-    и фабрику свежих подключений по ID. Ошибки передаёт как DatabaseError,
-    различая занятость, подтверждённый откат и потерю ответа на COMMIT.
+    Требует правило политики и фабрику свежих подключений по ID.
+    DatabaseError различает занятость, подтверждённый откат и потерю
+    ответа на COMMIT.
     """
-    if (connect is None) != (rule is None):
+    if connect is None or rule is None:
         raise DatabaseError("Для проекта нужны фабрика подключений и правило доступа")
     conn = None
     try:
-        conn = psycopg2.connect("") if rule is None else _open_pair(connect, rule)
+        conn = _open_pair(connect, rule)
         conn.set_session(isolation_level="READ COMMITTED", readonly=readonly, autocommit=False)
         try:
             with conn.cursor() as cur:
-                if rule is not None:
-                    _verify(cur, rule, admin=True)
-                assume_owner(cur, project=rule is not None)
+                _verify(cur, rule, admin=True)
+                assume_owner(cur)
+                # Старое ядро с отключённой проверкой привязки нельзя
+                # регистрировать даже при совпадении объектов и подключений.
                 cur.execute("SELECT project_mode FROM etl.oracle_policy")
-                if cur.fetchall() != [(rule is not None,)]:
-                    raise DatabaseError("Режим установки ядра не соответствует операции")
+                if cur.fetchall() != [(True,)]:
+                    raise DatabaseError("Требуется проектная установка SQL-ядра")
                 yield cur
         except Exception as exc:
             try:
                 conn.rollback()
             except Exception:
                 raise Unknown("Нет подтверждения отката. Сверьте конфигурацию.") from None
-            if not readonly and rule is not None and not isinstance(exc, Busy):
+            if not readonly and not isinstance(exc, Busy):
                 reason = str(exc) if isinstance(exc, DatabaseError) else "Проверьте доступ, объекты и БД."
                 raise RolledBack(reason) from None
             raise
@@ -92,8 +92,6 @@ def transaction(*, readonly=True, connect=None, rule=None):
         code = exc.pgcode or "соединение"
         raise DatabaseError(f"PostgreSQL ({code}). Проверьте подключение, права и состояние БД.") from None
     except Exception:
-        if rule is None:
-            raise
         raise DatabaseError("Проверьте доступ и идентичность пары подключений.") from None
     finally:
         if conn is not None:
@@ -102,8 +100,8 @@ def transaction(*, readonly=True, connect=None, rule=None):
                 conn.close()
 
 
-def assume_owner(cur, *, project=False):
-    """Находит общего владельца объектов БД. Для CLI сверяет также ETL_OWNER."""
+def assume_owner(cur):
+    """Переходит в роль общего владельца объектов ядра или вызывает DatabaseError."""
     cur.execute("""
         SET LOCAL search_path = pg_catalog, pg_temp;
         SET LOCAL row_security = off;
@@ -120,8 +118,6 @@ def assume_owner(cur, *, project=False):
     owner = cur.fetchone()
     if not owner:
         raise DatabaseError("Не найден общий владелец etl, etl.load и etl.table_config")
-    if not project and owner[0] != os.getenv("ETL_OWNER", owner[0]):
-        raise DatabaseError("ETL_OWNER должен совпадать с владельцем etl, etl.load и etl.table_config")
     cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner[0])))
 
 
@@ -204,8 +200,7 @@ def _binding(cur, row, src, dst, grant):
     # validate_relations и oracle_sources уже проверили OID, oracle_fdw,
     # права и mapping владельца view либо invoker. Сверяем ту же зависимость
     # с разрешением конкретного проекта, не читая опции подключения.
-    if grant is not None:
-        from .access_policy import Binding, verify_catalog
+    from .access_policy import Binding, verify_catalog
 
     if row["direction"] == "pg2oracle":
         cur.execute("""
@@ -214,15 +209,8 @@ def _binding(cur, row, src, dst, grant):
         """, (row["target"],))
         routes = cur.fetchall()
         _require(len(routes) == 1, "target", "маршрут записи oracle_fdw", "нет привязки")
-        if grant is None:
-            expected = os.getenv("WRITE_SERVER")
-            if expected is not None:
-                _require(routes[0][0] == expected, "WRITE_SERVER", expected, routes[0][0])
-            return
         bindings = [Binding(dst.strings, *routes[0])]
         view = False
-    elif grant is None:
-        return
     else:
         cur.execute("""
             WITH deps AS (
@@ -248,8 +236,8 @@ def _binding(cur, row, src, dst, grant):
 
 def group_rule(tables, grants):
     """Возвращает единое правило группы или отклоняет смешение маршрутов."""
-    if grants is None:
-        return None
+    if not tables or not grants or any(grants.get(table.id) is None for table in tables):
+        raise DatabaseError("Требуется правило доступа для каждого потока")
     rule = grants[tables[0].id].rule
     for table in tables:
         grant = grants[table.id]
@@ -355,7 +343,7 @@ def _check_primary_key(cur, src, keys):
                             f"(SQLSTATE {exc.pgcode})") from None
 
 
-def ddl_columns(cur, table: TableConfig, *, grant=None) -> tuple[sql.Identifier, dict[str, str]]:
+def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict[str, str]]:
     """Возвращает имя локальной цели и типы источника в порядке будущей таблицы.
 
     Требует проверенный YAML и курсор transaction(). При ошибке привязки,
@@ -513,18 +501,20 @@ def _project(cur, table, ids, grant):
 
 
 def _group_error(group):
+    if sum(row["retention_col"] is not None for row, _ in group) > 1:
+        return "несколько владельцев retention"
     if len(group) > 1 and any(row["profile"] == "History-generation" for row, _ in group):
-        return "target — ожидается отдельная цель History-generation"
+        return "несовместимые настройки общей цели"
     rules = {(r["retention_col"], r["retention_interval"], r["retention_mode"])
              for r, _ in group if r["retention_col"] is not None or r["retention_interval"] is not None}
     if rules and (not all(profile for _, profile in group) or len(rules) != 1
                   or any(None in rule for rule in rules)):
-        return f"retention — ожидаются State-upsert и одно правило, получено {rules}"
+        return "несовместимые настройки общей цели"
     return None
 
 
-def check_objects(cur, tables: list[TableConfig], *, grants=None) -> tuple[dict[str, Project], dict[str, str]]:
-    """Сверяет выбранные записи load_config и соседей по OID без записи.
+def check_objects(cur, tables: list[TableConfig], *, grants) -> tuple[dict[str, Project], dict[str, str]]:
+    """Сверяет выбранные потоки и соседей по OID без записи.
 
     Возвращает проекты и ошибки по id. При любой ошибке набор применять нельзя.
     Используйте курсор transaction(). Сбой сеанса прерывает проверку целиком.
@@ -533,27 +523,12 @@ def check_objects(cur, tables: list[TableConfig], *, grants=None) -> tuple[dict[
     projects, errors = {}, {}
     groups = defaultdict(list)
     for table in tables:
-        context = f"{table.id} ({table.source} → {table.target})"
         cur.execute("SAVEPOINT etl_check")
         try:
-            grant = grants[table.id] if grants is not None else None
-            project, profile = _project(cur, table, ids, grant)
-        except (DatabaseError, psycopg2.Error) as exc:
+            project, profile = _project(cur, table, ids, grants[table.id])
+        except (DatabaseError, psycopg2.Error):
             cur.execute("ROLLBACK TO SAVEPOINT etl_check")
-            if grants is not None:
-                errors[table.id] = f"{table.id} — проверьте объекты, ключи, типы и права"
-                cur.execute("RELEASE SAVEPOINT etl_check")
-                continue
-            if isinstance(exc, DatabaseError):
-                reason = str(exc)
-            elif exc.pgcode == "P0001":
-                reason = exc.diag.message_primary
-            else:
-                reason = f"ожидаются допустимые поля PostgreSQL, получен SQLSTATE {exc.pgcode}"
-            errors[table.id] = (f"{context} — {reason}. key_cols={table.key_cols}, "
-                                f"load_cols={table.load_cols}, safety_lag={table.safety_lag}, "
-                                f"retention_col={table.retention_col}, "
-                                f"retention_interval={table.retention_interval}")
+            errors[table.id] = f"{table.id} — проверьте объекты, ключи, типы и права"
         else:
             projects[table.id] = project
             groups[project.row["target"]].append((project.row, profile))
@@ -562,17 +537,10 @@ def check_objects(cur, tables: list[TableConfig], *, grants=None) -> tuple[dict[
                 "AND c.target::oid = ANY(%s::oid[])", (ids, list(groups)))
     for row, profile in cur:
         groups[row["target"]].append((row, profile))
-    for oid, group in groups.items():
+    for group in groups.values():
         reason = _group_error(group)
-        if grants is not None:
-            if sum(row["retention_col"] is not None for row, _ in group) > 1:
-                reason = "несколько владельцев retention"
-            elif reason:
-                reason = "несовместимые настройки общей цели"
         if reason:
-            peers = [(r["id"], r["profile"]) for r, _ in group]
             for row, _ in group:
                 if row["id"] in projects:
-                    errors[row["id"]] = (f"{row['id']} — {reason}" if grants is not None
-                                         else f"{row['id']} (OID {oid}) — {reason}, потоки {peers}")
+                    errors[row["id"]] = f"{row['id']} — {reason}"
     return projects, errors

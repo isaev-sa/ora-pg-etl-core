@@ -5,11 +5,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 import logging
-import os
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .scripts.config import Integration
 
 
 @dataclass(frozen=True)
@@ -67,13 +62,12 @@ def _session(connect, verify_session):
         conn.set_session(isolation_level="READ COMMITTED", autocommit=False)
         cursor = conn.cursor()
         stack.callback(_close, cursor)
-        if verify_session is not None:
-            verify_session(cursor)
+        verify_session(cursor)
         yield conn, cursor
 
 
 def _warn(message, *, failure=None):
-    # В Р10 Airflow не показывает текст исходного исключения PostgreSQL.
+    # Airflow не показывает текст исходного исключения PostgreSQL.
     # Сообщаем отдельно о сбое самого журнала или признака сверки.
     if failure is not None:
         failure.add_note(message)
@@ -106,11 +100,12 @@ def _hold(guard, attempt, phase):
 
 
 def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
-             dag_run=None, verify_session=None, before_call=None) -> None:
+             verify_session, before_call, dag_run=None) -> None:
     """Выполняет один CALL, если для потока нет незавершённой сверки.
 
-    Если задан verify_session, передаёт ему курсор каждого сеанса до CALL,
-    включая отдельный журнал. При отказе закрывает сеанс без вызова процедуры.
+    Передаёт verify_session курсор каждого сеанса, включая отдельный журнал.
+    Перед загрузкой вызывает before_call для блокировки и сверки допуска.
+    При отказе закрывает сеанс без вызова процедуры.
     После подтверждённого отката передаёт исходную ошибку для повтора.
     Неопределённый исход и невозможность проверки требуют остановки.
     Неуспех журналируется после закрытия первого сеанса.
@@ -127,8 +122,7 @@ def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
     uncertain = None
     with session() as (conn, cursor):
         # Проверка допуска не относится к отдельному журналу ошибки.
-        if before_call is not None:
-            before_call(cursor)
+        before_call(cursor)
         attempt = Attempt(flow_id, datetime.now(timezone.utc), profile,
                           base_direction if direction is None else direction)
         # Таймаут и остановка задачи Airflow наследуют BaseException.
@@ -167,38 +161,3 @@ def run_load(connect, *, guard, flow_id: str, profile: str, base_direction: str,
     if uncertain:
         raise UncertainLoad(attempt, uncertain) from failure
     raise failure
-
-
-def execute_load(*, flow_id, profile, base_direction, postgres_conn_id, dag_run, ti=None):
-    """Берёт запуск и попытку из контекста PythonOperator. При остановке запрещает retry."""
-    from airflow.exceptions import AirflowFailException
-    from airflow.providers.postgres.hooks.postgres import PostgresHook
-
-    from .etl_reconcile import Guard
-
-    guard = Guard(os.environ["ETL_ENV"], flow_id, getattr(dag_run, "run_id", None) or "direct",
-                  ti.try_number if ti is not None else 1)
-    hook = PostgresHook(postgres_conn_id=postgres_conn_id)
-    try:
-        run_load(hook.get_conn, guard=guard, flow_id=flow_id, profile=profile,
-                 base_direction=base_direction, dag_run=dag_run)
-    except LoadStopped as exc:
-        raise AirflowFailException(str(exc)) from exc
-
-
-def load_task(flow: "Integration", *, task_id: str = "load"):
-    """Создаёт PythonOperator в текущем DAG по проверенной записи load_config."""
-    from airflow.operators.python import PythonOperator
-
-    return PythonOperator(
-        task_id=task_id,
-        python_callable=execute_load,
-        op_kwargs={
-            "flow_id": flow.table.id,
-            "profile": flow.table.profile,
-            "base_direction": flow.table.direction,
-            "postgres_conn_id": flow.planning.postgres_conn_id,
-        },
-        retries=2,
-        do_xcom_push=False,
-    )

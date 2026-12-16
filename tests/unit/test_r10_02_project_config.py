@@ -1,6 +1,6 @@
-"""Проекты Р10 на исходных YAML и на изолированных испорченных копиях."""
+"""Контракт проектных YAML и диагностика ошибок без Airflow и БД."""
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
@@ -9,8 +9,7 @@ import unittest
 
 import yaml
 
-from etl.airflow_dags.ora_pg_etl.core.scripts.config import ConfigError, load_config
-from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, load_project, name_conflicts
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import ConfigError, SERVICE_DAGS, load_project, name_conflicts
 if __package__:
     from .test_profiles import BASE, MATRIX
 else:
@@ -18,9 +17,8 @@ else:
 
 
 ROOT = Path(__file__).resolve().parents[2]
-EXAMPLES = ROOT / "tests/fixtures/r10/02"
 DB = {"conn_id": "runner", "admin_conn_id": "admin"}
-ROW = BASE | {"id": "crm__demo", "postgres": "dwh", "enabled": False}
+ROW = BASE | {"enabled": False}
 ENV = {"postgres": {"dwh": DB}, "integrations": []}
 
 
@@ -40,64 +38,6 @@ class Examples(unittest.TestCase):
             self.assertEqual(flow.table.load_mode, "incremental")
             self.assertEqual(flow.admin_conn_id, "pg_crm_dev_admin")
 
-    def test_original_sections(self):
-        document = (ROOT / "docs/airflow-dags.md").read_text(encoding="utf-8")
-        projects = {}
-        for project in ("crm", "billing"):
-            path = EXAMPLES / "original" / project / "etl/config"
-            files = sorted(path.rglob("*.yaml"))
-            self.assertEqual(len(files), 4)
-            for file in files:
-                self.assertIn("```yaml\n" + file.read_text(encoding="utf-8") + "```", document)
-            for env in ENVIRONMENTS:
-                projects[project, env] = load_project(project, env, path)
-        self.assertEqual(len(projects), 6)
-        flows = [f for rows in projects.values() for f in rows]
-        self.assertEqual(len(flows), 9)
-        self.assertEqual(name_conflicts(flows), {})
-        self.assertEqual([(f.env, f.table.id) for f in flows if not f.table.enabled],
-                         [("DEV", "billing__payments")])
-        for env, schedule, interval, batch in (("DEV", "0 9 * * *", "3 days", 1000),
-                                                ("STAGE", "0 */3 * * *", "7 days", 10000),
-                                                ("PROD", "*/15 * * * *", "365 days", 50000)):
-            crm, = projects["crm", env]
-            billing, payments = projects["billing", env]
-            self.assertEqual((crm.planning.schedule, crm.table.retention_interval, crm.table.retention_batch),
-                             (schedule, interval, batch))
-            for entry in crm, billing:
-                self.assertEqual(entry.env, env)
-                self.assertEqual(entry.table.id, entry.project + "__clients")
-                self.assertEqual(entry.dag_id, entry.project + "_load_clients")
-                self.assertEqual(entry.dag_filename, f"dag_{entry.dag_id}.py")
-                self.assertEqual(entry.retention_task_id, "clean_" + entry.table.id)
-                self.assertEqual(entry.postgres, "dwh")
-                self.assertEqual(entry.planning.postgres_conn_id, f"pg_{entry.project}_{env.lower()}")
-                self.assertEqual(entry.admin_conn_id, entry.planning.postgres_conn_id + "_admin")
-                self.assertTrue(asdict(entry.table).keys().isdisjoint(
-                    {"postgres", "admin_conn_id", "project", "env", "dag_id", *asdict(entry.planning)}))
-            self.assertEqual(payments.postgres, "analytics")
-        prod = projects["billing", "PROD"][1]
-        self.assertEqual(prod.planning.schedule, "*/5 * * * *")
-        self.assertEqual(prod.planning.postgres_conn_id, "pg_analytics_prod")
-        self.assertEqual(prod.admin_conn_id, "pg_analytics_prod_admin")
-
-    def test_shared(self):
-        for env in ENVIRONMENTS:
-            for project, short, name in (("crm", "export_results", "results"),
-                                         ("billing", "export_balances", "balances")):
-                base = EXAMPLES / "original" / project / "etl/config"
-                shared = EXAMPLES / "shared" / project / "etl/config"
-                rows = load_project(project, env, shared)
-                self.assertEqual(rows[:-1], load_project(project, env, base))
-                out = rows[-1]
-                self.assertEqual(out.table.id, f"{project}__{short}")
-                self.assertEqual(out.table.direction, "pg2oracle")
-                self.assertTrue(out.table.enabled)
-                self.assertEqual((out.table.source, out.table.target),
-                                 (f"{project}.{name}", f"oracle_{project}.{name}"))
-                self.assertEqual(out.postgres, "dwh")
-                self.assertEqual(out.planning.postgres_conn_id, rows[0].planning.postgres_conn_id)
-
     def test_autonomous(self):
         script = """
 import sys
@@ -108,7 +48,7 @@ sys.addaudithook(audit)
 for module in ("airflow", "psycopg", "psycopg2", "pglast"):
     sys.modules[module] = None
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import load_project
-load_project("billing", "PROD", "tests/fixtures/r10/02/shared/billing/etl/config")
+load_project("billing", "PROD", "etl/airflow_dags/billing/etl/config")
 """
         subprocess.run([sys.executable, "-c", script], check=True, cwd=ROOT, timeout=15)
 
@@ -202,8 +142,6 @@ class Project(unittest.TestCase):
         self.reject("integrations.base.yaml", "postgres", ROW["id"])
         self.write(rows=[ROW | {"postgres_conn_id": "lab"}])
         self.reject("postgres_conn_id")
-        with self.assertRaises(ConfigError):
-            load_config("dev", config_dir=self.directory)
 
     def test_invalid_structure_and_ids(self):
         for override, field in (([], "словарь"), ({"postgres": {}}, "integrations"),
@@ -285,12 +223,11 @@ class Project(unittest.TestCase):
         short = "new__orders_load_all-v2.1"
         directory = self.write(project, [ROW | {"id": f"{project}__{short}"}])
         item, = load_project(project, "DEV", directory)
-        self.assertEqual(item.dag_filename, f"dag_{project}_load_{short}.py")
+        self.assertEqual(item.dag_id, f"{project}_load_{short}")
         longest = "crm__" + "x" * 237
         self.write(rows=[ROW | {"id": longest}])
         item, = self.read()
         self.assertEqual(len("DAG:" + item.dag_id), 250)
-        self.assertLessEqual(len(item.dag_filename.encode()), 255)
         self.assertLessEqual(len(item.retention_task_id), 250)
         self.write(rows=[ROW | {"id": longest + "x"}])
         self.reject("DAG:", "250")

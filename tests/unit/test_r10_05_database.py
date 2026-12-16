@@ -7,10 +7,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import PolicyError, load_policy
-from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import load_project
+from etl.airflow_dags.ora_pg_etl.core.scripts.apply_config import apply
+from etl.airflow_dags.ora_pg_etl.core.scripts.config_db import DatabaseError, transaction
+from etl.airflow_dags.ora_pg_etl.core.scripts.generate_ddl import generate_ddl
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import grant_for, load_project
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import read_session, run_groups
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +27,38 @@ CRM, RESULTS, BILLING, PAYMENTS, BALANCES = FLOWS
 class TestGroups(unittest.TestCase):
     def setUp(self):
         self.connect = Mock(side_effect=RuntimeError("hidden-credentials"))
+
+    def test_no_implicit_connection_or_unapproved_registration(self):
+        from etl.airflow_dags.ora_pg_etl.core.scripts.check_db import check_registered
+
+        grant = grant_for(POLICY, CRM)
+        with patch("psycopg2.connect") as direct:
+            for connect, rule in ((None, grant.rule), (self.connect, None), (None, None)):
+                with self.assertRaises(DatabaseError), transaction(connect=connect, rule=rule):
+                    self.fail("Открыт сеанс без явного маршрута")
+            for grants in (None, {}, {CRM.table.id: grant_for(POLICY, PAYMENTS)}):
+                with self.assertRaises(DatabaseError):
+                    apply([CRM.table], dry_run=False, connect=self.connect, grants=grants)
+                with self.assertRaises(DatabaseError):
+                    check_registered([CRM.table], connect=self.connect, grants=grants)
+                with self.assertRaises(DatabaseError):
+                    generate_ddl(CRM.table, connect=self.connect, grant=(grants or {}).get(CRM.table.id))
+            direct.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_reject_unmigrated_installation(self):
+        from etl.airflow_dags.ora_pg_etl.core.scripts import config_db
+
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        with (patch.object(config_db, "_open_pair", return_value=connection),
+              patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner")):
+            for rows in ([], [(False,)], [(None,)]):
+                cursor.fetchall.return_value = rows
+                with (self.assertRaisesRegex(DatabaseError, "проектная установка"),
+                      transaction(connect=self.connect, rule=grant_for(POLICY, CRM).rule)):
+                    self.fail("Разрешена регистрация без обязательной привязки")
+            connection.commit.assert_not_called()
 
     def test_scope_before_connect(self):
         for operation, scope in (

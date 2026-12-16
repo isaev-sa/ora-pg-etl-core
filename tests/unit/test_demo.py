@@ -1,36 +1,62 @@
-"""Контракт демонстрационного YAML для последующей оркестрации."""
+"""Демонстрационные проекты и привязки сред в рабочем дереве DAG."""
 
+from dataclasses import asdict
+from pathlib import Path
 import unittest
 
-from etl.airflow_dags.ora_pg_etl.core.scripts.config import load_config
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import (
+    ENVIRONMENTS, name_conflicts, projects, read_policy,
+)
+
+
+DAGS = Path(__file__).resolve().parents[2] / "etl/airflow_dags"
 
 
 class Demo(unittest.TestCase):
-    def test_dev(self):
-        base = {f.table.id: f for f in load_config()}
-        dev = {f.table.id: f for f in load_config("dev")}
-        self.assertEqual(base.keys(), dev.keys())
-        self.assertTrue(all(not f.table.enabled for f in base.values()))
-        self.assertEqual({f.planning.postgres_conn_id for f in dev.values()}, {"lab"})
-        enabled = {k: (v.planning.schedule, v.planning.timezone)
-                   for k, v in dev.items() if v.table.enabled}
-        self.assertEqual(enabled, {"in": ("*/15 * * * *", "Europe/Moscow"),
-                                   "out": ("5 * * * *", "UTC")})
-        self.assertNotEqual(base["in"].planning, dev["in"].planning)
-        self.assertNotEqual(dev["in"].table.target, dev["out"].table.target)
-        self.assertIsNone(dev["in"].table.load_cols)
-        self.assertEqual(dev["out"].table.load_cols, ("label", "id"))
+    def setUp(self):
+        policy = read_policy(DAGS)
+        self.rows = {}
+        for env in ENVIRONMENTS:
+            for project in projects(DAGS, env, policy):
+                self.assertFalse(project.errors, project.errors)
+                self.rows[project.project, env] = {f.table.id: f for f in project.flows}
 
-    def test_profiles(self):
-        tables = {f.table.id: f.table for f in load_config("dev")}
-        for prefix, direction in (("in", "oracle2pg"), ("out", "pg2oracle")):
-            profiles = {"": "State-replace", "_full": "State-full",
-                        "_state": "State-incremental", "_event": "Event-append"}
-            if prefix == "in":
-                profiles.update(_history_diff="History-diff", _history_generation="History-generation",
-                                _retention="State-incremental", _retention_full="State-full")
-            self.assertEqual({t.id: t.profile for t in tables.values() if t.direction == direction},
-                             {prefix + suffix: profile for suffix, profile in profiles.items()})
-        target = tables["in_history_generation"].target
-        self.assertEqual(sum(t.target == target for t in tables.values()), 1)
-        self.assertEqual(tables["in_retention"].target, tables["in_retention_full"].target)
+    def test_connections_and_schedules(self):
+        self.assertEqual(len(self.rows), 6)
+        flows = [f for rows in self.rows.values() for f in rows.values()]
+        self.assertEqual(len(flows), 18)
+        self.assertEqual(name_conflicts(flows), {})
+        for entry in flows:
+            self.assertTrue(entry.table.enabled)
+            self.assertTrue(asdict(entry.table).keys().isdisjoint(
+                {"postgres", "admin_conn_id", "project", "env", "dag_id", *asdict(entry.planning)}))
+            self.assertEqual(entry.retention_task_id, "clean_" + entry.table.id)
+            analytics = entry.table.id == "billing__payments"
+            connection = "analytics" if analytics else entry.project
+            self.assertEqual(entry.postgres, "analytics" if analytics else "dwh")
+            self.assertEqual(entry.planning.postgres_conn_id, f"pg_{connection}_{entry.env.lower()}")
+            self.assertEqual(entry.admin_conn_id, entry.planning.postgres_conn_id + "_admin")
+        for env, schedule, interval, batch in (("DEV", "0 9 * * *", "3 days", 1000),
+                                                ("STAGE", "0 */3 * * *", "7 days", 10000),
+                                                ("PROD", "*/15 * * * *", "365 days", 50000)):
+            crm = self.rows["crm", env]["crm__clients"]
+            self.assertEqual((crm.planning.schedule, crm.table.retention_interval, crm.table.retention_batch),
+                             (schedule, interval, batch))
+        self.assertEqual(self.rows["billing", "PROD"]["billing__payments"].planning.schedule, "*/5 * * * *")
+
+    def test_both_directions(self):
+        for (project, env), rows in self.rows.items():
+            with self.subTest(project=project, env=env):
+                outgoing = "results" if project == "crm" else "balances"
+                other = "products" if project == "crm" else "payments"
+                self.assertEqual({f.dag_id for f in rows.values()},
+                                 {f"{project}_load_{short}" for short in ("clients", other, f"export_{outgoing}")})
+                self.assertEqual([f.table.id for f in rows.values() if f.table.direction == "pg2oracle"],
+                                 [f"{project}__export_{outgoing}"])
+                out = rows[f"{project}__export_{outgoing}"].table
+                self.assertEqual((out.source, out.target),
+                                 (f"{project}.{outgoing}", f"oracle_{project}.{outgoing}"))
+                for short in ("clients", other):
+                    entry = rows[f"{project}__{short}"].table
+                    self.assertEqual(entry.direction, "oracle2pg")
+                    self.assertEqual(entry.target, f"{project}.{short}")

@@ -2,21 +2,19 @@
 
 from datetime import datetime, timezone
 from itertools import product
-import os
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, call, patch
 
-from etl.airflow_dags.ora_pg_etl.core.etl_load import LoadStopped, UncertainLoad, execute_load, load_task, run_load
+from etl.airflow_dags.ora_pg_etl.core import factory
+from etl.airflow_dags.ora_pg_etl.core.etl_load import LoadStopped, UncertainLoad, run_load
 from etl.airflow_dags.ora_pg_etl.core.etl_reconcile import variable_key
-from etl.airflow_dags.ora_pg_etl.core.scripts.config import load_config
 
 
 LOAD = "CALL etl.load(%s, %s, %s, %s)"
 LOG = "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)"
 SESSION = dict(isolation_level="READ COMMITTED", autocommit=False)
-FLOW = dict(flow_id="test", profile="State-replace", base_direction="oracle2pg")
 
 
 def manual(**conf):
@@ -26,6 +24,8 @@ def manual(**conf):
 class Load(unittest.TestCase):
     def setUp(self):
         self.trace = Mock()
+        self.flow = dict(flow_id="test", profile="State-replace", base_direction="oracle2pg",
+                         verify_session=self.trace.verify, before_call=self.trace.admit)
         self.guard = self.trace.guard
         self.guard.pending.return_value = False
         self.first, self.second = self.trace.first, self.trace.second
@@ -36,11 +36,12 @@ class Load(unittest.TestCase):
         self.error = RuntimeError("Ошибка 'вставки'\nконтекст ")
 
     def test_success_exact_order(self):
-        result = run_load(self.connect, guard=self.guard, **FLOW, dag_run=manual(
+        result = run_load(self.connect, guard=self.guard, **self.flow, dag_run=manual(
             load_mode="full", delete_check="none", direction="pg2oracle"))
         self.assertIsNone(result)
         self.assertEqual(self.trace.mock_calls, [
             call.guard.pending(), call.connect(), call.first.set_session(**SESSION), call.first.cursor(),
+            call.verify(self.cursor), call.admit(self.cursor),
             call.first.cursor().execute(LOAD, ("test", "full", "none", "pg2oracle")),
             call.guard.hold(ANY, "COMMIT"), call.first.commit(), call.guard.release(),
             call.first.cursor().close(), call.first.close(),
@@ -53,7 +54,7 @@ class Load(unittest.TestCase):
                     SimpleNamespace(run_type="backfill", conf={"delete_check": "by_hash"})):
             with self.subTest(run=run):
                 connect = Mock()
-                run_load(connect, guard=self.guard, **FLOW, dag_run=run)
+                run_load(connect, guard=self.guard, **self.flow, dag_run=run)
                 connect.return_value.cursor.return_value.execute.assert_called_once_with(
                     LOAD, ("test", None, None, None))
 
@@ -61,22 +62,24 @@ class Load(unittest.TestCase):
         for key in ("load_mode", "delete_check", "direction"):
             for value in (False, 0, 1.5, [], {}):
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(TypeError, key):
-                    run_load(self.connect, guard=self.guard, **FLOW, dag_run=manual(**{key: value}))
+                    run_load(self.connect, guard=self.guard, **self.flow, dag_run=manual(**{key: value}))
         with self.assertRaises(TypeError):
-            run_load(self.connect, guard=self.guard, **FLOW, dag_run=SimpleNamespace(run_type="manual", conf=[]))
+            run_load(self.connect, guard=self.guard, **self.flow, dag_run=SimpleNamespace(run_type="manual", conf=[]))
         self.connect.assert_not_called()
 
     def test_rollback_then_separate_log(self):
         self.cursor.execute.side_effect = self.error
         start = datetime.now(timezone.utc)
         with self.assertRaises(RuntimeError) as raised:
-            run_load(self.connect, guard=self.guard, **FLOW, dag_run=manual(load_mode="x' %s", direction=""))
+            run_load(self.connect, guard=self.guard, **self.flow, dag_run=manual(load_mode="x' %s", direction=""))
         self.assertIs(raised.exception, self.error)
         self.assertEqual(self.trace.mock_calls, [
             call.guard.pending(), call.connect(), call.first.set_session(**SESSION), call.first.cursor(),
+            call.verify(self.cursor), call.admit(self.cursor),
             call.first.cursor().execute(LOAD, ("test", "x' %s", None, "")),
             call.first.rollback(), call.first.cursor().close(), call.first.close(),
             call.connect(), call.second.set_session(**SESSION), call.second.cursor(),
+            call.verify(self.log),
             call.second.cursor().execute(LOG, ("test", ANY, "error", str(self.error), "", "State-replace")),
             call.second.commit(), call.second.cursor().close(), call.second.close(),
         ])
@@ -92,7 +95,7 @@ class Load(unittest.TestCase):
                 failing = connect if method == "connect" else getattr(conn, method)
                 failing.side_effect = self.error
                 with self.assertRaises(RuntimeError) as raised:
-                    run_load(connect, guard=self.guard, **FLOW)
+                    run_load(connect, guard=self.guard, **self.flow)
                 self.assertIs(raised.exception, self.error)
                 connect.assert_called_once_with()
                 conn.rollback.assert_not_called()
@@ -103,7 +106,7 @@ class Load(unittest.TestCase):
         interruption = KeyboardInterrupt()
         self.cursor.execute.side_effect = interruption
         with self.assertRaises(KeyboardInterrupt) as raised:
-            run_load(self.connect, guard=self.guard, **FLOW)
+            run_load(self.connect, guard=self.guard, **self.flow)
         self.assertIs(raised.exception, interruption)
         self.first.rollback.assert_called_once_with()
         self.log.execute.assert_called_once_with(
@@ -123,7 +126,7 @@ class Load(unittest.TestCase):
                 if method == "commit":
                     second.commit.side_effect = error
                 with self.assertRaises(RuntimeError) as raised:
-                    run_load(connect, guard=self.guard, **FLOW)
+                    run_load(connect, guard=self.guard, **self.flow)
                 self.assertIs(raised.exception, original)
                 self.assertIn(error_type.__name__, original.__notes__[0])
                 self.assertNotIn(str(error), original.__notes__[0])
@@ -137,7 +140,7 @@ class Load(unittest.TestCase):
         self.cursor.execute.side_effect = self.error
         self.first.rollback.side_effect = OSError("rollback")
         with self.assertRaises(UncertainLoad) as raised:
-            run_load(self.connect, guard=self.guard, **FLOW, dag_run=manual(direction="pg2oracle"))
+            run_load(self.connect, guard=self.guard, **self.flow, dag_run=manual(direction="pg2oracle"))
         error = raised.exception
         self.assertEqual(error.phase, "ROLLBACK")
         self.assertEqual(error.attempt.direction, "pg2oracle")
@@ -155,14 +158,14 @@ class Load(unittest.TestCase):
             with self.subTest(result=result):
                 self.guard.pending.side_effect = [result]
                 with self.assertRaises(LoadStopped):
-                    run_load(self.connect, guard=self.guard, **FLOW)
+                    run_load(self.connect, guard=self.guard, **self.flow)
         self.connect.assert_not_called()
         self.guard.release.assert_not_called()
 
     def test_hold_failure_rolls_back(self):
         self.guard.hold.side_effect = OSError("private")
         with self.assertRaisesRegex(RuntimeError, "Сохранение признака") as raised:
-            run_load(self.connect, guard=self.guard, **FLOW)
+            run_load(self.connect, guard=self.guard, **self.flow)
         self.assertNotIn("private", str(raised.exception))
         self.first.commit.assert_not_called()
         self.first.rollback.assert_called_once_with()
@@ -175,7 +178,7 @@ class Load(unittest.TestCase):
         self.guard.hold.side_effect = OSError("private")
         self.first.rollback.side_effect = OSError("rollback")
         with self.assertRaises(UncertainLoad) as raised:
-            run_load(self.connect, guard=self.guard, **FLOW)
+            run_load(self.connect, guard=self.guard, **self.flow)
         self.first.commit.assert_not_called()
         self.assertIn("Сохранение признака", raised.exception.__cause__.__notes__[0])
         self.guard.release.assert_not_called()
@@ -184,15 +187,17 @@ class Load(unittest.TestCase):
     def test_unknown_exact_order(self):
         self.first.commit.side_effect = self.error
         with self.assertRaises(UncertainLoad) as raised:
-            run_load(self.connect, guard=self.guard, **FLOW, dag_run=manual(direction="pg2oracle"))
+            run_load(self.connect, guard=self.guard, **self.flow, dag_run=manual(direction="pg2oracle"))
         self.assertIs(raised.exception.__cause__, self.error)
         start = raised.exception.attempt.started_at
         self.assertEqual(self.trace.mock_calls, [
             call.guard.pending(), call.connect(), call.first.set_session(**SESSION), call.first.cursor(),
+            call.verify(self.cursor), call.admit(self.cursor),
             call.first.cursor().execute(LOAD, ("test", None, None, "pg2oracle")),
             call.guard.hold(start, "COMMIT"), call.first.commit(),
             call.first.cursor().close(), call.first.close(),
             call.connect(), call.second.set_session(**SESSION), call.second.cursor(),
+            call.verify(self.log),
             call.second.cursor().execute(LOG, ("test", start, "unknown", str(self.error),
                                                "pg2oracle", "State-replace")),
             call.second.commit(), call.second.cursor().close(), call.second.close(),
@@ -209,12 +214,12 @@ class Load(unittest.TestCase):
                 connect = Mock(side_effect=[first, second])
                 if call_error:
                     with self.assertRaises(RuntimeError) as raised:
-                        run_load(connect, guard=self.guard, **FLOW)
+                        run_load(connect, guard=self.guard, **self.flow)
                     self.assertIs(raised.exception, call_error)
                     second.commit.assert_called_once_with()
                     second.close.assert_called_once_with()
                 else:
-                    run_load(connect, guard=self.guard, **FLOW)
+                    run_load(connect, guard=self.guard, **self.flow)
                     first.commit.assert_called_once_with()
                     connect.assert_called_once_with()
                 first.close.assert_called_once_with()
@@ -226,39 +231,32 @@ class FailWithoutRetry(Exception):
 
 class Operator(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, ETL_ENV="dev"))
-        self.factory = self.enterContext(patch("etl.airflow_dags.ora_pg_etl.core.etl_reconcile.Guard"))
-        self.guard = self.factory.return_value
+        self.check = self.enterContext(patch.object(factory.runtime, "check_load"))
+        self.enterContext(patch.object(factory.runtime, "verify_runner"))
+        self.enterContext(patch.object(factory.runtime, "lock_runner"))
+        self.guard_cls = self.enterContext(patch.object(factory, "Guard"))
+        self.guard = self.guard_cls.return_value
         self.guard.pending.return_value = False
         self.hook = Mock()
         self.connect = self.hook.return_value.get_conn
         self.conn = self.connect.return_value
         modules = {
-            "airflow.operators.python": SimpleNamespace(PythonOperator=dict),
             "airflow.providers.postgres.hooks.postgres": SimpleNamespace(PostgresHook=self.hook),
             "airflow.exceptions": SimpleNamespace(AirflowFailException=FailWithoutRetry),
         }
         self.enterContext(patch.dict(sys.modules, modules))
 
-    def test_only_three_manual_fields(self):
-        flow = next(f for f in load_config("dev") if f.table.id == "out")
-        task = load_task(flow)
-        self.hook.assert_not_called()
-        self.factory.assert_not_called()
-        self.assertEqual(task["retries"], 2)
-        self.assertFalse(task["do_xcom_push"])
-        run = manual(id="in", flow_id="in", profile="Event-append", base_direction="oracle2pg",
-                     postgres_conn_id="other", source="x", target="y", delete_check="generation")
-        self.conn.cursor.return_value.execute.side_effect = ValueError("rejected")
-        log = Mock()
-        self.connect.side_effect = [self.conn, log]
-        with self.assertRaises(ValueError):
-            task["python_callable"](**task["op_kwargs"], dag_run=run)
-        self.hook.assert_called_once_with(postgres_conn_id="lab")
-        self.conn.cursor.return_value.execute.assert_called_once_with(
-            LOAD, ("out", None, "generation", None))
-        log.cursor.return_value.execute.assert_called_once_with(
-            LOG, ("out", ANY, "error", "rejected", "pg2oracle", "State-replace"))
+    def execute(self, *, kind="manual", number=1, direction="oracle2pg", profile="State-replace"):
+        ti = SimpleNamespace(task_id="load", dag_id="crm_load_test", run_id="run", try_number=number)
+        table = SimpleNamespace(id="crm__test", direction=direction, profile=profile,
+                                load_mode="incremental" if profile in ("State-incremental", "Event-append")
+                                else "full", delete_check_mode="none")
+        self.check.return_value = SimpleNamespace(
+            flow=SimpleNamespace(env="DEV", dag_id=ti.dag_id, table=table),
+            dag_run=SimpleNamespace(run_type=kind, run_id=ti.run_id, conf={}),
+            grant=SimpleNamespace(direction=direction, rule=SimpleNamespace(conn_id="pg_crm_dev")),
+        )
+        factory._execute_load(project="crm", flow_id=table.id, config_dir="crm/etl/config", ti=ti)
 
     def test_key_covers_environment_and_full_id(self):
         key = variable_key("dev", "a" * 241)
@@ -273,10 +271,8 @@ class Operator(unittest.TestCase):
         for kind in ("scheduled", "manual"):
             for number in (1, 2):
                 with self.subTest(kind=kind, number=number), self.assertRaises(FailWithoutRetry):
-                    run = SimpleNamespace(run_type=kind, run_id="run", conf={"force": True})
-                    execute_load(**FLOW, dag_run=run, ti=SimpleNamespace(try_number=number),
-                                 postgres_conn_id="lab")
-                self.factory.assert_called_with("dev", "test", "run", number)
+                    self.execute(kind=kind, number=number)
+                self.guard_cls.assert_called_with("DEV", "crm__test", "run", number)
         self.connect.assert_not_called()
         self.guard.release.assert_not_called()
 
@@ -287,20 +283,18 @@ class Operator(unittest.TestCase):
                 first.commit.side_effect = ConnectionError("lost response")
                 self.connect.side_effect = [first, second]
                 self.guard.pending.side_effect = [False, True]
-                args = dict(flow_id="out", profile=profile, base_direction="pg2oracle",
-                            postgres_conn_id="lab", dag_run=manual())
                 with self.assertRaisesRegex(FailWithoutRetry, "COMMIT"):
-                    execute_load(**args)
+                    self.execute(direction="pg2oracle", profile=profile)
                 second.cursor.return_value.execute.assert_called_once_with(
-                    LOG, ("out", ANY, "unknown", "lost response", "pg2oracle", profile))
+                    LOG, ("crm__test", ANY, "unknown", "lost response", "pg2oracle", profile))
                 with self.assertRaisesRegex(FailWithoutRetry, "предыдущей попытки"):
-                    execute_load(**args)
+                    self.execute(direction="pg2oracle", profile=profile)
                 self.guard.release.assert_not_called()
 
     def test_release_failure_after_success(self):
         self.guard.release.side_effect = BaseException("timeout")
         with self.assertRaisesRegex(FailWithoutRetry, "COMMIT подтверждён"):
-            execute_load(**FLOW, postgres_conn_id="lab", dag_run=manual())
+            self.execute()
         self.connect.assert_called_once_with()
         self.conn.commit.assert_called_once_with()
         self.conn.rollback.assert_not_called()
@@ -318,8 +312,8 @@ class Operator(unittest.TestCase):
                 if step == "commit":
                     second.commit.side_effect = error
                 with self.assertRaises(FailWithoutRetry) as raised:
-                    execute_load(**FLOW, postgres_conn_id="lab", dag_run=manual())
-                self.assertIs(raised.exception.__cause__.__cause__, cause)
+                    self.execute()
+                self.assertNotIn(str(cause), str(raised.exception))
                 self.assertIn("unknown в etl.run_log не подтверждена", cause.__notes__[0])
                 self.assertNotIn("private", cause.__notes__[0])
                 self.guard.release.assert_not_called()
@@ -334,8 +328,8 @@ class Operator(unittest.TestCase):
                 second = Mock()
                 self.connect.side_effect = [self.conn, second]
                 with self.assertRaises(FailWithoutRetry) as raised:
-                    execute_load(**FLOW, postgres_conn_id="custom", dag_run=manual())
-                self.hook.assert_called_once_with(postgres_conn_id="custom")
+                    self.execute()
+                self.assertEqual(self.hook.call_args_list, [call(postgres_conn_id="pg_crm_dev")] * 2)
                 self.assertEqual(self.connect.call_count, 2)
                 second.commit.assert_called_once_with()
                 self.guard.release.assert_not_called()
@@ -343,11 +337,11 @@ class Operator(unittest.TestCase):
                 self.conn.rollback.assert_not_called()
                 self.conn.cursor.return_value.close.assert_called_once_with()
                 self.conn.close.assert_called_once_with()
-                error = raised.exception.__cause__
-                self.assertIsInstance(error, UncertainLoad)
-                self.assertIs(error.__cause__, cause)
-                self.assertEqual(error.phase, "COMMIT")
-                self.assertEqual(error.attempt.direction, "oracle2pg")
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertTrue(raised.exception.__suppress_context__)
+                self.assertIn("COMMIT", str(raised.exception))
+                second.cursor.return_value.execute.assert_called_once_with(
+                    LOG, ("crm__test", ANY, "unknown", str(cause), "oracle2pg", "State-replace"))
 
     def test_interrupted_close_does_not_enable_retry(self):
         for phase in ("success", "COMMIT", "ROLLBACK"):
@@ -359,7 +353,7 @@ class Operator(unittest.TestCase):
                 cursor.close.side_effect = BaseException("timeout")
                 conn.close.side_effect = BaseException("timeout")
                 if phase == "success":
-                    execute_load(**FLOW, postgres_conn_id="lab", dag_run=manual())
+                    self.execute()
                     conn.commit.assert_called_once_with()
                 else:
                     if phase == "COMMIT":
@@ -368,8 +362,8 @@ class Operator(unittest.TestCase):
                         cursor.execute.side_effect = RuntimeError()
                         conn.rollback.side_effect = OSError()
                     with self.assertRaises(FailWithoutRetry) as raised:
-                        execute_load(**FLOW, postgres_conn_id="lab", dag_run=manual())
-                    self.assertEqual(raised.exception.__cause__.phase, phase)
+                        self.execute()
+                    self.assertIn(phase, str(raised.exception))
                 cursor.close.assert_called_once_with()
                 conn.close.assert_called_once_with()
                 self.assertEqual(self.connect.call_count, 1 if phase == "success" else 2)

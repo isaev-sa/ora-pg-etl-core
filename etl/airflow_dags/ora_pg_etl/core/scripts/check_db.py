@@ -6,18 +6,11 @@ from dataclasses import asdict
 import psycopg2
 from psycopg2.extras import Json
 
-if __package__:
-    from .config_db import (
-        DatabaseError, Project, binding_matches, check_objects, differences,
-        group_rule, registered, transaction,
-    )
-    from .pushdown import Source, Unconfirmed, verify_pushdown
-else:
-    from config_db import (
-        DatabaseError, Project, binding_matches, check_objects, differences,
-        group_rule, registered, transaction,
-    )
-    from pushdown import Source, Unconfirmed, verify_pushdown
+from .config_db import (
+    Project, binding_matches, check_objects, differences,
+    group_rule, registered, transaction,
+)
+from .pushdown import Source, Unconfirmed, verify_pushdown
 
 
 def _source(cur, oid):
@@ -116,7 +109,7 @@ def _compare(cur, table, actual, project, errors):
         errors.append(f"etl.table_config.{field} — ожидается {expected}, получено {_display(found)}")
 
 
-def check_registered(tables, *, connect=None, grants=None):
+def check_registered(tables, *, connect, grants):
     """Возвращает ошибки по выбранным id в READ ONLY, включая отключённые.
 
     Ошибка подключения или общей сверки вызывает DatabaseError. Отказ SQL
@@ -134,8 +127,7 @@ def check_registered(tables, *, connect=None, grants=None):
             if table.id in failures:
                 errors.append("объекты — " + failures[table.id])
             _compare(cur, table, actual.get(table.id), project, errors)
-            if grants is not None and project and not binding_matches(
-                    cur, grants[table.id], project.row["target"]):
+            if project and not binding_matches(cur, grants[table.id], project.row["target"]):
                 errors.append("подтверждение маршрута Oracle отсутствует или отличается")
             if project and table.direction == "oracle2pg":
                 with _isolate(cur, errors, "pushdown — ожидаются источник и условия в Oracle query"):

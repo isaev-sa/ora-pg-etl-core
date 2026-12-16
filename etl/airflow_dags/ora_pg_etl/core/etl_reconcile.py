@@ -73,15 +73,3 @@ class Guard:
     def release(self) -> None:
         """После успеха снимает только свой признак. При сбое передаёт исключение."""
         marker(self.env, self.flow_id, release_attempt=self.attempt_id)
-
-
-if __name__ == "__main__":
-    import argparse
-    import os
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("flow_id")
-    parser.add_argument("--release-attempt", help="Снять признак после сверки этой попытки")
-    args = parser.parse_args()
-    result = marker(os.environ["ETL_ENV"], args.flow_id, release_attempt=args.release_attempt)
-    print(json.dumps(result, ensure_ascii=False))

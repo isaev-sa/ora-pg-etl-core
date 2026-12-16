@@ -1,26 +1,16 @@
 """Предварительная сверка или атомарное применение выбранных потоков YAML."""
 
-import argparse
 from dataclasses import fields
-from pathlib import Path
-import sys
 
 import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import Json
 
-if __package__:
-    from .config import ConfigError, TableConfig, select_tables
-    from .config_db import (
-        Busy, DatabaseError, binding_matches, check_objects, differences,
-        expected_binding, group_rule, registered, transaction,
-    )
-else:
-    from config import ConfigError, TableConfig, select_tables
-    from config_db import (
-        Busy, DatabaseError, binding_matches, check_objects, differences,
-        expected_binding, group_rule, registered, transaction,
-    )
+from .config import TableConfig
+from .config_db import (
+    Busy, DatabaseError, binding_matches, check_objects, differences,
+    expected_binding, group_rule, registered, transaction,
+)
 
 
 def _lock(cur, tables):
@@ -73,7 +63,7 @@ def _plan(cur, tables, grants):
         reason = _state_error(previous.get(key), row)
         # ALTER FOREIGN TABLE меняет удалённый объект без смены OID.
         # Без прежней привязки перенос watermark тоже нельзя обосновать.
-        if (not reason and grants is not None and row["direction"] == "pg2oracle"
+        if (not reason and row["direction"] == "pg2oracle"
                 and not binding_matches(cur, grants[key], row["target"])):
             reason = "есть состояние, нельзя менять подтверждение приёмника Oracle"
         if reason:
@@ -96,21 +86,13 @@ def _plan(cur, tables, grants):
         else:
             status = "изменение"
         report.append(f"{key} — {status}")
-        if grants is not None and not binding_matches(cur, grants[key], project.row["target"]):
+        if not binding_matches(cur, grants[key], project.row["target"]):
             report.append("  Требуется обновление подтверждения маршрута Oracle")
-        for field, (before, after) in diff.items():
-            if grants is not None:
-                # Не выводим произвольные значения из ранее зарегистрированной строки.
-                if field in ("source", "target"):
-                    report.append(f"  {field}  {getattr(table, field)} (OID {after})")
-                else:
-                    report.append(f"  {field}  {_display(after)}")
-                continue
+        # Не выводим произвольные значения из ранее зарегистрированной строки.
+        for field, (_, after) in diff.items():
             value = _display(after)
             if field in ("source", "target"):
                 value = f"{getattr(table, field)} (OID {value})"
-            if old is not None:
-                value = f"{_display(before)} → {value}"
             report.append(f"  {field}  {value}")
         if old and "load_cols" in diff:
             report.append("  Изменение load_cols может потребовать дозагрузки данных.")
@@ -161,7 +143,7 @@ def _confirm(cur, projects, grants):
             raise DatabaseError(f"{key} — маршрут не подтверждён после записи")
 
 
-def apply(tables: list[TableConfig], *, dry_run: bool, connect=None, grants=None) -> list[str]:
+def apply(tables: list[TableConfig], *, dry_run: bool, connect, grants) -> list[str]:
     """Возвращает отчёт по выбранным потокам только после завершения транзакции.
 
     В dry_run не выполняет DML. При ошибке сверки или записи возбуждает
@@ -175,30 +157,5 @@ def apply(tables: list[TableConfig], *, dry_run: bool, connect=None, grants=None
         if not dry_run:
             if changes:
                 _write(cur, changes)
-            if grants is not None:
-                _confirm(cur, projects, grants)
+            _confirm(cur, projects, grants)
     return report
-
-
-def main(argv=None):
-    """Читает общий YAML и возвращает код 1 при ошибке конфигурации или PostgreSQL."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env", required=True, help="имя среды в envs/")
-    parser.add_argument("--config-dir", type=Path, default=Path(__file__).resolve().parents[1] / "config",
-                        help="каталог с integrations.base.yaml и envs/")
-    parser.add_argument("--id", help="только один поток")
-    parser.add_argument("--dry-run", action="store_true", help="сверить без записи")
-    args = parser.parse_args(argv)
-    try:
-        tables = select_tables(args.env, config_dir=args.config_dir, flow_id=args.id)
-        report = apply(tables, dry_run=args.dry_run)
-    except (ConfigError, DatabaseError) as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    print("Предпросмотр" if args.dry_run else "Применено")
-    print("\n".join(report))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

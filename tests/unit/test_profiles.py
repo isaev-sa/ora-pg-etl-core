@@ -8,7 +8,8 @@ import unittest
 
 import yaml
 
-from etl.airflow_dags.ora_pg_etl.core.scripts.config import ConfigError, TableConfig, load_config
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import ConfigError, TableConfig
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import load_project
 
 
 SQL = Path(__file__).resolve().parents[2] / "etl" / "sql"
@@ -24,7 +25,7 @@ MATRIX = (
     ("pg2oracle", "State-replace", "full", "replace", "none"),
     ("pg2oracle", "Event-append", "incremental", "append_only", "none"),
 )
-BASE = dict(id="demo", source="src.items", target="dst.items", profile="State-replace",
+BASE = dict(id="crm__demo", postgres="dwh", source="src.items", target="dst.items", profile="State-replace",
             schedule="0 * * * *", timezone="Europe/Moscow")
 RETENTION = dict(profile="State-full", key_cols=["id"], retention_col="changed_at",
                  retention_interval="30 days")
@@ -34,18 +35,18 @@ class Profiles(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.directory = Path(temp.name)
-        (self.directory / "envs").mkdir()
+        self.directory = Path(temp.name) / "crm/etl/config"
+        (self.directory / "envs").mkdir(parents=True)
 
     def read(self, changes, override=None):
         base = self.directory / "integrations.base.yaml"
         base.write_text(yaml.safe_dump([BASE | changes]), encoding="utf-8")
-        env = None
-        if override is not None:
-            env = "test"
-            path = self.directory / "envs/test.yaml"
-            path.write_text(yaml.safe_dump([{"id": "demo"} | override]), encoding="utf-8")
-        flow, = load_config(env, config_dir=self.directory)
+        env = {
+            "postgres": {"dwh": {"conn_id": "qa-1.pg", "admin_conn_id": "qa-1.admin"}},
+            "integrations": [] if override is None else [{"id": BASE["id"]} | override],
+        }
+        (self.directory / "envs/dev.yaml").write_text(yaml.safe_dump(env), encoding="utf-8")
+        flow, = load_project("crm", "DEV", self.directory)
         return flow
 
     def rejected(self, field, **changes):
@@ -101,7 +102,7 @@ class Profiles(unittest.TestCase):
         self.assertIsNone(table.retention_interval)
         self.assertEqual(table.retention_mode, "rolling")
         self.assertEqual(table.retention_batch, 10000)
-        self.assertEqual(flow.planning.postgres_conn_id, "lab")
+        self.assertEqual(flow.planning.postgres_conn_id, "qa-1.pg")
 
     def test_conflicts_and_unsupported_directions(self):
         for profile in ("History-diff", "History-generation"):
@@ -117,7 +118,7 @@ class Profiles(unittest.TestCase):
             with self.subTest(name=name):
                 with self.assertRaises(ConfigError) as error:
                     self.read({}, {name: actual})
-                for part in ("test.yaml", "demo", name, repr(expected), repr(actual)):
+                for part in ("dev.yaml", "crm__demo", name, repr(expected)):
                     self.assertIn(part, str(error.exception))
 
     def test_change_profile_after_merge(self):
@@ -127,9 +128,9 @@ class Profiles(unittest.TestCase):
         replaced = self.read({"profile": "History-diff"}, {"profile": "State-replace"}).table
         self.assertIs(replaced.row_hash, False)
         self.assertEqual(replaced.delete_check_mode, "none")
-        with self.assertRaisesRegex(ConfigError, "test.yaml.*demo.*write_mode.*diff_append.*replace"):
+        with self.assertRaisesRegex(ConfigError, "dev.yaml.*crm__demo.*write_mode.*diff_append"):
             self.read({"write_mode": "replace"}, {"profile": "History-diff"})
-        with self.assertRaisesRegex(ConfigError, "test.yaml.*demo.*key_cols"):
+        with self.assertRaisesRegex(ConfigError, "dev.yaml.*crm__demo.*key_cols"):
             self.read({"profile": "State-full", "key_cols": ["id"]}, {"key_cols": None})
 
     def test_disabled_still_validated(self):
@@ -139,14 +140,15 @@ class Profiles(unittest.TestCase):
         self.rejected("key_cols", enabled=False, profile="State-full")
         self.rejected("watermark_col", enabled=False, profile="Event-append")
 
-    def test_dag_and_connection_names(self):
-        self.assertEqual(len("DAG:etl_load_" + self.read({"id": "x" * 237}).table.id), 250)
-        for value in ("", " ", "a/b", "a b", "name!", "x" * 238, "x" * 241, "x" * 242):
+    def test_project_and_connection_names(self):
+        longest = "crm__" + "x" * 237
+        self.assertEqual(len("DAG:" + self.read({"id": longest}).dag_id), 250)
+        for value in ("", " ", "crm__a/b", "crm__a b", "crm__name!", longest + "x"):
             self.rejected("id:", id=value)
-        self.rejected("максимум 237", enabled=False, id="x" * 238)
-        for value in ("", " ", "a/b", "a b", "postgresql://example", "x" * 251):
-            self.rejected("postgres_conn_id", postgres_conn_id=value)
-        self.assertEqual(self.read({"postgres_conn_id": "qa-1.pg"}).planning.postgres_conn_id, "qa-1.pg")
+        self.rejected("250", enabled=False, id=longest + "x")
+        for value in ("", " ", "a/b", "a b", "postgresql://example"):
+            self.rejected("postgres", postgres=value)
+        self.rejected("postgres_conn_id", postgres_conn_id="qa-1.pg")
 
     def test_cron_and_iana(self):
         for cron in ("", "1 2 3", "* * * * * *", "0/0 * * * *", "60 * * * *", "0 0 31 2 *", "0 25 * * *"):
