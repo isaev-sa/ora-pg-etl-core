@@ -1,9 +1,8 @@
-"""Фабрика одной рабочей загрузки. Регистрация DAG остаётся в точке входа проекта."""
+"""Фабрика независимых DAG загрузки одного проекта."""
 
 from pathlib import Path
 
 from . import runtime
-
 from .etl_load import LoadStopped, run_load
 from .etl_reconcile import Guard
 
@@ -19,7 +18,7 @@ def _execute_load(*, project, flow_id, config_dir, ti):
             raise runtime.ConfigError("Задача не соответствует проверенному потоку")
 
         # ФТ-28 не меняет профиль. Для каждого профиля в §5 есть только
-        # одна пара режимов, уже проверенная при сборке каталога.
+        # одна пара режимов, уже проверенная при чтении YAML.
         table = flow.table
         for key, mode in (("load_mode", table.load_mode), ("delete_check", table.delete_check_mode)):
             if run.conf.get(key) not in (None, mode):
@@ -45,26 +44,17 @@ def _execute_load(*, project, flow_id, config_dir, ti):
         ) from None
 
 
-def build_load(project: str, flow_id: str, config_dir: str | Path):
-    """Возвращает DAG для полного ID проекта или None для выключенного потока.
-
-    Читает Variable environment и соседний каталог настроек. При ошибке
-    среды, пути или записи передаёт ConfigError для диагностики в DagBag.
-    """
+def _load_dag(parsed: runtime.Load, config_dir: Path):
     from airflow import DAG
     from airflow.operators.python import PythonOperator
     from airflow.timetables.trigger import CronTriggerTimetable
     import pendulum
 
-    parsed = runtime.parse_flow(project, flow_id, config_dir)
     flow = parsed.flow
-    if not flow.table.enabled:
-        return None
-
     plan = flow.planning
     with DAG(
         dag_id=flow.dag_id,
-        tags=["etl", project],
+        tags=["etl", flow.project],
         schedule=CronTriggerTimetable(plan.schedule, timezone=plan.timezone),
         start_date=pendulum.datetime(2025, 1, 1, tz=plan.timezone),
         max_active_runs=1,
@@ -76,8 +66,26 @@ def build_load(project: str, flow_id: str, config_dir: str | Path):
             task_id="load",
             task_display_name=parsed.binding.task_display_name("load"),
             python_callable=_execute_load,
-            op_kwargs=dict(project=project, flow_id=flow_id, config_dir=str(Path(config_dir).absolute())),
+            op_kwargs=dict(project=flow.project, flow_id=flow.table.id, config_dir=str(config_dir)),
             retries=2,
             do_xcom_push=False,
         )
     return dag
+
+
+def build_project_dags(entrypoint: str | Path) -> dict:
+    """Возвращает DAG включённых потоков для публикации в globals() проекта.
+
+    При ошибке пути, среды, YAML или политики разбор прерывается до публикации
+    любого DAG этого проекта. Другие проекты разбираются независимо.
+    """
+    path = Path(entrypoint).absolute()
+    project = path.parent.parent.name
+    root = Path(__file__).resolve().parents[2]
+    if (path != root / project / "etl" / f"dag_{project}_etl.py"
+            or path.resolve() != path or not path.is_file()):
+        raise runtime.ConfigError("Ожидается файл <project>/etl/dag_<project>_etl.py рядом с ora_pg_etl")
+    directory = path.with_name("config")
+    loads = runtime.parse_loads(project, directory)
+    return {item.flow.dag_id: _load_dag(item, directory)
+            for item in sorted(loads, key=lambda entry: entry.flow.dag_id) if item.flow.table.enabled}

@@ -86,6 +86,25 @@ def _load(project, flow_id, config_dir, *, execute):
     return data, Load(Binding(env, data.load_version(project, env)), flow)
 
 
+def parse_loads(project, config_dir) -> tuple[Load, ...]:
+    """Читает одну пару YAML и проверяет все потоки проекта до создания DAG.
+
+    Ошибки конфигурации и политики прерывают разбор всего проекта.
+    """
+    from .scripts import project_config
+
+    env = _environment()
+    directory = Path(config_dir).absolute()
+    root = directory.parent.parent.parent
+    if directory != root / project / "etl/config" or ".." in directory.parts:
+        raise ConfigError("Ожидается каталог <project>/etl/config")
+    policy = project_config.read_policy(root)
+    parsed, = project_config.projects(root, env, policy, only=project)
+    if parsed.errors:
+        raise ConfigError("\n".join(parsed.errors))
+    return tuple(Load(Binding(env, "pending"), flow) for flow in parsed.flows)
+
+
 def parse_flow(project, flow_id, config_dir) -> Load:
     """Читает одну запись, включая выключенную. Ошибки среды и проекта вызывают ConfigError."""
     return _load(project, flow_id, config_dir, execute=False)[1]
