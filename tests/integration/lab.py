@@ -1,10 +1,9 @@
 """Общие операции интеграционных тестов на выделенном контуре Compose."""
 
+import argparse
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import re
 import subprocess
 
 if not __debug__:
@@ -30,17 +29,22 @@ def execute(service, *args, sql="", failure=False, stderr_log=None):
     return (result.stdout + result.stderr if failure else result.stdout).strip()
 
 
+# Переменные psql на этом соединении нужны для имён объектов в SQL-пробах.
+# Для установки ядра init открывает собственный сеанс с тремя массивами.
 PG_COMMAND = ["postgres", "bash", "-ec", """
-        PGTZ=UTC psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+        PGTZ=UTC psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" \
+          -v ora="$LAB_OWNER" -v runner_login=r10_crm \
           -v app="$APP_SCHEMA" -v runner="$ETL_RUNNER" -v owner="$ETL_OWNER" \
           -v src="$READ_SCHEMA" -v dst="$WRITE_SCHEMA" -v filt="$FILTER_SCHEMA" \
           -v app_owner="$APP_OWNER" -v rs="$READ_SERVER" -v ws="$WRITE_SERVER"
-    """]
+    """, "--", "dwh"]
 
 
-def pg(sql, failure=False):
+def pg(sql, failure=False, *, database="dwh"):
     """Выполняет SQL в отдельной сессии psql, при ожидаемом отказе возвращает и stderr."""
-    return execute(*PG_COMMAND, sql=sql, failure=failure)
+    if database not in {"dwh", "analytics", "airflow"}:
+        raise ValueError("Неизвестная БД тестового контура")
+    return execute(*PG_COMMAND[:-1], database, sql=sql, failure=failure)
 
 
 def oracle(sql, *, reader=False):
@@ -116,51 +120,56 @@ def full_probe(flow, profile, direction, counts, *, setup, readback):
     return rows
 
 
-def _verify_airflow(root):
-    env = os.environ.get("ETL_ENV") or "dev"
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", env) or execute("airflow", "printenv", "ETL_ENV") != env:
-        raise AssertionError("airflow: проверьте ETL_ENV и пересоздайте контейнер")
-    # Compose разрешает относительные пути от каталога docker-compose.yml.
-    config = root / "docker" / (os.environ.get("ETL_CONFIG_DIR") or "../etl/config")
-    home = Path("/opt/airflow")
-    files = {
-        home / "lab.sh": root / "docker/airflow.sh",
-        home / "lab_secrets.py": root / "docker/lab_secrets.py",
-        home / "etl/scripts/config.py": root / "etl/scripts/config.py",
-        home / "etl/config/integrations.base.yaml": config / "integrations.base.yaml",
-        home / f"etl/config/envs/{env}.yaml": config / "envs" / f"{env}.yaml",
-    }
-    # Лишний файл старой фабрики тоже может создать DAG, даже при пустом etl/dags.
-    dags = root / "etl/dags"
-    expected = {home / "dags" / path.relative_to(dags): path for path in dags.rglob("*.py")}
-    mounted = execute("airflow", "find", str(home / "dags"), "-name", "*.py")
-    if set(map(Path, mounted.splitlines())) != expected.keys():
-        raise AssertionError("airflow: отличается состав /opt/airflow/dags")
-    files.update(expected)
-    hashes = execute("airflow", "sha256sum", *map(str, files))
+def _verify_files(service, path, remote):
+    if path.is_dir():
+        files = {remote / file.relative_to(path): file for file in path.rglob("*")
+                 if file.is_file() and "__pycache__" not in file.parts}
+        # В минимальном образе Oracle нет find. Bash есть во всех трёх образах.
+        mounted = execute(service, "bash", "-ec", """
+            shopt -s globstar dotglob nullglob
+            for file in "$1"/**; do
+              if [[ -f "$file" && "$file" != */__pycache__/* ]]; then
+                echo "$file"
+              fi
+            done
+        """, "--", str(remote))
+        if set(map(Path, mounted.splitlines())) != files.keys():
+            raise AssertionError(f"{service}: отличается состав {remote}")
+    else:
+        files = {remote: path}
+    hashes = execute(service, "sha256sum", *map(str, files))
     actual = {Path(name): digest for digest, name in (row.split(maxsplit=1) for row in hashes.splitlines())}
-    for remote, path in files.items():
-        if sha256(path.read_bytes()).hexdigest() != actual.get(remote):
-            raise AssertionError(f"airflow: отличается {remote}")
+    for name, local in files.items():
+        if sha256(local.read_bytes()).hexdigest() != actual.get(name):
+            raise AssertionError(f"{service}: отличается {name}")
 
 
 def verify_mounts(setup):
-    """Отклоняет контейнеры с файлами другой рабочей копии до изменения данных."""
+    """Проверяет готовность и привязку файлов к текущей рабочей копии до изменения данных."""
     root = Path(__file__).resolve().parents[2]
-    for service, local, remote, names in [
-        ("oracle", "docker/oracle/init", setup, ("01_lab.sh", "lab.sql.in")),
-        ("postgres", "docker/postgres/init", "/docker-entrypoint-initdb.d",
-         ("01_lab.sh", "sql/lab.sql")),
-        ("postgres", "etl/sql", "/etl",
-         ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql", "04_retention.sql")),
-        ("airflow", "tests/integration", "/opt/airflow/tests", ("failure_dag.py", "airflow_probe.py")),
-    ]:
-        for name in names:
-            digest = sha256((root / local / name).read_bytes()).hexdigest()
-            mounted = execute(service, "sha256sum", f"{remote}/{name}").split()[0]
-            if digest != mounted:
-                raise AssertionError(f"{service}: отличается {remote}/{name}")
-    _verify_airflow(root)
+    expected = {
+        "oracle": {setup: "docker/oracle/init"},
+        "postgres": {"/docker-entrypoint-initdb.d": "docker/postgres/init", "/etl": "etl/sql"},
+        "airflow": {
+            "/opt/airflow/dags": "etl/airflow_dags",
+            "/opt/airflow/lab_secrets.py": "docker/lab_secrets.py",
+            "/opt/airflow/lab.sh": "docker/airflow.sh",
+        },
+    }
+    for service, paths in expected.items():
+        container = subprocess.check_output(["docker", "compose", "ps", "-q", service],
+                                            text=True, timeout=30).strip()
+        health, raw = subprocess.check_output([
+            "docker", "inspect", "--format", "{{.State.Health.Status}} {{json .Mounts}}", container,
+        ], text=True, timeout=30).split(" ", 1)
+        if health != "healthy":
+            raise AssertionError(f"{service}: нет готовности")
+        mounts = {m["Destination"]: (m["Source"], m["RW"]) for m in json.loads(raw)}
+        for remote, local in paths.items():
+            path = root / local
+            if mounts.get(remote) != (str(path), False):
+                raise AssertionError(f"{service}: проверьте путь и режим чтения {remote}")
+            _verify_files(service, path, Path(remote))
 
 
 def initialize(setup):
@@ -169,8 +178,7 @@ def initialize(setup):
     execute("postgres", "bash", "/docker-entrypoint-initdb.d/01_lab.sh")
 
 
-def prepare(xe):
-    """Проверяет версию СУБД и применяет текущий SQL даже на сохранённом томе."""
+def _check_installation(xe):
     version = oracle("select version_full from product_component_version "
                      "where product like 'Oracle Database%';")
     major = "21" if xe else "19"
@@ -182,6 +190,37 @@ def prepare(xe):
     print("Oracle", version)
     setup = "/container-entrypoint-initdb.d" if xe else "/opt/oracle/scripts/setup"
     verify_mounts(setup)
+    return setup
+
+
+def prepare(xe):
+    """Проверяет версию СУБД и применяет текущий SQL даже на сохранённом томе."""
+    setup = _check_installation(xe)
     initialize(setup)
     print(pg("SELECT public.oracle_diag();"))
     return setup
+
+
+def main():
+    """Проверяет обе БД и оба исполнителя Airflow без изменения данных или регистрации."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--xe", action="store_true", help="дополнительный прогон на Oracle XE 21c")
+    args = parser.parse_args()
+    _check_installation(args.xe)
+    print(pg("SELECT public.oracle_diag();"))
+    for database, sources in (
+        ("dwh", ["oracle_crm.clients", "oracle_crm.orders", "oracle_crm.products", "oracle_billing.clients"]),
+        ("analytics", ["oracle_billing.payments"]),
+    ):
+        sql = 'SET ROLE :"owner";\n'
+        for source in sources:
+            sql += f"SELECT count(*) FROM {source};\n"
+        counts = pg(sql, database=database).splitlines()
+        print(database, dict(zip(sources, map(int, counts), strict=True)))
+    probe = Path(__file__).with_name("lab_probe.py").read_text(encoding="utf-8")
+    for binary, role in [("python", "runner"), ("/opt/airflow/admin/bin/python", "admin")]:
+        print(execute("airflow", binary, "-", role, sql=probe))
+
+
+if __name__ == "__main__":
+    main()

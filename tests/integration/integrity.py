@@ -66,6 +66,9 @@ def check_text():
                                      write_mode,delete_check_mode)
         SELECT 'cr_text',direction,'pg_temp.text_src'::regclass,target,profile,load_mode,
                write_mode,delete_check_mode FROM etl.table_config WHERE id='out';
+        SET LOCAL ROLE :"owner";
+        SELECT etl.confirm_oracle_target('cr_text', format('%I.catalog_dst', :'dst')::regclass,
+                                         :'ws', :'ora', 'CATALOG_DST');
         SET LOCAL ROLE :"runner"; CALL etl.load('cr_text'); RESET ROLE;
         DELETE FROM etl.table_config WHERE id='cr_text';
         COMMIT;

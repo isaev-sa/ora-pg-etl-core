@@ -53,67 +53,50 @@ class Preflight(unittest.TestCase):
         self.assertEqual(events, ["oracle", "postgres"])
 
     def test_wrong_mount_before_init(self):
-        with patch.object(lab, "oracle", return_value="21.3.0.0.0"), \
-             patch.object(lab, "pg", return_value="170005"), \
-             patch.object(lab, "execute", return_value="stale SQL"), patch.object(lab, "initialize") as init:
-            with self.assertRaisesRegex(AssertionError, "01_lab.sh"):
-                lab.prepare(xe=True)
-            init.assert_not_called()
+        for status in ("healthy []", "starting []"):
+            with self.subTest(status=status), patch.object(lab, "oracle", return_value="21.3.0.0.0"), \
+                 patch.object(lab, "pg", return_value="170005"), patch.object(lab, "initialize") as init, \
+                 patch.object(lab.subprocess, "check_output", side_effect=("oracle-id", status)):
+                with self.assertRaisesRegex(AssertionError, "oracle"):
+                    lab.prepare(xe=True)
+                init.assert_not_called()
 
-    def test_stale_retention_before_init(self):
-        def mounted(service, command, path):
-            self.assertEqual(command, "sha256sum")
-            if path == "/etl/04_retention.sql":
-                return "stale"
-            local = path.replace("/container-entrypoint-initdb.d/", "docker/oracle/init/")
-            local = local.replace("/docker-entrypoint-initdb.d/", "docker/postgres/init/")
-            local = local.replace("/etl/", "etl/sql/")
-            return sha256((INTEGRATION.parents[1] / local).read_bytes()).hexdigest()
-
-        with patch.object(lab, "oracle", return_value="21.3.0.0.0"), \
-             patch.object(lab, "pg", return_value="170005"), \
-             patch.object(lab, "execute", side_effect=mounted), patch.object(lab, "initialize") as init:
-            with self.assertRaisesRegex(AssertionError, "04_retention.sql"):
-                lab.prepare(xe=True)
-            init.assert_not_called()
-
-    def test_airflow_config_copy(self):
-        with TemporaryDirectory() as directory, patch.dict(
-            os.environ, ETL_ENV="qa", ETL_CONFIG_DIR=directory
-        ):
-            config = Path(directory)
-            root = config / "repo"
-            base = config / "integrations.base.yaml"
-            override = config / "envs/qa.yaml"
-            paths = {
-                "lab.sh": root / "docker/airflow.sh",
-                "lab_secrets.py": root / "docker/lab_secrets.py",
-                "etl/scripts/config.py": root / "etl/scripts/config.py",
-                "etl/config/integrations.base.yaml": base,
-                "etl/config/envs/qa.yaml": override,
-                "dags/test.py": root / "etl/dags/test.py",
-            }
-            for name, path in paths.items():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(name, encoding="utf-8")
-            hashes = "\n".join(f"{sha256(p.read_bytes()).hexdigest()}  /opt/airflow/{name}"
-                               for name, p in paths.items())
-            mounted = ["qa", "/opt/airflow/dags/test.py", hashes]
-            with patch.object(lab, "execute", side_effect=mounted):
-                lab._verify_airflow(root)
-            # После подмены копии старый контейнер видит прежние байты.
-            for name, path in paths.items():
-                with self.subTest(path=path), patch.object(lab, "execute", side_effect=mounted):
-                    path.write_text("changed", encoding="utf-8")
-                    with self.assertRaisesRegex(AssertionError, name):
-                        lab._verify_airflow(root)
+    def test_stale_files(self):
+        for service, remote, names in [
+            ("postgres", "/etl", ["04_retention.sql"]),
+            ("airflow", "/opt/airflow/dags", ["ora_pg_etl/policy.json", "ora_pg_etl/.airflowignore",
+                                              "crm/etl/config/integrations.base.yaml",
+                                              "crm/etl/config/envs/dev.yaml", "crm/etl/dag_crm_etl.py"]),
+        ]:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name in names:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(name, encoding="utf-8")
+                files = "\n".join(f"{remote}/{name}" for name in names)
+                hashes = "\n".join(f"{sha256(name.encode()).hexdigest()}  {remote}/{name}" for name in names)
+                with patch.object(lab, "execute", side_effect=[files, hashes]):
+                    lab._verify_files(service, root, Path(remote))
+                for name in names:
+                    with self.subTest(name=name), patch.object(lab, "execute", side_effect=[files, hashes]):
+                        (root / name).write_text("changed", encoding="utf-8")
+                        with self.assertRaisesRegex(AssertionError, name):
+                            lab._verify_files(service, root, Path(remote))
+                        (root / name).write_text(name, encoding="utf-8")
+                with patch.object(lab, "execute", return_value=files + "\n" + remote + "/old.py"):
+                    with self.assertRaisesRegex(AssertionError, "состав"):
+                        lab._verify_files(service, root, Path(remote))
 
-    def test_stale_airflow_environment_and_dags(self):
-        with patch.dict(os.environ, ETL_ENV="dev"):
-            for output, reason in [(["qa"], "ETL_ENV"), (["dev", "/opt/airflow/dags/old.py"], "dags")]:
-                with patch.object(lab, "execute", side_effect=output), self.assertRaisesRegex(AssertionError, reason):
-                    lab._verify_airflow(INTEGRATION.parents[1])
+    def test_database_selection(self):
+        with patch.object(lab, "execute") as execute:
+            lab.pg("SELECT 1")
+            self.assertEqual(execute.call_args.args[-1], "dwh")
+            lab.pg("SELECT 1", database="analytics")
+            self.assertEqual(execute.call_args.args[-1], "analytics")
+            with self.assertRaises(ValueError):
+                lab.pg("SELECT 1", database="unknown")
+            self.assertEqual(execute.call_count, 2)
 
 
 class RepeatInit(unittest.TestCase):

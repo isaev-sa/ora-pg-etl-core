@@ -65,12 +65,15 @@ def reject_second_call():
     last = last_run_id()
     saved = pg("SELECT * FROM etl.table_state WHERE id IN ('out_empty','cr_other') ORDER BY id;")
     with session() as first:
-        private = first("""
+        private = first(r"""
             INSERT INTO etl.table_config(id,direction,source,target,profile,load_mode,
                                          write_mode,delete_check_mode)
             SELECT 'cr_other',direction,source,format('%I.state_dst', :'dst')::regclass,
                    profile,load_mode,write_mode,delete_check_mode
             FROM etl.table_config WHERE id='out_empty';
+            SET LOCAL ROLE :"owner";
+            SELECT etl.confirm_oracle_target('cr_other', format('%I.state_dst', :'dst')::regclass,
+                                             :'ws', :'ora', 'STATE_DST') AS confirmed \gset
             SET LOCAL ROLE :"runner"; CALL etl.load('cr_other');
             SET LOCAL ROLE :"owner";
             SELECT json_build_array(r,s) FROM etl.run_log r JOIN etl.table_state s USING (id)

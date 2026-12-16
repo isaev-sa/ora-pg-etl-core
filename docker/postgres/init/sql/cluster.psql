@@ -1,4 +1,3 @@
-\getenv env R10_ENV
 \getenv runner_pass RUN_PASS
 \getenv admin_pass ADMIN_PASS
 \getenv af_pass AF_PASS
@@ -30,7 +29,7 @@ REVOKE ALL ON DATABASE airflow, postgres, template1 FROM PUBLIC;
 -- Установку отмечает владелец БД один раз. Повторный init не может
 -- перемаркировать том из другой среды или скрыть подмену.
 SELECT format('CREATE DATABASE %I', db),
-       format('COMMENT ON DATABASE %I IS %L', db, 'r10-' || :'env' || '-' || db)
+       format('COMMENT ON DATABASE %I IS %L', db, 'r10-dev-' || db)
 FROM (VALUES ('dwh'), ('analytics')) AS names(db)
 WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = db)
 \gexec

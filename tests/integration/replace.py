@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from pathlib import Path
 
 from access import check_contract as check_access_contract
 from lab import check_log, execute, full_probe, initialize, last_run_id, oracle, pg, prepare, state
@@ -21,9 +22,21 @@ def check_run(flow, expected, message=None):
     last = last_run_id()
     saved = state(flow)
     if message:
-        output = execute("airflow", "airflow", "tasks", "test", "--subdir",
-                         "/opt/airflow/tests/failure_dag.py", "lab_rollback", flow,
-                         "2025-01-01", failure=True)
+        # Тестовая задача не должна попадать в дерево, которое читает scheduler.
+        task = Path(__file__).with_name("failure_dag.py").read_text(encoding="utf-8")
+        output = execute("airflow", "python", "-c", """
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "failure_dag.py"
+    path.write_text(sys.stdin.read(), encoding="utf-8")
+    result = subprocess.run(["airflow", "tasks", "test", "--subdir", str(path),
+                             "lab_rollback", sys.argv[1], "2025-01-01"])
+    sys.exit(result.returncode)
+""", flow, sql=task, failure=True)
         assert message in output, output
         assert state(flow) == saved
         print("state unchanged", saved)

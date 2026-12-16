@@ -12,7 +12,7 @@ from airflow.providers.postgres.hooks.postgres import PostgresHook
 def attempt(flow):
     """При ошибке CALL подтверждает откат и сохраняет исходное сообщение отдельно."""
     started = datetime.now(timezone.utc)
-    hook = PostgresHook(postgres_conn_id="lab")
+    hook = PostgresHook(postgres_conn_id="pg_crm_dev")
     with closing(hook.get_conn()) as conn, conn.cursor() as cursor:
         try:
             cursor.execute("CALL etl.load(%s)", (flow,))

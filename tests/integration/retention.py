@@ -75,16 +75,16 @@ def boundaries(flow, mode, term, column, zone):
     # При исключении сначала закрываем держателей строк и ключа, затем ждём CALL.
     with session(autocommit=True) as runner, ThreadPoolExecutor(max_workers=2) as pool, \
             session() as gate, session() as second, session() as third:
-        runner(r"\connect - :runner")
+        runner(r"\connect - :runner_login")
         runner(f"SET statement_timeout='30s'; SET TimeZone='{zone}';")
-        pid = int(runner("SELECT pg_backend_pid() WHERE current_user=:'runner';", fetch=True))
+        pid = int(runner("SELECT pg_backend_pid() WHERE current_user=:'runner_login';", fetch=True))
         gate(lock)
         observer = int(gate("SELECT pg_backend_pid();", fetch=True))
         result = pool.submit(runner, call)
         wait_for_target(oid, observer, pid)
         start = datetime.fromisoformat(pg(f"""
             SELECT query_start AT TIME ZONE 'UTC' FROM pg_stat_activity
-            WHERE pid={pid} AND state='active' AND usename=:'runner';
+            WHERE pid={pid} AND state='active' AND usename=:'runner_login';
         """)).replace(tzinfo=UTC)
         cutoff = threshold(start, mode)
         rows = seed_target(cutoff, local_zone=cutoff.tzinfo)

@@ -1,4 +1,4 @@
-SELECT current_database() = 'dwh' AS dwh, :'mode' = 'multi' AS multi,
+SELECT current_database() = 'dwh' AS dwh,
        shobj_description(oid, 'pg_database') IS DISTINCT FROM :'installation' AS wrong_db
 FROM pg_database WHERE datname = current_database() AND datname = :'db'
 \gset
@@ -6,27 +6,23 @@ FROM pg_database WHERE datname = current_database() AND datname = :'db'
   DO $$ BEGIN RAISE EXCEPTION 'Проверьте идентификатор установки и среду тома'; END $$;
 \endif
 
--- Для Р9 задаётся ровно одна пара, для 01 — только JSON-массивы.
-\if :multi
-  \if :dwh
-    \set read_servers '["crm_read","billing_read"]'
-    \set write_servers '["crm_write","billing_write"]'
-    \set filter_schemas '["filter_crm","filter_billing"]'
-  \else
-    \set read_servers '["billing_read"]'
-    \set write_servers '[]'
-    \set filter_schemas '["filter_billing"]'
+\if :dwh
+  \getenv fixture_read READ_SERVER
+  \getenv fixture_write WRITE_SERVER
+  \getenv fixture_filter FILTER_SCHEMA
+  -- Отдельная пара серверов нужна для SQL-сценариев с меняющимися данными.
+  SELECT :'fixture_read'::name = :'fixture_write'::name AS same_server \gset
+  \if :same_server
+    DO $$ BEGIN RAISE EXCEPTION 'READ_SERVER и WRITE_SERVER должны различаться'; END $$;
   \endif
+  SELECT json_build_array('crm_read','billing_read',:'fixture_read') AS read_servers,
+         json_build_array('crm_write','billing_write',:'fixture_write') AS write_servers,
+         json_build_array('filter_crm','filter_billing',:'fixture_filter') AS filter_schemas
+  \gset
 \else
-  \if :dwh
-    \set rs crm_read
-    \set ws crm_write
-    \set filt filter_crm
-  \else
-    \set rs billing_read
-    \set ws billing_write
-    \set filt filter_billing
-  \endif
+  \set read_servers '["billing_read"]'
+  \set write_servers '[]'
+  \set filter_schemas '["filter_billing"]'
 \endif
 
 BEGIN;
@@ -41,10 +37,6 @@ BEGIN;
   GRANT USAGE ON SCHEMA etl TO r10_crm_admin, r10_billing_admin, "R10 odd@:#? admin";
 \else
   GRANT USAGE ON SCHEMA etl TO r10_analytics_admin;
-\endif
-\if :multi
-  -- Исключаем молчаливую установку Р9 при выборе multi.
-  SELECT oid FROM etl.oracle_targets LIMIT 0;
 \endif
 CREATE EXTENSION IF NOT EXISTS oracle_fdw;
 SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', d.objid::regprocedure)
@@ -83,6 +75,10 @@ GRANT USAGE ON SCHEMA billing TO etl_owner;
   SET LOCAL ROLE etl_owner;
   CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.clients (id int, label text, updated_at timestamp)
       SERVER crm_read OPTIONS (schema 'R10_CRM', table 'CLIENTS');
+  CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.products (id int, label text, updated_at timestamp)
+      SERVER crm_read OPTIONS (schema 'R10_CRM', table 'PRODUCTS');
+  CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.orders (id int, label text, updated_at timestamp)
+      SERVER crm_read OPTIONS (schema 'R10_CRM', table 'ORDERS');
   CREATE FOREIGN TABLE IF NOT EXISTS oracle_billing.clients (id int, label text, updated_at timestamp)
       SERVER billing_read OPTIONS (schema 'R10_BILLING', table 'CLIENTS');
   CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.results (
@@ -96,11 +92,13 @@ GRANT USAGE ON SCHEMA billing TO etl_owner;
 
   SET LOCAL ROLE app_owner;
   CREATE TABLE IF NOT EXISTS crm.clients (id int PRIMARY KEY, label text, updated_at timestamp);
+  CREATE TABLE IF NOT EXISTS crm.products (LIKE crm.clients INCLUDING ALL);
+  CREATE TABLE IF NOT EXISTS crm.orders (LIKE crm.clients INCLUDING ALL);
   CREATE TABLE IF NOT EXISTS billing.clients (LIKE crm.clients INCLUDING ALL);
   CREATE TABLE IF NOT EXISTS crm.results (LIKE crm.clients INCLUDING ALL);
   CREATE TABLE IF NOT EXISTS billing.balances (LIKE crm.clients INCLUDING ALL);
   GRANT SELECT, INSERT, UPDATE, DELETE ON crm.clients TO etl_owner;
-  GRANT SELECT, INSERT, UPDATE ON billing.clients TO etl_owner;
+  GRANT SELECT, INSERT, UPDATE ON crm.products, crm.orders, billing.clients TO etl_owner;
   GRANT SELECT ON crm.results, billing.balances TO etl_owner;
   CREATE TABLE IF NOT EXISTS billing.lab_seed (id int PRIMARY KEY);
   SELECT NOT EXISTS (SELECT FROM billing.lab_seed WHERE id=1) AS seed \gset
@@ -124,6 +122,8 @@ RESET ROLE;
 -- и удалённый объект без печати опций и без доступа к рабочим строкам.
 WITH expected(db, rel, srv, remote_owner, remote_name, mapping) AS (
   VALUES ('dwh', 'oracle_crm.clients', 'crm_read', 'R10_CRM', 'CLIENTS', 'CRM_READER'),
+         ('dwh', 'oracle_crm.products', 'crm_read', 'R10_CRM', 'PRODUCTS', 'CRM_READER'),
+         ('dwh', 'oracle_crm.orders', 'crm_read', 'R10_CRM', 'ORDERS', 'CRM_READER'),
          ('dwh', 'oracle_billing.clients', 'billing_read', 'R10_BILLING', 'CLIENTS', 'BILLING_READER'),
          ('dwh', 'oracle_crm.results', 'crm_write', 'R10_CRM', 'RESULTS', 'CRM_WRITER'),
          ('dwh', 'oracle_billing.balances', 'billing_write', 'R10_BILLING', 'BALANCES', 'BILLING_WRITER'),
@@ -143,5 +143,8 @@ SELECT EXISTS (
 ) AS wrong_binding \gset
 \if :wrong_binding
   DO $$ BEGIN RAISE EXCEPTION 'Проверьте привязки oracle_fdw на тестовом томе'; END $$;
+\endif
+\if :dwh
+  \ir lab.sql
 \endif
 COMMIT;

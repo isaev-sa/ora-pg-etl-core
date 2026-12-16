@@ -47,6 +47,12 @@ def configure(prefix, names):
                CASE WHEN profile='State-replace' THEN 'replace' ELSE 'upsert' END,
                'none',ARRAY['id'],'changed_at',interval '0'
         FROM (VALUES {values}) AS flows(id,profile);
+        SET LOCAL ROLE :"owner";
+        SELECT etl.confirm_oracle_target(id, format('%I.state_dst', :'dst')::regclass,
+                                         :'ws', :'ora', 'STATE_DST')
+        FROM (VALUES {values}) AS flows(id,profile)
+        WHERE '{direction}'='pg2oracle';
+        RESET ROLE;
         INSERT INTO etl.table_state
         SELECT id,timestamp '{START}',35,-1,'2025-01-01'::timestamptz
         FROM (VALUES {values}) AS flows(id,profile);
