@@ -4,8 +4,8 @@
 [`State-incremental`](../tests/acceptance/incremental.md) и [`Event-append`](../tests/acceptance/events.md).
 Для инкрементальных профилей используется [общее чтение дельты](../tests/acceptance/delta.md).
 В направлении Oracle → PostgreSQL доступны [History-diff](#history-diff--р63)
-и [History-generation](#history-generation--р64). [Протокол Р8](../tests/acceptance/stage8.md)
-содержит результаты на XE, проверку обновления с Р7 и контрольные суммы.
+и [History-generation](#history-generation--р64). [Протокол Р9](../tests/acceptance/stage9.md)
+содержит матрицу §12, проверку обновления с Р8 и контрольные суммы.
 Для локальных State-upsert доступны [очистка по сроку хранения](#очистка-по-сроку-хранения--р73)
 и [ночной DAG](#ночная-очистка-р96).
 Проверка на 19c остаётся открытой.
@@ -458,14 +458,24 @@ python3 apply_config.py --env dev --id branches
 python3 check.py --env dev --id branches
 ```
 
-4. Загрузку запустите отдельно от runner одним параметризованным
-   `CALL etl.load(%s)` в новой транзакции READ COMMITTED. Зафиксируйте
-   успех и из другого сеанса сверьте все строки, состояние и журнал.
-   При ошибке соблюдайте [контракт вызова](#контракт-загрузки).
-   [Пример на XE](../tests/integration/config_demo.py) проверяет прямой
-   вызов. Для запуска из Airflow перейдите к [фабрике DAG](#фабрика-dag-загрузки-р95).
-   [Сценарий 16](../tests/integration/airflow_e2e.py) выполняет перенос
-   подготовленной пары через новый DAG и проверяет повторное применение YAML.
+4. Для запуска через Airflow проверьте [сериализованное расписание](#фабрика-dag-загрузки-р95)
+   и параметры задачи `load` для `etl_load_branches`. Убедитесь, что включение
+   безопасно с учётом ближайшей даты запуска. Из `etl/scripts/` выполните
+
+```bash
+cd ../../docker
+docker compose exec -T airflow airflow dags list-import-errors -o json
+docker compose exec -T airflow airflow dags unpause etl_load_branches
+docker compose exec -T airflow airflow dags list-runs -d etl_load_branches
+```
+
+5. После первого успешного запуска из другого сеанса сверьте все строки,
+   состояние и журнал. [Сценарий 16](../tests/integration/airflow_e2e.py)
+   также проверяет повторное применение YAML. При [прямой загрузке](../tests/integration/config_demo.py)
+   от runner выполните один параметризованный `CALL etl.load(%s)` в новой
+   транзакции READ COMMITTED и зафиксируйте успех. При ошибке соблюдайте
+   [контракт вызова](#контракт-загрузки). Учитывайте уже выполненные
+   плановые запуски, особенно при повторной доставке событий.
 
 Чтобы проверить комплект целиком, используйте четыре команды без
 `--id branches` на отдельном стенде с исходными объектами. Если у стенда
@@ -506,7 +516,8 @@ cd docker
 set -a
 . ./xe.env.example
 set +a
-export COMPOSE_PROJECT_NAME=etlstage1
+export COMPOSE_PROJECT_NAME="etlxe-$(date +%s)"
+docker compose config -q
 docker build -t ora-pg-etl-postgres:17.5 -f Dockerfile.pg .
 docker compose up -d --no-build
 docker compose ps
@@ -866,8 +877,24 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 
 Остановите загрузки, сохраните резервную копию и снимки данных, конфигурации,
 состояния, журнала и прав. Сохраните имена ролей, схем и серверов. На стенде
-пересоздайте контейнеры с новыми монтированиями на тех же двух томах. Сверьте
-версии и файлы, выполните [оба init](#проверка-и-повторная-инициализация).
+пересоздайте контейнеры с новыми монтированиями на тех же двух томах.
+В обеих оболочках задайте прежнее `COMPOSE_PROJECT_NAME` и тот же вариант Oracle.
+В `docker/` версии Р8 выполните `docker compose down` без `--volumes`.
+В `docker/` версии Р9 выполните
+
+```bash
+docker compose config -q
+docker compose up -d --wait
+docker compose ps
+docker compose exec -T airflow airflow dags list -o json
+docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{.Destination}}{{end}}{{end}}' \
+  "$(docker compose ps -q oracle)" "$(docker compose ps -q postgres)"
+```
+
+Сверьте тома с сохранёнными перед остановкой, проверьте версии, файлы
+и паузы DAG. Init на заполненных томах выполняйте [вручную для обеих СУБД](#проверка-и-повторная-инициализация).
+В автоматической проверке [Р9.8](../tests/README.md#итоговая-проверка-р9)
+это делает `config_upgrade.py` после сравнения исходных снимков.
 Установщик PostgreSQL применяет SQL 01–04 в одной транзакции. При установке
 через psql используйте тот же порядок с `ON_ERROR_STOP=1` и `--single-transaction`.
 
@@ -879,6 +906,9 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 Сверьте снимки и [права](../tests/integration/access.py) до возобновления
 загрузок. [Протокол Р9.2](../tests/acceptance/r9-logging.md) содержит
 проверку отката установки и двух повторных init на заполненных томах.
+Сопоставьте настройки БД с YAML, включая изменённые вручную поля и записи
+вне YAML. Проверьте длину всех id (до 237 символов) и нужные подключения.
+После согласования различий [включайте DAG по одному](#фабрика-dag-загрузки-р95).
 
 ## Обновление с Р7
 
