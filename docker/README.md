@@ -110,3 +110,24 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 Сохраняйте имя проекта, обе исходные БД ETL, PDB и тома.
 
 Остановка через `docker compose down` сохраняет именованные тома Oracle и PostgreSQL.
+
+## Завершение одноразовой проверки
+
+Сохраните результаты и убедитесь, что повтор или диагностика уже не нужны.
+В [серии SQL](../tests/acceptance/r11-sql.md#повторная-выгрузка-и-остановка-стенда)
+сначала сверьте контейнеры и удалите слот репликации. При [проверке обновления](../tests/acceptance/r11-upgrade.md)
+между фазами используйте только `docker compose down`. Вторая фаза работает
+с данными первой.
+
+После последней фазы в том же каталоге, с теми же переменными окружения и
+файлами Compose проверьте имя проекта, его контейнеры и тома.
+
+```bash
+echo "${COMPOSE_PROJECT_NAME:?Задайте имя одноразового проекта}"
+docker compose ps -a
+docker volume ls --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME"
+```
+
+Если имя и оба тома (`ora-data`, `pg-data`) соответствуют завершённой проверке,
+выполните `docker compose down --volumes`. Данные обеих БД и метаданные Airflow
+будут удалены безвозвратно. Для стенда разработки сохраняйте тома.
