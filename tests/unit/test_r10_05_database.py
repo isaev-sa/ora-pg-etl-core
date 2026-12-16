@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from etl.scripts.access_policy import PolicyError, load_policy
-from etl.scripts.project_config import load_project
-from etl.scripts.project_db import read_session, run_groups
+from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import PolicyError, load_policy
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import load_project
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import read_session, run_groups
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests/fixtures/r10"
@@ -92,8 +92,8 @@ class TestGroups(unittest.TestCase):
 
     def test_missing_pglast(self):
         with patch.dict(sys.modules, {"pglast": None}):
-            sys.modules.pop("etl.scripts.check_db", None)
-            sys.modules.pop("etl.scripts.pushdown", None)
+            sys.modules.pop("etl.airflow_dags.ora_pg_etl.core.scripts.check_db", None)
+            sys.modules.pop("etl.airflow_dags.ora_pg_etl.core.scripts.pushdown", None)
             result = run_groups("check", FLOWS, POLICY, self.connect, project="billing")
         self.assertEqual(len(result), 2)
         self.assertTrue(all(not r.ok and "pglast" in str(r.messages) for r in result))
@@ -103,7 +103,7 @@ class TestGroups(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             scripts = Path(tmp) / "ora_pg_etl/core/scripts"
             scripts.mkdir(parents=True)
-            for source in (ROOT / "etl/scripts").glob("*.py"):
+            for source in (ROOT / "etl/airflow_dags/ora_pg_etl/core/scripts").glob("*.py"):
                 shutil.copyfile(source, scripts / source.name)
             subprocess.run([sys.executable, "-I", "-c", """
 import sys

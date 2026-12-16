@@ -9,7 +9,7 @@ import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from etl.scripts.config import Integration
+    from .scripts.config import Integration
 
 
 @dataclass(frozen=True)

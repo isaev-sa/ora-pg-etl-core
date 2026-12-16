@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, MagicMock, Mock, call, patch
 
-from etl.scripts.catalog import compile_catalog
+from etl.airflow_dags.ora_pg_etl.core.scripts.catalog import compile_catalog
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"

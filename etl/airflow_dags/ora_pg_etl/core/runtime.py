@@ -3,14 +3,9 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-if __package__ == "etl.airflow_dags":
-    from ..scripts import access_policy as access, catalog
-    from ..scripts.config import ConfigError
-    from ..scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, ProjectIntegration, load_project
-else:
-    from .scripts import access_policy as access, catalog
-    from .scripts.config import ConfigError
-    from .scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, ProjectIntegration, load_project
+from .scripts import access_policy as access, catalog
+from .scripts.config import ConfigError
+from .scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, ProjectIntegration, load_project
 
 
 @dataclass(frozen=True)
@@ -73,7 +68,7 @@ def _environment():
 
 def _open(dags_root):
     root = Path(dags_root).resolve()
-    if __package__ != "etl.airflow_dags" and Path(__file__).resolve() != root / "ora_pg_etl/core/runtime.py":
+    if __package__ == "ora_pg_etl.core" and Path(__file__).resolve() != root / "ora_pg_etl/core/runtime.py":
         raise ConfigError("Библиотека и настройки из разных каталогов поставки")
     return catalog.Catalog.open(root)
 

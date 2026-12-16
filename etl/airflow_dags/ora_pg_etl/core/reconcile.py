@@ -4,10 +4,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 import re
 
-if __package__ == "etl.airflow_dags":
-    from ..dags.etl_reconcile import marker
-else:
-    from .etl_reconcile import marker
+from .etl_reconcile import marker
 
 
 class ReconcileError(RuntimeError):

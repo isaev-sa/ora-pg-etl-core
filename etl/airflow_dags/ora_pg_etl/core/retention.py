@@ -8,12 +8,8 @@ import re
 
 from . import runtime
 
-if __package__ == "etl.airflow_dags":
-    from ..dags.etl_retention import execute_retention
-    from ..scripts.access_policy import PolicyError
-else:
-    from .etl_retention import execute_retention
-    from .scripts.access_policy import PolicyError
+from .etl_retention import execute_retention
+from .scripts.access_policy import PolicyError
 
 
 _DAG_ID = "ora_pg_etl_retention"

@@ -9,7 +9,7 @@ import unittest
 
 import yaml
 
-from etl.scripts.pushdown import Source, Unconfirmed, verify_pushdown
+from etl.airflow_dags.ora_pg_etl.core.scripts.pushdown import Source, Unconfirmed, verify_pushdown
 if __package__:
     from .test_profiles import BASE, MATRIX
 else:
@@ -51,10 +51,10 @@ def audit(event, args):
     if event in ('socket.connect', 'socket.getaddrinfo'):
         raise RuntimeError(event)
 sys.addaudithook(audit)
-sys.path[:0] = [sys.argv.pop(1), 'etl/scripts']
+sys.path[:0] = [sys.argv.pop(1), 'etl/airflow_dags/ora_pg_etl/core/scripts']
 for module in ('airflow', 'psycopg', 'psycopg2', 'pglast'):
     assert importlib.util.find_spec(module) is None
-runpy.run_path('etl/scripts/check.py', run_name='__main__')
+runpy.run_path('etl/airflow_dags/ora_pg_etl/core/scripts/check.py', run_name='__main__')
 """
         from importlib.util import find_spec
         for name in ("yaml", "croniter", "dateutil", "six", "pytz", "tzdata"):

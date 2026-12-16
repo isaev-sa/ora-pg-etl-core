@@ -4,12 +4,8 @@ from pathlib import Path
 
 from . import runtime
 
-if __package__ == "etl.airflow_dags":
-    from ..dags.etl_load import LoadStopped, run_load
-    from ..dags.etl_reconcile import Guard
-else:
-    from .etl_load import LoadStopped, run_load
-    from .etl_reconcile import Guard
+from .etl_load import LoadStopped, run_load
+from .etl_reconcile import Guard
 
 
 def _execute_load(*, project, flow_id, config_dir, ti):

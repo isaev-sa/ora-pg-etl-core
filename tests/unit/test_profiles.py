@@ -8,7 +8,7 @@ import unittest
 
 import yaml
 
-from etl.scripts.config import ConfigError, TableConfig, load_config
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import ConfigError, TableConfig, load_config
 
 
 SQL = Path(__file__).resolve().parents[2] / "etl" / "sql"

@@ -9,8 +9,8 @@ import unittest
 
 import yaml
 
-from etl.scripts.config import ConfigError, load_config
-from etl.scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, load_project, name_conflicts
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import ConfigError, load_config
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, load_project, name_conflicts
 if __package__:
     from .test_profiles import BASE, MATRIX
 else:
@@ -106,7 +106,7 @@ def audit(event, args):
 sys.addaudithook(audit)
 for module in ("airflow", "psycopg", "psycopg2", "pglast"):
     sys.modules[module] = None
-from etl.scripts.project_config import load_project
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import load_project
 load_project("billing", "PROD", "tests/fixtures/r10/02/shared/billing/etl/config")
 """
         subprocess.run([sys.executable, "-c", script], check=True, cwd=ROOT, timeout=15)

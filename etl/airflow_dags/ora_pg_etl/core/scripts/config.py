@@ -57,7 +57,7 @@ class ConfigError(ValueError):
     """Ошибка файла или записи без вывода исходных строк YAML."""
 
 
-_CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
+_CONFIG_DIR = Path(__file__).resolve().parents[4] / "config"
 _TABLE = {f.name: f for f in fields(TableConfig)}
 _PLANNING = {f.name: f for f in fields(Planning)}
 _FIELDS = _TABLE | _PLANNING

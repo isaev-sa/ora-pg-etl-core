@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
-from etl.dags.etl_retention import execute_retention, retention_task
-from etl.scripts.config import load_config
+from etl.airflow_dags.ora_pg_etl.core.etl_retention import execute_retention, retention_task
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import load_config
 
 
 class RetentionTask(unittest.TestCase):

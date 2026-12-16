@@ -83,10 +83,7 @@ def _database(operation):
     driver = tuple(map(int, version("psycopg2-binary").split(".")))
     if not (2, 9, 10) <= driver < (3,):
         raise ImportError
-    if __package__ == "etl.airflow_dags":
-        from ..scripts import project_db
-    else:
-        from .scripts import project_db
+    from .scripts import project_db
     return project_db
 
 

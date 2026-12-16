@@ -12,8 +12,8 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from etl.airflow_dags import runtime
-from etl.scripts import access_policy, catalog, config, project_config
+from etl.airflow_dags.ora_pg_etl.core import runtime
+from etl.airflow_dags.ora_pg_etl.core.scripts import access_policy, catalog, config, project_config
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"

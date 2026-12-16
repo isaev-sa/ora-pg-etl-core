@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, call, patch
 
-from etl.dags.etl_load import LoadStopped, UncertainLoad, execute_load, load_task, run_load
-from etl.dags.etl_reconcile import variable_key
-from etl.scripts.config import load_config
+from etl.airflow_dags.ora_pg_etl.core.etl_load import LoadStopped, UncertainLoad, execute_load, load_task, run_load
+from etl.airflow_dags.ora_pg_etl.core.etl_reconcile import variable_key
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import load_config
 
 
 LOAD = "CALL etl.load(%s, %s, %s, %s)"
@@ -200,7 +200,7 @@ class Load(unittest.TestCase):
 
     def test_close_errors_do_not_change_outcome(self):
         for call_error in (None, self.error):
-            with self.subTest(failure=bool(call_error)), self.assertLogs("etl.dags.etl_load", "WARNING"):
+            with self.subTest(failure=bool(call_error)), self.assertLogs("etl.airflow_dags.ora_pg_etl.core.etl_load", "WARNING"):
                 first, second = Mock(), Mock()
                 for conn in (first, second):
                     conn.close.side_effect = OSError()
@@ -227,7 +227,7 @@ class FailWithoutRetry(Exception):
 class Operator(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, ETL_ENV="dev"))
-        self.factory = self.enterContext(patch("etl.dags.etl_reconcile.Guard"))
+        self.factory = self.enterContext(patch("etl.airflow_dags.ora_pg_etl.core.etl_reconcile.Guard"))
         self.guard = self.factory.return_value
         self.guard.pending.return_value = False
         self.hook = Mock()
@@ -351,7 +351,7 @@ class Operator(unittest.TestCase):
 
     def test_interrupted_close_does_not_enable_retry(self):
         for phase in ("success", "COMMIT", "ROLLBACK"):
-            with self.subTest(phase=phase), self.assertLogs("etl.dags.etl_load", "WARNING"):
+            with self.subTest(phase=phase), self.assertLogs("etl.airflow_dags.ora_pg_etl.core.etl_load", "WARNING"):
                 self.hook.reset_mock()
                 conn = self.connect.return_value = Mock()
                 self.connect.side_effect = [conn, Mock()]

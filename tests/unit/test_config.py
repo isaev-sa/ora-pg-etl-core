@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from etl.scripts.config import ConfigError, load_config, select_tables
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import ConfigError, load_config, select_tables
 
 
 BASE = """\

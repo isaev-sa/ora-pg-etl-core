@@ -11,9 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from etl.airflow_dags import admin, reconcile, runtime
-from etl.scripts.catalog import compile_catalog
-from etl.scripts.project_db import GroupResult
+from etl.airflow_dags.ora_pg_etl.core import admin, reconcile, runtime
+from etl.airflow_dags.ora_pg_etl.core.scripts.catalog import compile_catalog
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import GroupResult
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"
 _APPLY = dict(project="billing", operation="apply")

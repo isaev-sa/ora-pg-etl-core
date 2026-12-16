@@ -12,7 +12,7 @@ from unittest.mock import Mock, call, patch
 
 import yaml
 
-from etl.scripts.catalog import compile_catalog
+from etl.airflow_dags.ora_pg_etl.core.scripts.catalog import compile_catalog
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"

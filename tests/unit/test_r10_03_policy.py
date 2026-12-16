@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from etl.scripts.access_policy import (
+from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import (
     PolicyError, authorize, load_policy, relation, verify_catalog, verify_retention, verify_session,
 )
 

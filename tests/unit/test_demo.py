@@ -2,7 +2,7 @@
 
 import unittest
 
-from etl.scripts.config import load_config
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import load_config
 
 
 class Demo(unittest.TestCase):

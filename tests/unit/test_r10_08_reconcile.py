@@ -7,7 +7,7 @@ import json
 import unittest
 from unittest.mock import Mock, call, patch
 
-from etl.airflow_dags import reconcile as api
+from etl.airflow_dags.ora_pg_etl.core import reconcile as api
 
 
 ENV = "DEV"

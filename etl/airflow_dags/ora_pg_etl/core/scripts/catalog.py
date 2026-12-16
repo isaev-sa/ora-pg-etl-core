@@ -91,15 +91,11 @@ def prepare_package(dags_root: str | Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise ConfigError("Для сборки нужен пустой каталог")
-    etl = Path(__file__).resolve().parents[1]
-    for directory in (_CORE.parent, _CORE, _CORE / "scripts"):
-        _write(root, directory / "__init__.py", b"")
-    for name in ("etl_load.py", "etl_retention.py", "etl_reconcile.py"):
-        _write(root, _CORE / name, _read(etl, Path("dags") / name))
-    for source, target in (("scripts", _CORE / "scripts"), ("airflow_dags", _CORE)):
-        for path in sorted((etl / source).glob("*.py")):
-            if path.name not in {"__init__.py", "build_dags.py"}:
-                _write(root, target / path.name, _read(etl, path.relative_to(etl)))
+    package = Path(__file__).resolve().parents[2]
+    for path in sorted(package.rglob("*.py")):
+        if path.name != "build_dags.py":
+            source = path.relative_to(package)
+            _write(root, _CORE.parent / source, _read(package, source))
     return root / _CORE
 
 
