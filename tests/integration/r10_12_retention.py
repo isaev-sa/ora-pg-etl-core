@@ -99,7 +99,10 @@ def _portions(lab):
         gate.commit()
         records = finish(CLEAN, run, tasks={CRM_TASK: "success", BILL_TASK: "success"})
         assert all(r["events"][-1] == "etl.retention" for r in records)
-        print("2/2/1/0", cutoff, xids, _rows())
+        # Последняя порция должна сохранить и строку ровно на границе.
+        remaining = _rows()
+        assert remaining == [6, 7, 8], remaining
+        print("2/2/1/0", cutoff, xids, remaining)
 
 
 def _failure(lab):
