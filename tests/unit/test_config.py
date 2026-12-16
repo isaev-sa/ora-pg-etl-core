@@ -98,17 +98,6 @@ class ReadConfig(unittest.TestCase):
         self.override.write_text(OVERRIDE + "  timezone: UTC\n", encoding="utf-8")
         self.assertEqual(self.read("qa-1")[0].planning.timezone, "UTC")
 
-    def test_spec_example_with_explicit_modes(self):
-        spec = Path(__file__).resolve().parents[2] / "specs" / "ЯДРО-ETL-ТЗ.md"
-        example = spec.read_text(encoding="utf-8").split("## 9. Обвязка")[1].split("```yaml\n")[1].split("```")[0]
-        self.base.write_text(example, encoding="utf-8")
-        incoming, outgoing = self.read()
-        self.assertEqual(incoming.table.load_mode, "incremental")
-        self.assertEqual(outgoing.table.write_mode, "replace")
-        self.assertEqual(outgoing.table.direction, "pg2oracle")
-        self.assertEqual(incoming.planning.postgres_conn_id, "lab")
-        self.assertEqual(outgoing.planning.postgres_conn_id, "lab")
-
     def test_invalid_environment(self):
         for env in ("", ".", "..", "../qa-1", "/tmp/test", "a/b", r"a\b", "a\x00b", 1):
             with self.subTest(env=env), self.assertRaisesRegex(ConfigError, "env"):

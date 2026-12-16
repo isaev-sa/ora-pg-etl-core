@@ -25,6 +25,20 @@ ENV = {"postgres": {"dwh": DB}, "integrations": []}
 
 
 class Examples(unittest.TestCase):
+    def test_spec_example(self):
+        spec = (ROOT / "specs/ЯДРО-ETL-ТЗ.md").read_text(encoding="utf-8")
+        section = spec.split("## 9. Обвязка")[1].split("## 10.")[0]
+        base, override = [part.split("```")[0] for part in section.split("```yaml\n")[1:]]
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "crm/etl/config"
+            (directory / "envs").mkdir(parents=True)
+            (directory / "integrations.base.yaml").write_text(base)
+            (directory / "envs/dev.yaml").write_text(override)
+            flow, = load_project("crm", "DEV", directory)
+            self.assertEqual(flow.dag_id, "crm_load_orders")
+            self.assertEqual(flow.table.load_mode, "incremental")
+            self.assertEqual(flow.admin_conn_id, "pg_crm_dev_admin")
+
     def test_original_sections(self):
         document = (ROOT / "docs/airflow-dags.md").read_text(encoding="utf-8")
         projects = {}
