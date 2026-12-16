@@ -1,41 +1,36 @@
 version: "3.8"
-# Все пароли этого контура тестовые. Сервисы доступны только с локального хоста.
+# Локальный тестовый контур с вымышленными данными. Все пароли тестовые.
 x-oracle: &oracle
-  LAB_PDB: ${LAB_PDB:-ORCLPDB1}
+  LAB_PDB: ${LAB_PDB:-XEPDB1}
   LAB_OWNER: ${LAB_OWNER:-DEMO_DATA}
   LAB_READER: ${LAB_READER:-DEMO_READER}
   LAB_WRITER: ${LAB_WRITER:-DEMO_WRITER}
   READ_PASS: TestRead421
   WRITE_PASS: TestWrite421
 
-x-postgres: &postgres
-  ETL_OWNER: ${ETL_OWNER:-etl_owner}
-  ETL_RUNNER: ${ETL_RUNNER:-etl_runner}
-  RUNNER_PASS: ${RUNNER_PASS:-TestRun421}
-  APP_OWNER: ${APP_OWNER:-app_owner}
-  APP_SCHEMA: ${APP_SCHEMA:-app_schema}
-  READ_SCHEMA: ${READ_SCHEMA:-oracle_read}
-  WRITE_SCHEMA: ${WRITE_SCHEMA:-oracle_write}
-  FILTER_SCHEMA: ${FILTER_SCHEMA:-oracle_filt}
-  READ_SERVER: ${READ_SERVER:-demo_read}
-  WRITE_SERVER: ${WRITE_SERVER:-demo_write}
-  AF_USER: ${AF_USER:-airflow}
-  AF_PASS: TestFlow421
+x-logins: &logins
+  RUN_PASS: TestR10Run
+  ADMIN_PASS: TestR10Admin
+  AF_PASS: TestR10Flow
 
 services:
   oracle:
     image: ${LAB_IMAGE:-container-registry.oracle.com/database/enterprise:19.3.0.0}
     environment:
       <<: *oracle
-      ORACLE_PDB: ${LAB_PDB:-ORCLPDB1}
-      ORACLE_PWD: TestOracle421
-      ORACLE_PASSWORD: TestOracle421
+      ORACLE_PDB: ${LAB_PDB:-XEPDB1}
+      ORACLE_PWD: TestR10Ora
+      ORACLE_PASSWORD: TestR10Ora
     ports: ["127.0.0.1:${ORA_PORT:-1521}:1521"]
     volumes:
       - ora-data:/opt/oracle/oradata
       - ./oracle/init:${LAB_SETUP:-/opt/oracle/scripts/setup}:ro
     healthcheck:
-      test: ["CMD-SHELL", "echo 'select count(*) from '$$LAB_OWNER'.catalog_src;' | sqlplus -s -L $$LAB_READER/$$READ_PASS@//localhost:1521/$$LAB_PDB | grep -Eq '^[[:space:]]*[0-9]+[[:space:]]*$$'"]
+      test:
+        - CMD-SHELL
+        - |
+          printf 'alter session set container = %s;\nselect count(*) from r10_billing.lab_seed where id=2;\n' "$$LAB_PDB" |
+            sqlplus -s -L / as sysdba | grep -Eq '^[[:space:]]*1[[:space:]]*$$'
       interval: 10s
       timeout: 8s
       retries: 90
@@ -46,10 +41,19 @@ services:
       context: .
       dockerfile: Dockerfile.pg
     environment:
-      <<: [*postgres, *oracle]
-      POSTGRES_DB: lab
-      POSTGRES_USER: ${PG_ADMIN:-postgres}
-      POSTGRES_PASSWORD: TestPg421
+      <<: [*logins, *oracle]
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: TestR10Pg
+      # Фикстуры SQL используют отдельные схемы и серверы в dwh.
+      ETL_OWNER: etl_owner
+      ETL_RUNNER: etl_runner
+      APP_OWNER: app_owner
+      APP_SCHEMA: ${APP_SCHEMA:-app_schema}
+      READ_SCHEMA: ${READ_SCHEMA:-oracle_read}
+      WRITE_SCHEMA: ${WRITE_SCHEMA:-oracle_write}
+      FILTER_SCHEMA: ${FILTER_SCHEMA:-oracle_filt}
+      READ_SERVER: ${READ_SERVER:-demo_read}
+      WRITE_SERVER: ${WRITE_SERVER:-demo_write}
     depends_on:
       oracle:
         condition: service_healthy
@@ -62,39 +66,41 @@ services:
       test:
         - CMD-SHELL
         - |
-          PGPASSWORD="$$RUNNER_PASS" psql -XqAt -h localhost -U "$$ETL_RUNNER" -d lab -v rs="$$READ_SERVER" -v ws="$$WRITE_SERVER" <<'SQL' | grep -qx t
-          SELECT 'etl.load(text,text,text,text)'::regprocedure IS NOT NULL
-             AND count(*) = 2
-          FROM pg_foreign_server
-          WHERE srvname IN (:'rs'::name, :'ws'::name);
-          SQL
+          for db in dwh analytics; do
+            PGPASSWORD="$$POSTGRES_PASSWORD" psql -XqAt -h localhost -U postgres -d "$$db" -c \
+              "select shobj_description(oid,'pg_database') from pg_database where datname=current_database()
+               and to_regprocedure('etl.load(text,text,text,text)') is not null
+               and to_regprocedure('etl.retention(text)') is not null
+               and to_regclass(case when current_database()='dwh' then 'crm.orders' else 'billing.payments' end) is not null" |
+              grep -Fxq "r10-dev-$$db" || exit 1
+          done
       interval: 5s
       timeout: 4s
       retries: 30
 
   airflow:
-    image: apache/airflow:2.9.3-python3.11
+    image: ${LAB_AIRFLOW_IMAGE:-ora-pg-etl-airflow:2.9.3}
+    build:
+      context: ./admin
+      network: none
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      <<: *postgres
-      PYTHONPATH: /opt/airflow
-      ETL_ENV: ${ETL_ENV:-dev}
+      <<: *logins
+      PYTHONPATH: /opt/airflow:/opt/airflow/dags
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__PARALLELISM: "4"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AF_USER:-airflow}:TestFlow421@postgres/airflow
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:TestR10Flow@postgres/airflow
       AIRFLOW__SECRETS__BACKEND: lab_secrets.LabBackend
-      WEB_USER: ${WEB_USER:-lab}
-      WEB_PASS: TestWeb421
+      WEB_USER: lab
+      WEB_PASS: TestR10Web
     volumes:
-      - ../etl/dags:/opt/airflow/dags:ro
-      - ../etl/scripts:/opt/airflow/etl/scripts:ro
-      - ${ETL_CONFIG_DIR:-../etl/config}:/opt/airflow/etl/config:ro
+      - ../etl/airflow_dags:/opt/airflow/dags:ro
       - ./lab_secrets.py:/opt/airflow/lab_secrets.py:ro
       - ./airflow.sh:/opt/airflow/lab.sh:ro
-      - ../tests/integration:/opt/airflow/tests:ro
     command: ["bash", "/opt/airflow/lab.sh"]
     ports: ["127.0.0.1:${AF_PORT:-18080}:8080"]
     healthcheck:
@@ -106,3 +112,9 @@ services:
 volumes:
   ora-data:
   pg-data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${LAB_SUBNET:-10.241.110.0/24}

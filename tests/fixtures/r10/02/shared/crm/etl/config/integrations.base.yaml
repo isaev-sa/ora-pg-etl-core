@@ -1,0 +1,25 @@
+- id: crm__clients
+  postgres: dwh
+  direction: oracle2pg
+  source: oracle_crm.clients
+  target: crm.clients
+  profile: State-incremental
+  key_cols: [id]
+  watermark_col: updated_at
+  retention_col: updated_at
+  retention_interval: 30 days
+  retention_batch: 10000
+  schedule: "0 * * * *"
+  timezone: Europe/Moscow
+  enabled: false
+
+- id: crm__export_results
+  postgres: dwh
+  direction: pg2oracle
+  source: crm.results
+  target: oracle_crm.results
+  profile: State-full
+  key_cols: [id]
+  schedule: "0 6 * * *"
+  timezone: Europe/Moscow
+  enabled: false

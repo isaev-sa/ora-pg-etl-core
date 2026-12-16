@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Р11.03. Установка в одноразовый PostgreSQL без сети и без подключения к Oracle.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+docker run --rm -i --pull=never --network none --user postgres \
+    --mount "type=bind,source=$PWD/etl/sql,target=/etl,readonly" \
+    --entrypoint bash ora-pg-etl-postgres:17.5 -s <<'CONTAINER'
+set -euo pipefail
+export PGDATA=/tmp/r11_install PGHOST=/tmp PGOPTIONS='-c client_min_messages=warning'
+initdb -A trust -E UTF8 -D "$PGDATA" >/dev/null
+pg_ctl -D "$PGDATA" -o "-k /tmp -c listen_addresses=''" -l /tmp/postgres.log -w start
+trap 'pg_ctl -D "$PGDATA" -m fast -w stop' EXIT
+
+query() {
+    psql -XqAt -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+
+install_etl() {
+    query -1 "$@" -f /etl/01_schema.sql -f /etl/02_load_oracle2pg.sql \
+        -f /etl/03_load_pg2oracle.sql -f /etl/04_retention.sql
+}
+
+expect_rejection() {
+    local expected=$1 output
+    shift
+    if output=$("$@" 2>&1) || [[ "$output" != *"$expected"* ]]; then
+        printf 'Ожидался отказ с текстом «%s», получено «%s»\n' "$expected" "$output" >&2
+        exit 1
+    fi
+}
+
+snapshot() {
+    query <<'SQL'
+SELECT xmin, * FROM etl.oracle_policy;
+SELECT xmin, * FROM etl.oracle_bindings;
+SELECT xmin, * FROM etl.table_config;
+TABLE etl.table_state;
+TABLE etl.row_state;
+TABLE etl.run_log;
+SELECT last_value, is_called FROM etl.run_log_run_id_seq;
+SQL
+}
+
+[[ $(query -c 'SHOW server_version_num') == 170005 ]]
+read_list='read_servers=["crm_read"]'
+write_list='write_servers=["crm_write"]'
+filter_list='filter_schemas=["filter_crm"]'
+single=(-v "$read_list" -v "$write_list" -v "$filter_list")
+old='rs, ws и filt запрещены'
+missing='read_servers, write_servers и filter_schemas вместе'
+expect_rejection "$old" install_etl -v rs=crm_read -v ws=crm_write -v filt=filter_crm
+[[ $(query -c "SELECT to_regnamespace('etl') IS NULL") == t ]]
+install_etl "${single[@]}"
+policy='SELECT project_mode,read_servers,write_servers,filter_schemas FROM etl.oracle_policy'
+[[ $(query -c "$policy") == 't|{crm_read}|{crm_write}|{filter_crm}' ]]
+before=$(snapshot)
+for obsolete in rs ws filt; do
+    expect_rejection "$old" install_etl "${single[@]}" -v "$obsolete=old_value"
+done
+expect_rejection "$missing" install_etl
+expect_rejection "$missing" install_etl -v "$write_list" -v "$filter_list"
+expect_rejection "$missing" install_etl -v "$read_list" -v "$filter_list"
+expect_rejection "$missing" install_etl -v "$read_list" -v "$write_list"
+expect_rejection 'JSON-массив' install_etl "${single[@]}" -v 'read_servers=[null]'
+expect_rejection 'повторное' install_etl "${single[@]}" -v 'read_servers=["a","a"]'
+expect_rejection 'distinct_fdw_servers' install_etl "${single[@]}" -v 'write_servers=["crm_read"]'
+[[ $(snapshot) == "$before" ]]
+
+# Сохранившийся старый признак не должен разрешать ни неподтверждённую
+# загрузку, ни обращение к чужой системе через dblink.
+query <<'SQL'
+CREATE EXTENSION oracle_fdw;
+CREATE SERVER crm_read FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver 'test');
+CREATE SERVER crm_write FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver 'test');
+-- Пароли тестовые. Сеансы Oracle этой проверке не нужны.
+CREATE USER MAPPING FOR etl_owner SERVER crm_read OPTIONS (user 'reader', password 'test_reader');
+CREATE USER MAPPING FOR etl_owner SERVER crm_write OPTIONS (user 'writer', password 'test_writer');
+GRANT USAGE ON FOREIGN SERVER crm_read, crm_write TO etl_owner;
+CREATE SCHEMA crm AUTHORIZATION etl_owner;
+SET ROLE etl_owner;
+CREATE FOREIGN TABLE crm.src (id int) SERVER crm_read OPTIONS (schema 'CRM', table 'SRC');
+CREATE FOREIGN TABLE crm.dst (id int OPTIONS (key 'true'))
+    SERVER crm_write OPTIONS (schema 'CRM', table 'DST');
+CREATE TABLE crm.local_rows (id int);
+INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode, delete_check_mode)
+VALUES ('crm__out', 'pg2oracle', 'crm.local_rows', 'crm.dst', 'State-replace', 'full', 'replace', 'none');
+UPDATE etl.oracle_policy SET project_mode = false;
+SQL
+load="SET ROLE etl_runner; CALL etl.load('crm__out');"
+expect_rejection 'не подтверждено' query -c "$load"
+visible='SET ROLE etl_owner; SELECT (SELECT count(*) FROM etl.oracle_sources),
+                                         (SELECT count(*) FROM etl.oracle_targets)'
+[[ $(query -c "$visible") == '1|1' ]]
+[[ $(query -c "BEGIN; ALTER FOREIGN TABLE crm.src OPTIONS (ADD dblink 'OTHER');
+    ALTER FOREIGN TABLE crm.dst OPTIONS (ADD dblink 'OTHER'); $visible; ROLLBACK") == '0|0' ]]
+query <<'SQL'
+SET ROLE etl_owner;
+SELECT etl.confirm_oracle_target('crm__out', 'crm.dst'::regclass, 'crm_write', 'CRM', 'DST');
+INSERT INTO etl.table_state (id, last_run_id) VALUES ('crm__out', 1);
+INSERT INTO etl.run_log (id, status) VALUES ('crm__out', 'ok');
+SQL
+expect_rejection 'не подтверждено' query -c "ALTER FOREIGN TABLE crm.dst OPTIONS (SET table 'OTHER'); $load"
+install_etl "${single[@]}"
+[[ $(query -c "$policy") == 't|{crm_read}|{crm_write}|{filter_crm}' ]]
+query -c 'SET ROLE etl_owner; SELECT etl.validate_relations(c) FROM etl.table_config c'
+before=$(snapshot)
+install_etl "${single[@]}"
+install_etl "${single[@]}"
+[[ $(snapshot) == "$before" ]]
+install_etl -v 'read_servers=["crm_read","billing_read"]' -v 'write_servers=[]' \
+    -v 'filter_schemas=["filter_crm","filter_billing"]'
+[[ $(query -c "$policy") == 't|{crm_read,billing_read}|{}|{filter_crm,filter_billing}' ]]
+[[ $(query -c "$visible") == '1|0' ]]
+echo 'Р11.03 PostgreSQL 17.5: установка, отказы, привязки и повторный init проверены'
+CONTAINER

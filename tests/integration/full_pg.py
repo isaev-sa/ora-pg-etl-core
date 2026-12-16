@@ -205,9 +205,11 @@ def check_failures():
                 FOR EACH ROW EXECUTE FUNCTION :"app".interfere();
         """)
     for table in ("snapshot", "changes"):
+        # TEMPORARY есть только у владельца ядра. Сам CALL в attempt
+        # по-прежнему начинается после переключения на runner.
         rejected("already exists", rf"""
             SELECT last_value+1 AS next FROM etl.run_log_run_id_seq \gset
-            SET LOCAL ROLE :"runner";
+            SET LOCAL ROLE :"owner";
             CREATE TEMP TABLE etl_{table}_:next (dummy int);
         """)
     seed_case("error", append=True)

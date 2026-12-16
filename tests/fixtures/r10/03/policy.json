@@ -1,0 +1,335 @@
+[
+  {
+    "project": "crm",
+    "env": "DEV",
+    "postgres": "dwh",
+    "installation": "r10-dev-dwh",
+    "database": "dwh",
+    "conn_id": "pg_crm_dev",
+    "admin_conn_id": "pg_crm_dev_admin",
+    "sources": [
+      "crm",
+      "oracle_crm",
+      "filter_crm"
+    ],
+    "targets": [
+      "crm",
+      "oracle_crm"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_crm.clients",
+        "server": "crm_read",
+        "system": "xe_dev",
+        "pdb": "XEPDB1",
+        "schema": "R10_CRM",
+        "table": "CLIENTS"
+      }
+    ],
+    "writes": [
+      {
+        "relation": "oracle_crm.results",
+        "server": "crm_write",
+        "system": "xe_dev",
+        "pdb": "XEPDB1",
+        "schema": "R10_CRM",
+        "table": "RESULTS"
+      }
+    ],
+    "runner_sha256": "13fe90a8108a073a323263eabad32fb082732b3f3ef11eac78917869a573350b",
+    "admin_sha256": "daa98ce97f40268bf6d5211838d0dd61b5c33f56f30deb52ade3543de3db9def"
+  },
+  {
+    "project": "billing",
+    "env": "DEV",
+    "postgres": "dwh",
+    "installation": "r10-dev-dwh",
+    "database": "dwh",
+    "conn_id": "pg_billing_dev",
+    "admin_conn_id": "pg_billing_dev_admin",
+    "sources": [
+      "billing",
+      "oracle_billing",
+      "filter_billing"
+    ],
+    "targets": [
+      "billing",
+      "oracle_billing"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_billing.clients",
+        "server": "billing_read",
+        "system": "xe_dev",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "CLIENTS"
+      }
+    ],
+    "writes": [
+      {
+        "relation": "oracle_billing.balances",
+        "server": "billing_write",
+        "system": "xe_dev",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "BALANCES"
+      }
+    ],
+    "runner_sha256": "ad7a53c8cd9c50cc896df84b1d1618a1038c648a8c3b092917aa3933993bfd54",
+    "admin_sha256": "78bd464f22922f4a23e0570fc5b19cdbeae76b9b4f2cc781bea623e4026330e9"
+  },
+  {
+    "project": "billing",
+    "env": "DEV",
+    "postgres": "analytics",
+    "installation": "r10-dev-analytics",
+    "database": "analytics",
+    "conn_id": "pg_analytics_dev",
+    "admin_conn_id": "pg_analytics_dev_admin",
+    "sources": [
+      "billing",
+      "oracle_billing",
+      "filter_billing"
+    ],
+    "targets": [
+      "billing",
+      "oracle_billing"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_billing.payments",
+        "server": "billing_read",
+        "system": "xe_dev",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "PAYMENTS"
+      }
+    ],
+    "writes": [],
+    "runner_sha256": "33fa63ccbbb4c2a44862586db97159d72d2e200d77d59f53120c95c05ae431a1",
+    "admin_sha256": "d78caa53ea384db6784599ed53a1aa5d665d81d8feb80c17e815c0b40e7b1a73"
+  },
+  {
+    "project": "crm",
+    "env": "STAGE",
+    "postgres": "dwh",
+    "installation": "r10-stage-dwh",
+    "database": "dwh",
+    "conn_id": "pg_crm_stage",
+    "admin_conn_id": "pg_crm_stage_admin",
+    "sources": [
+      "crm",
+      "oracle_crm",
+      "filter_crm"
+    ],
+    "targets": [
+      "crm",
+      "oracle_crm"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_crm.clients",
+        "server": "crm_read",
+        "system": "xe_stage",
+        "pdb": "XEPDB1",
+        "schema": "R10_CRM",
+        "table": "CLIENTS"
+      }
+    ],
+    "writes": [
+      {
+        "relation": "oracle_crm.results",
+        "server": "crm_write",
+        "system": "xe_stage",
+        "pdb": "XEPDB1",
+        "schema": "R10_CRM",
+        "table": "RESULTS"
+      }
+    ],
+    "runner_sha256": "13fe90a8108a073a323263eabad32fb082732b3f3ef11eac78917869a573350b",
+    "admin_sha256": "daa98ce97f40268bf6d5211838d0dd61b5c33f56f30deb52ade3543de3db9def"
+  },
+  {
+    "project": "billing",
+    "env": "STAGE",
+    "postgres": "dwh",
+    "installation": "r10-stage-dwh",
+    "database": "dwh",
+    "conn_id": "pg_billing_stage",
+    "admin_conn_id": "pg_billing_stage_admin",
+    "sources": [
+      "billing",
+      "oracle_billing",
+      "filter_billing"
+    ],
+    "targets": [
+      "billing",
+      "oracle_billing"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_billing.clients",
+        "server": "billing_read",
+        "system": "xe_stage",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "CLIENTS"
+      }
+    ],
+    "writes": [
+      {
+        "relation": "oracle_billing.balances",
+        "server": "billing_write",
+        "system": "xe_stage",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "BALANCES"
+      }
+    ],
+    "runner_sha256": "ad7a53c8cd9c50cc896df84b1d1618a1038c648a8c3b092917aa3933993bfd54",
+    "admin_sha256": "78bd464f22922f4a23e0570fc5b19cdbeae76b9b4f2cc781bea623e4026330e9"
+  },
+  {
+    "project": "billing",
+    "env": "STAGE",
+    "postgres": "analytics",
+    "installation": "r10-stage-analytics",
+    "database": "analytics",
+    "conn_id": "pg_analytics_stage",
+    "admin_conn_id": "pg_analytics_stage_admin",
+    "sources": [
+      "billing",
+      "oracle_billing",
+      "filter_billing"
+    ],
+    "targets": [
+      "billing",
+      "oracle_billing"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_billing.payments",
+        "server": "billing_read",
+        "system": "xe_stage",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "PAYMENTS"
+      }
+    ],
+    "writes": [],
+    "runner_sha256": "33fa63ccbbb4c2a44862586db97159d72d2e200d77d59f53120c95c05ae431a1",
+    "admin_sha256": "d78caa53ea384db6784599ed53a1aa5d665d81d8feb80c17e815c0b40e7b1a73"
+  },
+  {
+    "project": "crm",
+    "env": "PROD",
+    "postgres": "dwh",
+    "installation": "r10-prod-dwh",
+    "database": "dwh",
+    "conn_id": "pg_crm_prod",
+    "admin_conn_id": "pg_crm_prod_admin",
+    "sources": [
+      "crm",
+      "oracle_crm",
+      "filter_crm"
+    ],
+    "targets": [
+      "crm",
+      "oracle_crm"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_crm.clients",
+        "server": "crm_read",
+        "system": "xe_prod",
+        "pdb": "XEPDB1",
+        "schema": "R10_CRM",
+        "table": "CLIENTS"
+      }
+    ],
+    "writes": [
+      {
+        "relation": "oracle_crm.results",
+        "server": "crm_write",
+        "system": "xe_prod",
+        "pdb": "XEPDB1",
+        "schema": "R10_CRM",
+        "table": "RESULTS"
+      }
+    ],
+    "runner_sha256": "13fe90a8108a073a323263eabad32fb082732b3f3ef11eac78917869a573350b",
+    "admin_sha256": "daa98ce97f40268bf6d5211838d0dd61b5c33f56f30deb52ade3543de3db9def"
+  },
+  {
+    "project": "billing",
+    "env": "PROD",
+    "postgres": "dwh",
+    "installation": "r10-prod-dwh",
+    "database": "dwh",
+    "conn_id": "pg_billing_prod",
+    "admin_conn_id": "pg_billing_prod_admin",
+    "sources": [
+      "billing",
+      "oracle_billing",
+      "filter_billing"
+    ],
+    "targets": [
+      "billing",
+      "oracle_billing"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_billing.clients",
+        "server": "billing_read",
+        "system": "xe_prod",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "CLIENTS"
+      }
+    ],
+    "writes": [
+      {
+        "relation": "oracle_billing.balances",
+        "server": "billing_write",
+        "system": "xe_prod",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "BALANCES"
+      }
+    ],
+    "runner_sha256": "ad7a53c8cd9c50cc896df84b1d1618a1038c648a8c3b092917aa3933993bfd54",
+    "admin_sha256": "78bd464f22922f4a23e0570fc5b19cdbeae76b9b4f2cc781bea623e4026330e9"
+  },
+  {
+    "project": "billing",
+    "env": "PROD",
+    "postgres": "analytics",
+    "installation": "r10-prod-analytics",
+    "database": "analytics",
+    "conn_id": "pg_analytics_prod",
+    "admin_conn_id": "pg_analytics_prod_admin",
+    "sources": [
+      "billing",
+      "oracle_billing",
+      "filter_billing"
+    ],
+    "targets": [
+      "billing",
+      "oracle_billing"
+    ],
+    "reads": [
+      {
+        "relation": "oracle_billing.payments",
+        "server": "billing_read",
+        "system": "xe_prod",
+        "pdb": "XEPDB1",
+        "schema": "R10_BILLING",
+        "table": "PAYMENTS"
+      }
+    ],
+    "writes": [],
+    "runner_sha256": "33fa63ccbbb4c2a44862586db97159d72d2e200d77d59f53120c95c05ae431a1",
+    "admin_sha256": "d78caa53ea384db6784599ed53a1aa5d665d81d8feb80c17e815c0b40e7b1a73"
+  }
+]

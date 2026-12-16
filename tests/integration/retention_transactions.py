@@ -123,9 +123,9 @@ def row_wait(oid, holder, runner):
 def procedure():
     """Открывает отдельный autocommit-сеанс runner. Сохраняет SQLSTATE и текст отказа."""
     with TemporaryFile() as errors, session(autocommit=True, stderr=errors) as send:
-        send(r"\connect - :runner")
+        send(r"\connect - :runner_login")
         send("SET statement_timeout='30s';")
-        runner = int(send("SELECT pg_backend_pid() WHERE current_user=:'runner';", fetch=True))
+        runner = int(send("SELECT pg_backend_pid() WHERE current_user=:'runner_login';", fetch=True))
         send(r"\set ON_ERROR_STOP off")
 
         def run(reason=None, code="P0001"):

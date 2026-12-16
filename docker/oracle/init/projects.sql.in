@@ -1,0 +1,78 @@
+whenever sqlerror exit failure rollback
+whenever oserror exit failure rollback
+set verify off
+alter session set container = &1;
+
+-- Только вымышленные пользователи и тестовые пароли для этого стенда.
+declare
+  procedure ensure_user(p_name varchar2, p_options varchar2) is
+    v_count number;
+  begin
+    select count(*) into v_count from dba_users where username = p_name;
+    if v_count = 0 then
+      execute immediate 'create user ' || p_name || ' ' || p_options;
+    end if;
+  end;
+  procedure ensure_table(p_owner varchar2, p_name varchar2, p_key varchar2) is
+    v_count number;
+  begin
+    select count(*) into v_count from dba_tables where owner = p_owner and table_name = p_name;
+    if v_count = 0 then
+      -- Первый INSERT по FDW в SERIALIZABLE требует уже выделенного сегмента.
+      execute immediate 'create table ' || p_owner || '.' || p_name ||
+        ' (' || p_key || ' number(9) primary key, label varchar2(60), updated_at timestamp) segment creation immediate';
+    end if;
+  end;
+begin
+  ensure_user('R10_CRM', 'no authentication quota unlimited on users');
+  ensure_user('R10_BILLING', 'no authentication quota unlimited on users');
+  ensure_user('CRM_READER', 'identified by "TestCrmRead"');
+  ensure_user('CRM_WRITER', 'identified by "TestCrmWrite"');
+  ensure_user('BILLING_READER', 'identified by "TestBillRead"');
+  ensure_user('BILLING_WRITER', 'identified by "TestBillWrite"');
+  ensure_table('R10_CRM', 'CLIENTS', 'ID');
+  ensure_table('R10_CRM', 'PRODUCTS', 'ID');
+  ensure_table('R10_CRM', 'ORDERS', 'ID');
+  ensure_table('R10_CRM', 'RESULTS', 'ID');
+  ensure_table('R10_BILLING', 'CLIENTS', 'ID');
+  ensure_table('R10_BILLING', 'BALANCES', 'ID');
+  ensure_table('R10_BILLING', 'PAYMENTS', 'PAYMENT_ID');
+  ensure_table('R10_BILLING', 'LAB_SEED', 'ID');
+end;
+/
+grant create session to crm_reader, crm_writer, billing_reader, billing_writer;
+grant select on r10_crm.clients to crm_reader;
+grant select on r10_crm.products to crm_reader;
+grant select on r10_crm.orders to crm_reader;
+grant select on r10_billing.clients to billing_reader;
+grant select on r10_billing.payments to billing_reader;
+grant select, insert, delete on r10_crm.results to crm_writer;
+grant select, insert, delete on r10_billing.balances to billing_writer;
+
+-- Метка фиксируется вместе со снимком, удалённые данные при повторе не восстанавливаются.
+declare
+  v_done number;
+begin
+  select count(*) into v_done from r10_billing.lab_seed where id = 1;
+  if v_done = 0 then
+    insert into r10_crm.clients values (1, 'oak', timestamp '2026-01-01 00:00:00');
+    insert into r10_crm.clients values (2, 'fir', timestamp '2026-01-02 00:00:00');
+    insert into r10_billing.clients values (11, 'pine', timestamp '2026-01-03 00:00:00');
+    insert into r10_billing.clients values (12, 'birch', timestamp '2026-01-04 00:00:00');
+    insert into r10_billing.payments values (21, 'lake', timestamp '2026-01-05 00:00:00');
+    insert into r10_billing.payments values (22, 'hill', timestamp '2026-01-06 00:00:00');
+    insert into r10_billing.lab_seed (id) values (1);
+  end if;
+  -- Своя метка для новых объектов, в том числе на уже заполненном томе.
+  select count(*) into v_done from r10_billing.lab_seed where id = 2;
+  if v_done = 0 then
+    insert into r10_crm.products values (51, 'pen', timestamp '2026-02-01 00:00:00');
+    insert into r10_crm.products values (52, 'paper', timestamp '2026-02-02 00:00:00');
+    insert into r10_crm.orders values (61, 'case', timestamp '2026-02-03 00:00:00');
+    insert into r10_crm.orders values (62, 'box', timestamp '2026-02-04 00:00:00');
+    insert into r10_billing.lab_seed (id) values (2);
+  end if;
+end;
+/
+commit;
+exit success

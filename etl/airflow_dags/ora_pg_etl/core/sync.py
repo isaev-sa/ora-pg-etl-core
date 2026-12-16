@@ -1,0 +1,268 @@
+"""Синхронизация YAML и ручное управление одной и той же регистрацией."""
+
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+
+from . import runtime
+from .etl_reconcile import marker
+
+_DAG = "ora_pg_etl_sync"
+_UNCERTAIN = {"applying", "unknown"}
+
+
+@contextmanager
+def _writer():
+    from airflow import settings
+    from sqlalchemy import text
+
+    # У admin и sync разные dag_id. Один писатель для всего цикла, включая
+    # промежутки между фиксацией в ETL и подтверждением в metastore.
+    # create_session() повторно использует сеанс потока. Фиксация Variable
+    # в нём не должна снимать блокировку, поэтому соединение выделенное.
+    with settings.engine.begin() as connection:
+        if not connection.execute(text("SELECT pg_try_advisory_xact_lock(4543564, -11)")).scalar():
+            raise runtime.ConfigError("Уже выполняется сверка регистрации")
+        yield
+
+
+def _running(rows):
+    from airflow.models import DagRun, TaskInstance as TI
+    from airflow.utils.session import create_session
+    from sqlalchemy import and_, or_
+
+    dags = [r.dag_id for r in rows]
+    tasks = ["clean_" + r.flow_id for r in rows]
+    with create_session() as session:
+        queued = session.query(DagRun).filter(DagRun.dag_id.in_(dags), DagRun.state == "queued").count()
+        states = session.query(TI.state).filter(
+            or_(TI.dag_id.in_(dags), and_(TI.dag_id == "ora_pg_etl_retention", TI.task_id.in_(tasks))),
+            TI.state.in_(["running", "queued", "restarting", "scheduled", "up_for_retry"])).all()
+    # Пауза может удерживать queued неограниченно. Такую задачу остановит
+    # проверка исходной версии, когда планировщик снова выдаст её исполнителю.
+    if queued or states:
+        print("ETL_QUEUE", queued, [state for state, in states])
+    return any(state in ("running", "restarting") for state, in states)
+
+
+def _status(rows, phase):
+    new = [replace(r, phase=phase) for r in rows]
+    runtime.transition(zip(rows, new))
+    return new
+
+
+def _fresh(snapshot, rows):
+    current = runtime.parse_projects(snapshot.root)
+    fresh = {f.table.id: runtime.candidate(f, current.policy) for f in current.flows}
+    if (current.env != snapshot.env or current.code != snapshot.code or any(
+            r.flow_id not in fresh or fresh[r.flow_id].registration != r.registration for r in rows)):
+        raise runtime.ConfigError("Во время регистрации изменилась конфигурация")
+
+
+def _process(snapshot, flows, known, database, connect, operation):
+    group = flows[0].postgres
+    project = flows[0].project
+    wanted = [runtime.candidate(f, snapshot.policy) for f in flows]
+
+    def report(status, message):
+        return database.GroupResult(group, status, (message,))
+
+    def perform(action, rows):
+        result, = database.run_groups(action, snapshot.flows, snapshot.policy, connect,
+                                      project=project, postgres=group, ids={r.flow_id for r in rows})
+        return result
+
+    # Смена физической БД не переносит состояние и привязки из прежней БД.
+    # Запрет действует и при восстановлении ранее удалённой записи.
+    changes, uncertain, stable, existing = [], [], [], []
+    for new, flow in zip(wanted, flows):
+        old = known.get(new.flow_id)
+        # Если сохранился только признак сверки, по новому YAML нельзя
+        # установить, в какой БД выполнялась исходная попытка.
+        if old is None and operation != "check" and marker(new.env, new.flow_id):
+            return report("rejected", f"{new.flow_id} — восстановите исходную регистрацию для сверки")
+        if old and (old.project != new.project or old.database != new.database):
+            runtime.transition([(old, replace(old, phase=old.phase if old.phase in _UNCERTAIN else "blocked"))])
+            return report("rejected", f"{new.flow_id} — смена проекта или БД требует отдельной миграции")
+        if old and old.phase in _UNCERTAIN:
+            uncertain.append(old)
+        phase = "ready" if flow.table.enabled else "disabled"
+        if old and old.phase == phase and old.registration == new.registration:
+            if old.schedule != new.schedule:
+                stable.append((old, replace(old, schedule=new.schedule)))
+            existing.append((old, new))
+            continue
+        changes.append((old, new))
+
+    if operation == "apply" and existing:
+        checked = perform("check", [new for old, new in existing])
+        if not checked.ok:
+            changes.extend((old, new) for old, new in existing
+                           if not checked.failed_ids or old.flow_id in checked.failed_ids)
+        elif not changes:
+            return report("committed", "Изменений регистрации нет")
+    if operation == "check":
+        checked = perform("check", wanted)
+        if not checked.ok:
+            # После обнаружения расхождения нельзя полагаться на прежнее
+            # подтверждение, даже если сам YAML не менялся. При общем отказе
+            # сеанса результат недостоверен для всей выбранной группы.
+            runtime.transition([
+                (old, replace(old, phase="blocked"))
+                for old, new in existing + changes
+                if old and old.phase == "ready"
+                and (not checked.failed_ids or old.flow_id in checked.failed_ids)
+            ])
+            return checked
+        changes = [(old, new) for old, new in changes if old and old.phase in _UNCERTAIN]
+        if not changes:
+            return checked
+    if operation == "sync" and stable:
+        runtime.transition(stable, pause=False)
+    if not changes:
+        return report("ok", "Изменений регистрации нет")
+
+    if uncertain and operation == "sync":
+        runtime.transition([(old, old if old in uncertain else new) for old, new in changes])
+        # При потере результата COMMIT даже совпавшие поля требуют участия оператора.
+        perform("check", uncertain)
+        return report("unknown", "Требуется ручная сверка регистрации через admin")
+
+    rows = [new for old, new in changes]
+    verifying = operation == "sync" and all(
+        old and old.phase == "verify" and old.registration == new.registration for old, new in changes)
+    if operation != "check":
+        if uncertain:
+            perform("check", uncertain)
+        if verifying:
+            rows = [old for old, new in changes]
+        else:
+            runtime.transition(changes)
+    if _running(rows) or any(marker(r.env, r.flow_id) for r in rows):
+        return report("busy", "Дождитесь завершения операции или сверки загрузки")
+    _fresh(snapshot, rows)
+    if operation != "check" and not verifying:
+        rows = _status(rows, "applying")
+        applied = perform("apply", rows)
+        if not applied.ok:
+            _status(rows, "unknown" if applied.status == "unknown" else "pending")
+            return applied
+        rows = _status(rows, "verify")
+    checked = perform("check", rows)
+    if not checked.ok:
+        return checked
+    _fresh(snapshot, rows)
+    enabled = {f.table.id for f in flows if f.table.enabled}
+    approved = [replace(r, phase="ready" if r.flow_id in enabled else "disabled") for r in rows]
+    previous = [old for old, new in changes] if operation == "check" else rows
+    runtime.transition(zip(previous, approved))
+    return report("ok" if operation == "check" else "committed",
+                  "Регистрация проверена, загрузки на паузе: " + ", ".join(r.flow_id for r in rows))
+
+
+def manage(snapshot, database, connect, *, operation="sync", project=None, flow_id=None, postgres=None):
+    """Применяет выбранные группы либо выполняет ручную сверку.
+
+    Возвращает результаты каждой логической БД. Сбой одной группы не откатывает
+    остальные. При недоступной блокировке писателя прекращает весь цикл.
+    """
+    if operation not in ("sync", "check", "apply"):
+        raise runtime.ConfigError("Неизвестная операция регистрации")
+    groups = defaultdict(list)
+    results = []
+    with _writer():
+        # У DagModel общая пауза для всех сред. Возврат к прежней среде
+        # не должен оживить её старый допуск после включения DAG в другой.
+        for env in runtime.ENVIRONMENTS:
+            if env == snapshot.env:
+                continue
+            previous = runtime.records(env, corrupt=set())
+            revoke = [(old, replace(old, phase="blocked"))
+                      for old in previous.values() if old.phase == "ready"]
+            if revoke:
+                runtime.transition(revoke)
+        corrupt = set()
+        known = runtime.records(snapshot.env, corrupt=corrupt)
+        if operation == "sync":
+            broken = {p.project for p in snapshot.projects if p.errors}
+            for name in sorted(broken):
+                results.append(database.GroupResult(name, "failed", (f"Проверьте YAML и политику {name}",)))
+            live = {f.table.id for f in snapshot.flows}
+            for old in known.values():
+                if old.flow_id not in live:
+                    phase = "blocked" if old.project in broken else "removed"
+                    if old.phase in _UNCERTAIN:
+                        phase = old.phase
+                    try:
+                        runtime.transition([(old, replace(old, phase=phase))])
+                    except Exception as exc:
+                        results.append(database.GroupResult(old.project, "failed", (
+                            f"Не удалось заблокировать {old.flow_id} ({type(exc).__name__})",)))
+            for key in sorted(corrupt - {runtime.record_key(snapshot.env, fid) for fid in live}):
+                results.append(database.GroupResult("metadata", "failed", (f"Повреждена Variable {key}",)))
+        for flow in snapshot.flows:
+            if ((project is None or project == flow.project)
+                    and (flow_id is None or flow_id == flow.table.id)
+                    and (postgres is None or postgres == flow.postgres)):
+                groups[flow.project, flow.postgres].append(flow)
+        for (name, group), flows in groups.items():
+            try:
+                damaged = [f.table.id for f in flows if runtime.record_key(snapshot.env, f.table.id) in corrupt]
+                if damaged:
+                    result = database.GroupResult(group, "failed", (
+                        f"Повреждена запись допуска {', '.join(damaged)}. Нужна ручная проверка",))
+                else:
+                    result = _process(snapshot, flows, known, database, connect, operation)
+            except Exception as exc:
+                result = database.GroupResult(group, "failed", (f"Сбой сверки ({type(exc).__name__})",))
+            if operation == "sync":
+                print("ETL_SYNC", json.dumps(dict(project=name, postgres=group, status=result.status,
+                                                messages=result.messages), ensure_ascii=False), flush=True)
+            results.append(result)
+    return tuple(results)
+
+
+def _run(root, run_id):
+    from .admin import _connect, _database
+
+    snapshot = runtime.parse_projects(root)
+    runtime._check_run(snapshot.binding, _DAG, "sync", run_id, ())
+    results = manage(snapshot, _database("check"), _connect)
+    for item in results:
+        if not item.ok:
+            print("ETL_SYNC", item.postgres, item.status, *item.messages)
+    if any(not item.ok and item.status != "busy" for item in results):
+        raise runtime.ConfigError("Синхронизация неполна. Проверьте статусы проектов")
+
+
+def _external(root, run_id):
+    from ora_pg_etl.core.sync import _run
+    _run(root, run_id)
+
+
+def build_sync(dags_root):
+    """Создаёт минутный DAG. Отказ среды или политики исключает импорт."""
+    from airflow import DAG
+    from airflow.operators.python import ExternalPythonOperator
+    from airflow.timetables.trigger import CronTriggerTimetable
+    import pendulum
+
+    root = Path(dags_root).resolve()
+    snapshot = runtime.parse_projects(root)
+    with DAG(
+        _DAG, schedule=CronTriggerTimetable("* * * * *", timezone="UTC"),
+        start_date=pendulum.datetime(2025, 1, 1, tz="UTC"),
+        catchup=False, max_active_runs=1, is_paused_upon_creation=False,
+        auto_register=False, tags=["etl", "sync"],
+        access_control={"Admin": {"can_read", "can_edit"}},
+    ) as dag:
+        ExternalPythonOperator(
+            task_id="sync", task_display_name=snapshot.binding.task_display_name("sync"),
+            python=os.environ.get("ORA_PG_ETL_ADMIN_PYTHON", "/opt/airflow/admin/bin/python"),
+            python_callable=_external, op_args=[str(root)], retries=0,
+            do_xcom_push=False, show_return_value_in_logs=False,
+        )
+    return dag

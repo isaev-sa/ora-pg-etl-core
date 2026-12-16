@@ -1,74 +1,54 @@
--- PostgreSQL усекает длинные идентификаторы. Сравниваем фактические имена до DDL.
-SELECT :'rs'::name = :'ws'::name AS same_server \gset
-\if :same_server
-    DO $$ BEGIN RAISE EXCEPTION 'READ_SERVER и WRITE_SERVER должны различаться'; END $$;
-\endif
+-- Изолированные фикстуры прямых SQL-вызовов §12, только для dwh.
+-- Объекты демопроектов используются отдельно через Airflow.
+\getenv app_owner APP_OWNER
+\getenv app APP_SCHEMA
+\getenv src READ_SCHEMA
+\getenv dst WRITE_SCHEMA
+\getenv ora LAB_OWNER
+\getenv reader LAB_READER
+\getenv writer LAB_WRITER
+\getenv read_pass READ_PASS
+\getenv write_pass WRITE_PASS
 
--- Отдельная база метаданных Airflow, без прав на данные ETL.
-SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'af_user', :'af_pass')
-WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'af_user')
-\gexec
-SELECT format('CREATE DATABASE airflow OWNER %I', :'af_user')
-WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'airflow')
-\gexec
-
-BEGIN;
-\i /etl/01_schema.sql
-\i /etl/02_load_oracle2pg.sql
-\i /etl/03_load_pg2oracle.sql
-\i /etl/04_retention.sql
-ALTER ROLE :"etl_runner" LOGIN PASSWORD :'runner_pass';
-SELECT format('CREATE ROLE %I NOLOGIN', :'app_owner')
-WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_owner')
-\gexec
 CREATE SCHEMA IF NOT EXISTS :"app" AUTHORIZATION :"app_owner";
 CREATE SCHEMA IF NOT EXISTS :"src" AUTHORIZATION :"etl_owner";
 CREATE SCHEMA IF NOT EXISTS :"dst" AUTHORIZATION :"etl_owner";
-CREATE SCHEMA IF NOT EXISTS :"filt" AUTHORIZATION :"etl_owner";
-CREATE EXTENSION IF NOT EXISTS oracle_fdw;
--- По умолчанию функции расширения исполнимы для PUBLIC, включая oracle_execute.
-SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', d.objid::regprocedure)
-FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
-WHERE d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
-  AND e.extname = 'oracle_fdw' AND d.deptype = 'e'
-\gexec
--- Только владелец загрузки может сбросить снимок oracle_fdw своего сеанса.
-GRANT EXECUTE ON FUNCTION public.oracle_close_connections() TO :"etl_owner";
-CREATE SERVER IF NOT EXISTS :"rs" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
-CREATE SERVER IF NOT EXISTS :"ws" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
-GRANT USAGE ON FOREIGN SERVER :"rs", :"ws" TO :"etl_owner";
-CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"rs" OPTIONS (user :'reader', password :'read_pass');
-CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"ws" OPTIONS (user :'writer', password :'write_pass');
+CREATE SCHEMA IF NOT EXISTS :"fixture_filter" AUTHORIZATION :"etl_owner";
+CREATE SERVER IF NOT EXISTS :"fixture_read" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+CREATE SERVER IF NOT EXISTS :"fixture_write" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+GRANT USAGE ON FOREIGN SERVER :"fixture_read", :"fixture_write" TO :"etl_owner";
+CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"fixture_read" OPTIONS (user :'reader', password :'read_pass');
+CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"fixture_write" OPTIONS (user :'writer', password :'write_pass');
 
 SET LOCAL ROLE :"etl_owner";
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".state_src (id int, label text, changed_at timestamp)
-    SERVER :"rs" OPTIONS (schema :'ora', table 'STATE_SRC');
+    SERVER :"fixture_read" OPTIONS (schema :'ora', table 'STATE_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".versions_src (id int, label text, changed_at timestamp)
-    SERVER :"rs" OPTIONS (schema :'ora', table 'VERSIONS_SRC');
+    SERVER :"fixture_read" OPTIONS (schema :'ora', table 'VERSIONS_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".case_src (region_id int, id int, label text, changed_at timestamp)
-    SERVER :"rs" OPTIONS (schema :'ora', table 'CASE_SRC');
+    SERVER :"fixture_read" OPTIONS (schema :'ora', table 'CASE_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".history_src (label text)
-    SERVER :"rs" OPTIONS (schema :'ora', table 'HISTORY_SRC');
+    SERVER :"fixture_read" OPTIONS (schema :'ora', table 'HISTORY_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".event_src (label text, changed_at timestamp)
-    SERVER :"rs" OPTIONS (schema :'ora', table 'EVENT_SRC');
+    SERVER :"fixture_read" OPTIONS (schema :'ora', table 'EVENT_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".catalog_src (id int, label text, variant int)
-    SERVER :"rs" OPTIONS (schema :'ora', table 'CATALOG_SRC');
+    SERVER :"fixture_read" OPTIONS (schema :'ora', table 'CATALOG_SRC');
 CREATE FOREIGN TABLE IF NOT EXISTS :"dst".state_dst (
     id int OPTIONS (key 'true'), label text, changed_at timestamp
-) SERVER :"ws" OPTIONS (schema :'ora', table 'STATE_DST');
+) SERVER :"fixture_write" OPTIONS (schema :'ora', table 'STATE_DST');
 CREATE FOREIGN TABLE IF NOT EXISTS :"dst".keyed_dst (
     batch_no int OPTIONS (key 'true'), record_no int OPTIONS (key 'true'),
     region_id int, id int, label text, changed_at timestamp, note text, priority int
-) SERVER :"ws" OPTIONS (schema :'ora', table 'KEYED_DST');
+) SERVER :"fixture_write" OPTIONS (schema :'ora', table 'KEYED_DST');
 CREATE FOREIGN TABLE IF NOT EXISTS :"dst".event_dst (label text, changed_at timestamp)
-    SERVER :"ws" OPTIONS (schema :'ora', table 'EVENT_DST');
+    SERVER :"fixture_write" OPTIONS (schema :'ora', table 'EVENT_DST');
 CREATE FOREIGN TABLE IF NOT EXISTS :"dst".catalog_dst (id int OPTIONS (key 'true'), label text)
-    SERVER :"ws" OPTIONS (schema :'ora', table 'CATALOG_DST');
+    SERVER :"fixture_write" OPTIONS (schema :'ora', table 'CATALOG_DST');
 
-CREATE OR REPLACE VIEW :"filt".active_state AS SELECT * FROM :"src".state_src WHERE id > 50;
-CREATE OR REPLACE VIEW :"filt".catalog AS SELECT id, label FROM :"src".catalog_src WHERE variant = 1;
-CREATE OR REPLACE VIEW :"filt".catalog_empty AS SELECT id, label FROM :"src".catalog_src WHERE variant = 0;
-CREATE OR REPLACE VIEW :"filt".catalog_bad AS SELECT id, label FROM :"src".catalog_src WHERE variant = 2;
+CREATE OR REPLACE VIEW :"fixture_filter".active_state AS SELECT * FROM :"src".state_src WHERE id > 50;
+CREATE OR REPLACE VIEW :"fixture_filter".catalog AS SELECT id, label FROM :"src".catalog_src WHERE variant = 1;
+CREATE OR REPLACE VIEW :"fixture_filter".catalog_empty AS SELECT id, label FROM :"src".catalog_src WHERE variant = 0;
+CREATE OR REPLACE VIEW :"fixture_filter".catalog_bad AS SELECT id, label FROM :"src".catalog_src WHERE variant = 2;
 
 SET LOCAL ROLE :"app_owner";
 CREATE TABLE IF NOT EXISTS :"app".catalog_dst (id int CONSTRAINT positive_id CHECK (id > 0), label text);
@@ -137,17 +117,17 @@ RESET ROLE;
 -- oracle_fdw связывает колонки по позиции. Звёздочкой помечены поля
 -- физического ключа для DELETE, независимо от логического key_cols.
 WITH expected(schema_name, table_name, server_name, ora_user, columns) AS (
-    VALUES (:'src', 'state_src', :'rs', :'reader', 'id,label,changed_at'),
-           (:'src', 'versions_src', :'rs', :'reader', 'id,label,changed_at'),
-           (:'src', 'case_src', :'rs', :'reader', 'region_id,id,label,changed_at'),
-           (:'src', 'history_src', :'rs', :'reader', 'label'),
-           (:'src', 'event_src', :'rs', :'reader', 'label,changed_at'),
-           (:'src', 'catalog_src', :'rs', :'reader', 'id,label,variant'),
-           (:'dst', 'state_dst', :'ws', :'writer', 'id*,label,changed_at'),
-           (:'dst', 'keyed_dst', :'ws', :'writer',
+    VALUES (:'src', 'state_src', :'fixture_read', :'reader', 'id,label,changed_at'),
+           (:'src', 'versions_src', :'fixture_read', :'reader', 'id,label,changed_at'),
+           (:'src', 'case_src', :'fixture_read', :'reader', 'region_id,id,label,changed_at'),
+           (:'src', 'history_src', :'fixture_read', :'reader', 'label'),
+           (:'src', 'event_src', :'fixture_read', :'reader', 'label,changed_at'),
+           (:'src', 'catalog_src', :'fixture_read', :'reader', 'id,label,variant'),
+           (:'dst', 'state_dst', :'fixture_write', :'writer', 'id*,label,changed_at'),
+           (:'dst', 'keyed_dst', :'fixture_write', :'writer',
             'batch_no*,record_no*,region_id,id,label,changed_at,note,priority'),
-           (:'dst', 'event_dst', :'ws', :'writer', 'label,changed_at'),
-           (:'dst', 'catalog_dst', :'ws', :'writer', 'id*,label')
+           (:'dst', 'event_dst', :'fixture_write', :'writer', 'label,changed_at'),
+           (:'dst', 'catalog_dst', :'fixture_write', :'writer', 'id*,label')
 )
 SELECT EXISTS (
     SELECT FROM expected e
@@ -177,7 +157,7 @@ SELECT EXISTS (
 INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode, delete_check_mode, load_cols)
 SELECT prefix || suffix, direction, format('%I.%I', source_schema, 'catalog' || suffix)::regclass,
        format('%I.catalog_dst', target_schema)::regclass, 'State-replace', 'full', 'replace', 'none', cols
-FROM (VALUES ('in', 'oracle2pg', :'filt', :'app', NULL::text[]),
+FROM (VALUES ('in', 'oracle2pg', :'fixture_filter', :'app', NULL::text[]),
              ('out', 'pg2oracle', :'app', :'dst', ARRAY['label','id'])) AS f(prefix, direction, source_schema, target_schema, cols)
 CROSS JOIN (VALUES (''), ('_empty'), ('_bad')) AS variants(suffix)
 ON CONFLICT (id) DO NOTHING;
@@ -188,7 +168,7 @@ INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode,
                               delete_check_mode, key_cols, watermark_col, load_cols, enabled)
 SELECT prefix || '_' || scenario, direction,
        CASE WHEN scenario='state' AND direction='oracle2pg'
-            THEN format('%I.active_state', :'filt')::regclass
+            THEN format('%I.active_state', :'fixture_filter')::regclass
             ELSE format('%I.%I', source_schema, src_table)::regclass END,
        format('%I.%I', target_schema, dst_table)::regclass, profile,
        CASE WHEN profile='State-full' THEN 'full' ELSE 'incremental' END,
@@ -215,7 +195,9 @@ INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode,
                               retention_col, retention_interval, enabled)
 SELECT id, 'oracle2pg', format('%I.case_src', :'src')::regclass,
        format('%I.retention_dst', :'app')::regclass, profile, load_mode, 'upsert', 'none',
-       ARRAY['region_id','id'], watermark_col, NULL, 'changed_at', interval '30 days', false
+       ARRAY['region_id','id'], watermark_col, NULL,
+       CASE WHEN id='in_retention' THEN 'changed_at' END,
+       CASE WHEN id='in_retention' THEN interval '30 days' END, false
 FROM (VALUES ('in_retention', 'State-incremental', 'incremental', 'changed_at'),
              ('in_retention_full', 'State-full', 'full', NULL)) AS flows(id, profile, load_mode, watermark_col)
 ON CONFLICT (id) DO NOTHING;
@@ -229,4 +211,18 @@ VALUES ('in_history_diff', 'oracle2pg', format('%I.history_src', :'src')::regcla
         format('%I.history_generation_dst', :'app')::regclass, 'History-generation', 'full',
         'generation', 'generation', false, false)
 ON CONFLICT (id) DO NOTHING;
-COMMIT;
+
+-- Подтверждаем только заранее известные тестовые назначения, независимо
+-- от фактических настроек таблиц. Существующие привязки не обновляем.
+SET LOCAL ROLE :"etl_owner";
+WITH expected(id, remote_name) AS (
+    VALUES ('out', 'catalog_dst'), ('out_empty', 'catalog_dst'), ('out_bad', 'catalog_dst'),
+           ('out_state', 'state_dst'), ('out_full', 'state_dst'), ('out_versions', 'state_dst'),
+           ('out_case', 'keyed_dst'), ('out_case_full', 'keyed_dst'), ('out_peer', 'keyed_dst'),
+           ('out_event', 'event_dst')
+)
+SELECT etl.confirm_oracle_target(e.id, format('%I.%I', :'dst', e.remote_name)::regclass,
+                                 :'fixture_write', :'ora', upper(e.remote_name))
+FROM expected e
+WHERE NOT EXISTS (SELECT FROM etl.oracle_bindings b WHERE b.id = e.id);
+RESET ROLE;

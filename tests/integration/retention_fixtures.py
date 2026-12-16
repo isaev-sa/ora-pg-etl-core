@@ -102,8 +102,9 @@ def check_objects():
           AND s.ftserver=(SELECT oid FROM pg_foreign_server WHERE srvname=:'rs')
           AND NOT c.enabled AND c.direction='oracle2pg' AND c.write_mode='upsert'
           AND c.delete_check_mode='none' AND c.key_cols=ARRAY['region_id','id']
-          AND c.load_cols IS NULL AND NOT c.row_hash AND c.retention_col='changed_at'
-          AND c.retention_interval::text='30 days' AND c.retention_batch=10000
+          AND c.load_cols IS NULL AND NOT c.row_hash AND c.retention_batch=10000
+          AND ((c.id='in_retention' AND c.retention_col='changed_at' AND c.retention_interval::text='30 days')
+               OR (c.id='in_retention_full' AND c.retention_col IS NULL AND c.retention_interval IS NULL))
           AND c.retention_mode='rolling'
         ORDER BY c.id;
     """)
@@ -180,8 +181,10 @@ def experiment():
         try:
             pg(f"""
                 BEGIN;
-                UPDATE etl.table_config SET enabled=false, retention_col='changed_at',
-                    retention_interval=interval '30 days', retention_batch=DEFAULT,
+                UPDATE etl.table_config SET enabled=false,
+                    retention_col=CASE WHEN id='in_retention' THEN 'changed_at' END,
+                    retention_interval=CASE WHEN id='in_retention' THEN interval '30 days' END,
+                    retention_batch=DEFAULT,
                     retention_mode=DEFAULT
                 WHERE id IN ('in_retention','in_retention_full');
                 DELETE FROM etl.table_state WHERE id='{marker}';

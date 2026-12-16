@@ -1,0 +1,68 @@
+{"time": "2026-12-16T14:35:01.664916+00:00", "event": "start", "container": "df73ccedea0870ef536d839cdda833199c4f20afaffe14b1b0757c31a6949af8 2026-12-16T14:34:08.547386783Z"}
+{"time": "2026-12-16T14:35:01.934146+00:00", "event": "crm__clients ready", "value": "3660622d13d54743928a414a9aa10b1a", "seconds": 0.27}
+{"time": "2026-12-16T14:36:05.310735+00:00", "event": "crm__orders ready", "value": "0f4e85b2240841e1ad988044ae3d84ad", "seconds": 65.78}
+{"time": "2026-12-16T14:36:05.546799+00:00", "event": "parsed crm_load_orders", "value": "load [DEV 8a8c2909e4b36c7b006e518c4222ca4d4733675c76b649072ff22ca0fee65793]", "seconds": 0.24}
+{"time": "2026-12-16T14:36:35.620725+00:00", "event": "parsed crm_load_products", "value": "load [DEV e27a2d8412b75839a20a7837a03e55294d7368013fdca6e11d0fd61b6e5ff1e9]", "seconds": 29.56}
+{"time": "2026-12-16T14:36:35.884438+00:00", "event": "plan", "dag": "crm_load_products", "plan": "{\"expression\": \"*/2 * * * *\", \"timezone\": \"UTC\", \"interval\": 0.0}|1|false"}
+{"time": "2026-12-16T14:36:39.539374+00:00", "event": "parsed crm_load_orders", "value": "load [DEV fcf28c70439f4aebaf2c365da59200a1ee1ad54618e9d5f8ecb184f9b709ca68]", "seconds": 0.26}
+{"time": "2026-12-16T14:36:39.809780+00:00", "event": "plan", "dag": "crm_load_orders", "plan": "{\"expression\": \"* * * * *\", \"timezone\": \"Europe/Moscow\", \"interval\": 0.0}|1|false"}
+{"time": "2026-12-16T14:36:45.527901+00:00", "event": "crm_load_orders scheduled", "value": "scheduled__2026-12-16T14:36:00+00:00", "seconds": 3.49}
+{"time": "2026-12-16T14:36:45.802916+00:00", "event": "crm_load_products scheduled", "value": "scheduled__2026-12-16T14:36:00+00:00", "seconds": 0.27}
+{"time": "2026-12-16T14:36:56.553128+00:00", "event": "crm_load_orders manual__r11_77fa6c94439f4db5855479937559b30a", "value": "success", "seconds": 3.54}
+{"time": "2026-12-16T14:36:57.606512+00:00", "event": "loads", "records": ["1|crm__products|ok|2|0|0|0", "2|crm__orders|ok|2|0|0|0", "3|crm__orders|ok|0|0|0|0"], "xmin": "1458"}
+{"time": "2026-12-16T14:38:04.851323+00:00", "event": "crm__orders ready", "value": "d127366056aa47be87be9ecb7edeb0a7", "seconds": 62.21}
+{"time": "2026-12-16T14:38:12.456313+00:00", "event": "crm_load_orders manual__r11_83d14dd6cd414302a3447ea8654e48da", "value": "failed", "seconds": 3.53}
+{"time": "2026-12-16T14:39:06.297087+00:00", "event": "crm__orders ready", "value": "e6c5d2ddc157440689945401d5b04591", "seconds": 55.59}
+{"time": "2026-12-16T14:40:06.214755+00:00", "event": "crm__orders disabled", "value": "be3e86c6c33340bf98f40238f03d6ef5", "seconds": 61.65}
+{"time": "2026-12-16T14:40:24.059775+00:00", "event": "seed", "expired": "1"}
+{"time": "2026-12-16T14:41:06.282674+00:00", "event": "crm__orders ready", "value": "b1a9e6cd9d184375a550b59b0b3bb0a3", "seconds": 61.78}
+{"time": "2026-12-16T14:42:03.531112+00:00", "event": "crm__orders removed", "value": "b1a9e6cd9d184375a550b59b0b3bb0a3", "seconds": 58.66}
+{"time": "2026-12-16T14:42:04.241927+00:00", "event": "removed", "state": "{\"id\":\"crm__orders\",\"last_watermark\":\"2026-02-04T00:00:00\",\"last_load_id\":null,\"last_run_id\":3,\"updated_at\":\"2026-12-16T14:36:53.576116+00:00\"}"}
+{"time": "2026-12-16T14:42:04.470244+00:00", "event": "done", "suite": "flows", "container": "df73ccedea0870ef536d839cdda833199c4f20afaffe14b1b0757c31a6949af8 2026-12-16T14:34:08.547386783Z"}
+{"time": "2026-12-16T14:42:06.492811+00:00", "event": "writer", "lock": true}
+{"time": "2026-12-16T14:42:13.048772+00:00", "event": "ora_pg_etl_admin manual__r11_adb33a8b91a743e0aec4d96d4ff0353a", "value": "success", "seconds": 3.47}
+{"time": "2026-12-16T14:42:13.048849+00:00", "event": "admin", "operation": "validate"}
+{"time": "2026-12-16T14:42:22.215774+00:00", "event": "ora_pg_etl_admin manual__r11_3c0d4f5644e846ae8d1edc2800059b7f", "value": "success", "seconds": 6.74}
+{"time": "2026-12-16T14:42:22.215837+00:00", "event": "admin", "operation": "preview"}
+{"time": "2026-12-16T14:42:29.295158+00:00", "event": "ora_pg_etl_admin manual__r11_9863930d66a14ca2ba1eca2ba074d0ab", "value": "success", "seconds": 3.52}
+{"time": "2026-12-16T14:42:29.295238+00:00", "event": "admin", "operation": "apply"}
+{"time": "2026-12-16T14:42:39.347796+00:00", "event": "ora_pg_etl_admin manual__r11_299686ef030b4021bb980cbfb492dfce", "value": "success", "seconds": 6.72}
+{"time": "2026-12-16T14:42:39.347903+00:00", "event": "admin", "operation": "check"}
+{"time": "2026-12-16T14:42:49.343150+00:00", "event": "ora_pg_etl_admin manual__r11_3f46253da7df46bb90bc2a2f3e0d90a7", "value": "success", "seconds": 6.96}
+{"time": "2026-12-16T14:42:49.343222+00:00", "event": "admin", "operation": "generate_ddl"}
+{"time": "2026-12-16T14:42:59.682721+00:00", "event": "crm_load_export_results manual__r11_5da90f1e224a43aebcd1fa0391597a73", "value": "success", "seconds": 3.51}
+{"time": "2026-12-16T14:43:10.029996+00:00", "event": "crm_load_clients manual__r11_a3d90fd42c71423b84c99fd34866eb14", "value": "success", "seconds": 3.54}
+{"time": "2026-12-16T14:43:15.469423+00:00", "event": "cleanup", "value": "manual__r11_dddcc57777074b268c7fa039fa2039e5", "seconds": 176.31}
+{"time": "2026-12-16T14:43:15.966663+00:00", "event": "cleaned", "expired": 0}
+{"time": "2026-12-16T14:43:17.163571+00:00", "event": "ora_pg_etl_retention manual__r11_dddcc57777074b268c7fa039fa2039e5", "value": "success", "seconds": 3.52}
+{"time": "2026-12-16T14:43:22.908500+00:00", "event": "writer idle", "value": true, "seconds": 0.23}
+{"time": "2026-12-16T14:43:30.106328+00:00", "event": "ora_pg_etl_admin manual__r11_e5d5dd2bbf6f4bbbb1ca9658d2f8e74e", "value": "failed", "seconds": 3.57}
+{"time": "2026-12-16T14:43:38.044995+00:00", "event": "ora_pg_etl_admin manual__r11_20d54bda18484f48b222a110f942b6a9", "value": "success", "seconds": 3.6}
+{"time": "2026-12-16T14:43:42.022306+00:00", "event": "drift blocked and repaired"}
+{"time": "2026-12-16T14:43:44.406653+00:00", "event": "unknown", "attempt_id": "f34d9f162c2a4ba5b951d8422be8143c"}
+{"time": "2026-12-16T14:43:53.549279+00:00", "event": "unknown blocked", "value": "manual__r11_fb6d5ecea7134bdd98138fdd3a968821", "seconds": 39.54}
+{"time": "2026-12-16T14:43:53.790269+00:00", "event": "confirmed marker"}
+{"time": "2026-12-16T14:43:53.973454+00:00", "event": "crm_load_products manual__r11_fb6d5ecea7134bdd98138fdd3a968821", "value": "failed", "seconds": 3.54}
+{"time": "2026-12-16T14:44:07.982891+00:00", "event": "ora_pg_etl_admin manual__r11_8fe271abbbe84ddab4f43dbef8be3bc2", "value": "success", "seconds": 6.78}
+{"time": "2026-12-16T14:44:18.095606+00:00", "event": "ora_pg_etl_admin manual__r11_c1336403e6574eaa85480ec35895d3c0", "value": "success", "seconds": 6.75}
+{"time": "2026-12-16T14:44:18.626276+00:00", "event": "reconciled", "records": ["1|crm__products|ok|2|0|0|0", "2|crm__orders|ok|2|0|0|0", "3|crm__orders|ok|0|0|0|0", "4|crm__export_results|ok|2|0|0|0", "5|crm__export_results|ok|0|0|0|0", "6|crm__clients|ok|2|0|0|0", "7|crm__clients|ok|0|0|0|0", "8|crm__products|ok|0|0|0|0", "9|crm__products|unknown||||"]}
+{"time": "2026-12-16T14:44:18.866669+00:00", "event": "done", "suite": "admin", "container": "df73ccedea0870ef536d839cdda833199c4f20afaffe14b1b0757c31a6949af8 2026-12-16T14:34:08.547386783Z"}
+{"time": "2026-12-16T14:45:03.578794+00:00", "event": "crm__clients blocked", "value": "f81f952f76644542b8cd900e39bed54d", "seconds": 45.88}
+{"time": "2026-12-16T14:45:03.861126+00:00", "event": "billing__clients ready", "value": "50dc5afba7c14e1c9a2d748d7ad92fad", "seconds": 0.28}
+{"time": "2026-12-16T14:45:04.637988+00:00", "event": "CRM import error", "value": "/opt/airflow/dags/crm/etl/dag_crm_etl.py", "seconds": 0.26}
+{"time": "2026-12-16T14:46:04.724682+00:00", "event": "crm__clients ready", "value": "6ace06aed16945afb67e3b8864233345", "seconds": 62.03}
+{"time": "2026-12-16T14:46:04.985071+00:00", "event": "CRM restored", "value": true, "seconds": 0.26}
+{"time": "2026-12-16T14:46:05.220853+00:00", "event": "done", "suite": "isolation", "container": "df73ccedea0870ef536d839cdda833199c4f20afaffe14b1b0757c31a6949af8 2026-12-16T14:34:08.547386783Z"}
+{"time": "2026-12-16T14:46:08.704874+00:00", "event": "sync idle", "value": true, "seconds": 0.26}
+{"time": "2026-12-16T14:46:11.388709+00:00", "event": "busy", "states": ["busy", "committed"]}
+{"time": "2026-12-16T14:46:17.299371+00:00", "event": "measure", "cycle_sec": 4.0094, "etl_connections": 8, "etl_execute": 5146, "metadata_execute": 941, "status": ["committed", "committed"]}
+{"time": "2026-12-16T14:46:20.427950+00:00", "event": "parse", "bag_sec": 0.9386, "dag_count": 103, "crm_sec": 0.0774, "billing_sec": 0.084, "yaml_per_project": 2, "etl_connections": 0}
+{"time": "2026-12-16T14:46:22.786411+00:00", "event": "measure", "cycle_sec": 0.6829, "etl_connections": 0, "etl_execute": 0, "metadata_execute": 19, "status": ["ok", "ok"]}
+{"time": "2026-12-16T14:46:25.569031+00:00", "event": "parse", "bag_sec": 0.8956, "dag_count": 103, "crm_sec": 0.0833, "billing_sec": 0.0797, "yaml_per_project": 2, "etl_connections": 0}
+{"time": "2026-12-16T14:46:28.045047+00:00", "event": "measure", "cycle_sec": 0.6851, "etl_connections": 0, "etl_execute": 0, "metadata_execute": 19, "status": ["ok", "ok"]}
+{"time": "2026-12-16T14:46:31.099813+00:00", "event": "parse", "bag_sec": 0.9995, "dag_count": 103, "crm_sec": 0.1007, "billing_sec": 0.0917, "yaml_per_project": 2, "etl_connections": 0}
+{"time": "2026-12-16T14:46:33.545907+00:00", "event": "measure", "cycle_sec": 0.6423, "etl_connections": 0, "etl_execute": 0, "metadata_execute": 19, "status": ["ok", "ok"]}
+{"time": "2026-12-16T14:46:36.268943+00:00", "event": "measure", "cycle_sec": 1.0013, "etl_connections": 4, "etl_execute": 74, "metadata_execute": 36, "status": ["ok", "committed"]}
+{"time": "2026-12-16T14:46:36.759712+00:00", "event": "100 paused", "value": true, "seconds": 0.25}
+{"time": "2026-12-16T14:46:36.759779+00:00", "event": "bench verified", "rows": 100, "changed": 1}
+{"time": "2026-12-16T14:46:36.974735+00:00", "event": "done", "suite": "bench", "container": "df73ccedea0870ef536d839cdda833199c4f20afaffe14b1b0757c31a6949af8 2026-12-16T14:34:08.547386783Z"}

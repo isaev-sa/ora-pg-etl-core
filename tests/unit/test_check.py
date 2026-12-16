@@ -2,20 +2,13 @@
 
 import json
 from pathlib import Path
+from shutil import copytree
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-import yaml
-
-from etl.scripts.pushdown import Source, Unconfirmed, verify_pushdown
-if __package__:
-    from .test_profiles import BASE, MATRIX
-else:
-    from test_profiles import BASE, MATRIX
-
-
+from etl.airflow_dags.ora_pg_etl.core.scripts.pushdown import Source, Unconfirmed, verify_pushdown
 ROOT = Path(__file__).resolve().parents[2]
 CUTOFF = "2025-01-01 02:46:35.123456"
 DELTA = f" WHERE changed_at > TIMESTAMP '{CUTOFF}'"
@@ -25,89 +18,38 @@ SOURCE = Source("oracle_read", "state_src", "DEMO_DATA", "STATE_SRC",
 
 
 class Offline(unittest.TestCase):
-    def setUp(self):
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name)
-        (self.path / "envs").mkdir()
-        rows = []
-        for index, (direction, profile, mode, write, _) in enumerate(MATRIX):
-            row = BASE | dict(id=f"flow{index}", direction=direction, profile=profile)
-            if mode == "incremental":
-                row["watermark_col"] = "stamp"
-            if write == "upsert":
-                row["key_cols"] = ["id"]
-            rows.append(row)
-        (self.path / "integrations.base.yaml").write_text(yaml.safe_dump(rows), encoding="utf-8")
-        self.override = self.path / "envs/dev.yaml"
-        self.override.write_text("- id: flow0\n  enabled: false\n", encoding="utf-8")
+    def test_cli(self):
+        result = subprocess.run([sys.executable, "-m", "ora_pg_etl.core.scripts.check", "--offline"],
+                                cwd=ROOT / "etl/airflow_dags", capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         [f"{env} {project} OK 3" for env in ("DEV", "STAGE", "PROD")
+                          for project in ("billing", "crm")])
 
-    def cli(self, *args, code=0):
-        # С -S в sys.path не попадают site-packages. Открываем только
-        # автономные библиотеки и запрещаем попытки сетевого подключения.
-        isolated = """
-import importlib.util, runpy, sys
-def audit(event, args):
-    if event in ('socket.connect', 'socket.getaddrinfo'):
-        raise RuntimeError(event)
-sys.addaudithook(audit)
-sys.path[:0] = [sys.argv.pop(1), 'etl/scripts']
-for module in ('airflow', 'psycopg', 'psycopg2', 'pglast'):
-    assert importlib.util.find_spec(module) is None
-runpy.run_path('etl/scripts/check.py', run_name='__main__')
+    def test_offline_isolated_without_policy_or_route(self):
+        script = """
+import runpy, sys
+sys.path.insert(0, sys.argv[1])
+for module in ("etl", "airflow", "psycopg", "psycopg2", "pglast"):
+    sys.modules[module] = None
+sys.argv[1:] = ["--offline"]
+runpy.run_module("ora_pg_etl.core.scripts.check", run_name="__main__")
 """
-        from importlib.util import find_spec
-        for name in ("yaml", "croniter", "dateutil", "six", "pytz", "tzdata"):
-            spec = find_spec(name)
-            if spec and spec.origin:
-                src = Path(spec.origin)
-                if spec.submodule_search_locations:
-                    src = src.parent
-                link = self.path / src.name
-                if not link.exists():
-                    link.symlink_to(src)
-        result = subprocess.run([sys.executable, "-S", "-c", isolated, self.path,
-                                 "--config-dir", self.path, "--env", "dev", "--offline", *args],
-                                cwd=ROOT, text=True, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, code, result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-        if not code:
-            self.assertEqual(result.stderr, "")
-        return result
-
-    def test_matrix_and_disabled(self):
-        result = self.cli()
-        self.assertIn("pushdown не проверялись", result.stdout)
-        self.assertIn("успешно 10, отключено 1, ошибок 0", result.stdout)
-        selected = self.cli("--id", "flow0")
-        self.assertIn("отключён, OK", selected.stdout)
-        self.assertNotIn("flow1", selected.stdout)
-
-    def test_id(self):
-        self.assertIn("Неизвестный id", self.cli("--id", "unknown", code=1).stderr)
-        self.cli("--id", "flow1", "--id", "flow2", code=2)
-
-    def test_errors_across_rows(self):
-        self.override.write_text(yaml.safe_dump([
-            dict(id="flow0", enabled=False, schedule="invalid"), dict(id="flow1", timezone="No/Zone"),
-            dict(id="flow2", enabled=42), dict(id="flow3", watermark_col=None),
-            dict(id="flow4", password="secret-marker"), dict(id="absent")]), encoding="utf-8")
-        result = self.cli(code=1)
-        self.assertIn("успешно 5, отключено 0, ошибок 6", result.stdout)
-        self.assertNotIn("secret-marker", result.stdout + result.stderr)
-        for name in ("schedule", "timezone", "enabled", "watermark_col", "password", "absent"):
-            self.assertIn(name, result.stderr)
-
-    def test_invalid_selected_row(self):
-        for fields in (dict(schedule="invalid", timezone="No/Zone", safety_lag="-1", source="broken"),
-                       dict(enabled=42, row_hash=17, key_cols="id")):
-            with self.subTest(fields=fields):
-                self.override.write_text(yaml.safe_dump([dict(id="flow0", **fields)]), encoding="utf-8")
-                result = self.cli("--id", "flow0", code=1)
-                self.assertIn(f"ошибок {len(fields)}", result.stdout)
-                self.assertNotIn("Неизвестный id", result.stderr)
-                for field in fields:
-                    self.assertIn(field, result.stderr)
+        with TemporaryDirectory() as tmp:
+            root = copytree(ROOT / "etl/airflow_dags", Path(tmp) / "dags")
+            file = root / "billing/etl/config/envs/dev.yaml"
+            file.write_text(file.read_text().replace("pg_analytics_dev_admin", "secret_marker"))
+            command = [sys.executable, "-I", "-c", script, str(root)]
+            result = subprocess.run(command, cwd=tmp, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("DEV crm OK 3", result.stdout)
+            self.assertIn("billing__payments", result.stderr)
+            self.assertNotIn("secret_marker", result.stderr)
+            (root / "ora_pg_etl/policy.json").unlink()
+            result = subprocess.run(command, cwd=tmp, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("политика", result.stderr)
+            self.assertFalse(result.stdout)
 
 
 class Pushdown(unittest.TestCase):

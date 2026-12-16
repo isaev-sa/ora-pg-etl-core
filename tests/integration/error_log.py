@@ -1,4 +1,4 @@
-"""Р9.2. Контекст попытки, отдельная запись runner и наблюдение из другой сессии."""
+"""Контекст попытки, отдельная запись runner и наблюдение из другой сессии."""
 
 import argparse
 from contextlib import closing
@@ -6,10 +6,16 @@ from datetime import datetime, timezone
 
 import psycopg2
 
-from config_objects import lab_names
-from config_upgrade import TABLES
 from fixtures import snapshot
-from lab import execute, pg
+from lab import execute, pg, prepare
+
+TABLES = {
+    ':"app"': ("state_src", "versions_src", "case_src", "event_src", "catalog", "catalog_empty",
+               "catalog_bad", "state_dst", "keyed_dst", "event_dst", "catalog_dst", "history_diff_dst",
+               "history_generation_dst", "history_generation_current", "retention_dst"),
+    ':"src"': ("state_src", "versions_src", "case_src", "event_src", "history_src", "catalog_src"),
+    ':"dst"': ("state_dst", "keyed_dst", "event_dst", "catalog_dst"),
+}
 
 FLOW = "r92_attempt"
 MISSING = "r92_missing"
@@ -137,7 +143,13 @@ def rejected(runner):
 
 def check(xe):
     """Занимает два свободных id на отдельном стенде и сверяет полные снимки после очистки."""
-    runner_name = lab_names(xe)[-1]
+    # Убедимся, что libpq попал именно в выделенный стенд Compose.
+    identity = "SELECT system_identifier, current_database() FROM pg_control_system()"
+    with closing(psycopg2.connect("")) as conn, conn.cursor() as cur:
+        cur.execute(identity)
+        assert "|".join(map(str, cur.fetchone())) == pg(identity + ";")
+    prepare(xe)
+    runner_name = pg("SELECT :'runner_login';")
     before = snapshot(TABLES)
     assert not pg("""
         SELECT id FROM etl.table_config WHERE starts_with(id,'r92_')
@@ -145,7 +157,7 @@ def check(xe):
         UNION ALL SELECT id FROM etl.row_state WHERE starts_with(id,'r92_')
         UNION ALL SELECT id FROM etl.run_log WHERE starts_with(id,'r92_');
     """)
-    password = execute("postgres", "printenv", "RUNNER_PASS")
+    password = execute("postgres", "printenv", "RUN_PASS")
     with (closing(psycopg2.connect("")) as admin, admin.cursor() as observer,
           closing(psycopg2.connect("", user=runner_name, password=password)) as runner):
         admin.autocommit = True

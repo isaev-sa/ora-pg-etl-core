@@ -178,7 +178,7 @@ Airflow запускает каждый поток по собственному
 
 - **ФТ-27.** YAML состоит из базовой конфигурации и оверрайдов окружения. Помимо полей `etl.table_config`,
   для каждого потока задаются `schedule` (cron) и `timezone` (часовой пояс IANA). Airflow создаёт отдельный
-  DAG для каждого потока и планирует его независимо по этим полям.
+  DAG для каждого включённого потока и планирует его независимо по этим полям.
 - **ФТ-28.** Разовый оверрайд задаётся параметрами процедуры
   `etl.load(p_id text, p_load_mode text DEFAULT NULL, p_delete_check text DEFAULT NULL, p_direction text DEFAULT NULL)`.
   При `NULL` используется значение из конфигурации. `p_delete_check` принимает `none`, `by_hash` или
@@ -222,7 +222,7 @@ Airflow запускает каждый поток по собственному
 
 ### Группа 8. Расширяемость и стабильность интерфейса
 
-- **ФТ-39.** Новый поток — только конфиг: добавление таблицы в YAML → поток работает, код ядра не меняется.
+- **ФТ-39.** Новый поток — только конфиг: на подготовленных объектах и разрешённых маршрутах добавление записи YAML запускает регистрацию и проверку. Оператор включает проверенный DAG вручную.
 - **ФТ-40.** Новый профиль — точечная правка: единая точка ветвления (dispatcher) в `etl.load` + одна
   новая ветка; существующие ветки не затрагиваются.
 - **ФТ-41.** Стабильный публичный API: сигнатуры `etl.load` / `etl.retention` расширяются только
@@ -370,73 +370,125 @@ END LOOP;
 
 ## 9. Обвязка
 
-| Инструмент | Назначение |
-|---|---|
-| `etl/scripts/generate_ddl.py` | DDL target-таблиц для oracle2pg: по описанию foreign table (`information_schema`) + профиль/ключ: PK/UNIQUE по `key_cols`, служебные колонки по профилю, `load_cols`. Для pg2oracle DDL Oracle-приёмников **не генерирует** (создаются вне ядра). |
-| `etl/scripts/check.py` | Сверяет YAML, `etl.table_config` и объекты БД. Проверяет колонки, ключи, watermark, параметры расписания и опции `key` по ФТ-35. Проверяет предикаты watermark и бизнес-фильтров в поле `Oracle query` вывода `EXPLAIN`. |
-| `etl/config/integrations.base.yaml` + `etl/config/envs/<env>.yaml` | Перечень потоков с полями `etl.table_config`, `schedule`, `timezone` и connections. Оверрайды окружения переопределяют базовую конфигурацию. |
-| `etl/dags/factory.py` | Создаёт `etl_load_<id>` на поток с его `schedule` и `timezone`, `max_active_runs=1` и `catchup=False`. Выполняет один `CALL etl.load(...)` на попытку через PostgresHook. Обрабатывает ручные `conf`-оверрайды (ФТ-28) и ведёт журнал неуспешных попыток (ФТ-30, ФТ-37). Настраивает `retries=2` для обычных ошибок. При неопределённом исходе фиксации повтор отключается. Ночной DAG `etl_retention` включает потоки с настроенным сроком хранения. |
+### Подключение проекта
 
-Airflow применяет `schedule` как cron и использует `CronTriggerTimetable` с указанным `timezone`.
-Поля расписания используются только Airflow. [Расписания Airflow 2.9](https://airflow.apache.org/docs/apache-airflow/2.9.3/authoring-and-scheduling/timetable.html#crontriggertimetable)
+Одна постоянная точка входа проекта вызывает `globals().update(build_project_dags(Path(__file__)))`.
+Имя проекта задаёт каталог. Полный ID для SQL имеет вид `<project>__<flow_id>`,
+имя DAG — `<project>_load_<flow_id>`. Фабрика читает один раз базовый список и один
+файл среды за разбор проекта. Подключения к ETL-БД при импорте запрещены.
+Airflow Variable `environment` принимает только DEV, STAGE и PROD. Файл среды
+выбирается по этому значению в нижнем регистре. При ошибке чтения или неизвестной
+среде выполнение блокируется. Подмена среды через параметры запуска запрещена.
 
-Задача загрузки фиксирует транзакцию после успешного `CALL`. При подтверждённом откате или
-неопределённом исходе фиксации задача записывает результат отдельной транзакцией через ограниченную
-процедуру `etl.log_load_error`. Процедура записывает только статусы `error` и `unknown` в `etl.run_log`.
-
-Пример записи YAML (имена выдуманные):
+Пример добавления в базовый список CRM на подготовленных объектах.
 
 ```yaml
-- id: demo_contact
+- id: crm__orders
+  postgres: dwh
   direction: oracle2pg
-  source: oracle_filt.demo_contact_v
-  target: app_schema.demo_contact
+  source: oracle_crm.orders
+  target: crm.orders
   profile: State-incremental
-  load_mode: incremental
-  write_mode: upsert
-  delete_check_mode: none
-  key_cols: [contact_id]
-  watermark_col: last_update_date
-  safety_lag: "5 minutes"
-  schedule: "*/15 * * * *"
+  key_cols: [id]
+  watermark_col: updated_at
+  schedule: "0 * * * *"
   timezone: Europe/Moscow
-
-- id: demo_catalog_out
-  direction: pg2oracle
-  source: app_schema.demo_catalog_out
-  target: oracle_write.demo_catalog_in
-  profile: State-replace
-  load_mode: full
-  write_mode: replace
-  delete_check_mode: none
-  schedule: "0 2 * * *"
-  timezone: Europe/Moscow
+  enabled: true
 ```
+
+Пример файла среды для этого списка. Оверрайды объединяются по полному ID.
+Пара подключений задаётся для каждой логической БД проекта.
+
+```yaml
+postgres:
+  dwh:
+    conn_id: pg_crm_dev
+    admin_conn_id: pg_crm_dev_admin
+integrations: []
+```
+
+Операторы работают с DAG через Airflow. Свои расписания и зоны загрузок задаёт
+`CronTriggerTimetable`. Все DAG имеют `max_active_runs=1`, `catchup=False`.
+Одна попытка загрузки выполняет один CALL через PostgresHook от runner.
+Сохранить ФТ-28, ФТ-30 и ФТ-37, отдельный вызов `etl.log_load_error` при ошибке,
+два повтора обычной ошибки и запрет повтора при unknown до ручной сверки.
+
+### Служебные DAG
+
+- `ora_pg_etl_admin` вручную выполняет validate, generate_ddl, preview, apply,
+  check, reconcile_status или reconcile_release. Для снятия признака unknown
+  нужны сверка данных, текущий attempt_id и confirmed=true. Генератор выдаёт
+  только проект DDL локального приёмника с ключом, проекцией и колонками истории.
+- `ora_pg_etl_sync` каждую минуту применяет изменения по группам проекта и БД.
+  Проверить фактические роли, установку, объекты и маршрут, выполнить регистрацию
+  от admin и сверить поля, ключи, watermark, опции FDW и pushdown по ФТ-23.
+  Доверенная команда отдельно поставляет политику. В Git только демопример.
+  Создание таблиц, пользователей, серверов и выдача прав выполняются вне sync.
+- `ora_pg_etl_retention` в 03:00 Europe/Moscow очищает локальные цели через
+  отдельные CALL от runner. У цели с очисткой один владелец, включая настройки
+  отключённых потоков. Пауза загрузки запрещает также очистку владельца.
+
+### Допуск и изменения
+
+В метаданных Airflow хранить подтверждение по среде и полному ID, поколение и
+раздельные SHA-256 нормализованных параметров регистрации и расписания.
+Новый, изменённый по параметрам БД или хранения и повторно включённый поток
+после проверки ждёт ручного снятия паузы. Изменение только cron или зоны
+обновляет расписание без паузы и записи в PostgreSQL. Без изменений повторная
+запись запрещена. Автоматически снимать паузы нельзя.
+
+Перед применением через sync или admin блокировать допуск, приостановить DAG,
+проверить очередь и дождаться завершения активных операций. Занятую БД отложить
+до следующего цикла. При частичном отказе сверить фактическую регистрацию.
+Неопределённый исход регистрации блокирует поток до ручного check либо apply.
+Перед загрузкой и очисткой сверить исходную версию DagRun с действующей
+конфигурацией и подтверждением. Отсутствие подтверждения или устаревшая задача
+в очереди исключают CALL. Смена конфигурации в течение вызова запрещена.
+
+`enabled: false` отключает обе операции с сохранением состояния. Удаление из YAML
+останавливает планирование и сохраняет регистрацию. Ошибка YAML блокирует проект
+до исправления, проверки и ручного включения. Исправные проекты продолжают работу.
 
 ## 10. Структура артефактов
 
-```
+```text
 etl/
+  README.md
   sql/
-    01_schema.sql              -- схема etl, роли, DDL раздела 7
-    02_load_oracle2pg.sql      -- etl.load: каркас + ветки oracle2pg
-    03_load_pg2oracle.sql      -- etl.load: ветки pg2oracle (вызываются из общего dispatcher)
-    04_retention.sql           -- etl.retention
-  scripts/
-    generate_ddl.py
-    check.py
-  config/
-    integrations.base.yaml
-    envs/<env>.yaml
-  dags/
-    factory.py
-docker/
-  docker-compose.yml
-  Dockerfile.pg               -- multi-stage: postgres:17.5 + сборка oracle_fdw + instantclient
-  oracle/init/*.sql           -- тестовые пользователи и данные Oracle (выдуманные)
-  postgres/init/*.sql         -- роли, схемы, FDW, foreign tables, view, тестовые источники PG
-etl/README.md                 -- как поднять контур, инициализировать, прогнать тесты
+    01_schema.sql
+    02_load_oracle2pg.sql
+    03_load_pg2oracle.sql
+    04_retention.sql
+  airflow_dags/
+    ora_pg_etl/
+      __init__.py
+      .airflowignore
+      policy.json
+      core/
+        __init__.py
+        factory.py runtime.py admin.py sync.py retention.py reconcile.py
+        etl_load.py etl_retention.py etl_reconcile.py
+        requirements.txt requirements-db.txt
+        scripts/
+          __init__.py config.py project_config.py access_policy.py
+          config_db.py project_db.py apply_config.py generate_ddl.py
+          check.py check_db.py pushdown.py
+      etl_admin/dag_ora_pg_etl_admin.py
+      etl_sync/dag_ora_pg_etl_sync.py
+      etl_retention/dag_ora_pg_etl_retention.py
+    <project>/etl/
+      dag_<project>_etl.py
+      config/
+        integrations.base.yaml
+        envs/dev.yaml
+        envs/stage.yaml
+        envs/prod.yaml
 ```
+
+В Git находятся два проекта, crm и billing, с обоими направлениями.
+Содержимое airflow_dags размещается прямо в dags без предварительной сборки.
+Автономный check проверяет все среды и политику. Для операций с БД admin и
+sync используют отдельный Python с зависимостями requirements-db.txt.
 
 ## 11. Тестовый контур Docker
 
@@ -450,7 +502,9 @@ etl/README.md                 -- как поднять контур, иници�
   Oracle instantclient 21 basiclite + сборка `oracle_fdw`; stage 2 — чистый `postgres:17.5` + расширение;
   порт 5432, том `./postgres/init`.
 - **airflow** — `apache/airflow:2.9.x` (Python 3.11), LocalExecutor, `depends_on: postgres`,
-  volume `../etl/dags:/opt/airflow/dags`, init (db, user), webserver + scheduler.
+  volume `../etl/airflow_dags:/opt/airflow/dags:ro`, init (db, user), webserver + scheduler.
+  Отдельная БД метаданных Airflow. PostgreSQL монтирует `../etl/sql:/etl:ro`.
+  В dwh разместить CRM и Billing, в analytics — платежи Billing.
 
 ### 11.2. Инициализация Oracle (выдуманные объекты)
 
@@ -471,7 +525,12 @@ etl/README.md                 -- как поднять контур, иници�
 - Роли: `etl_owner` (владелец объектов `etl.*`), `etl_runner` (`EXECUTE` на разрешённые
   процедуры загрузки, retention и журнала по разделу 14), роль-владелец схем-приёмников.
 - Схемы: `etl`, схема-приёмник (например `app_schema`), `oracle_filt`.
-- Установить `oracle_fdw` и настроить два FDW-сервера с параметризованными именами. User mapping
+- Установить `oracle_fdw` и настроить серверы по проектам. При установке обязательны три
+  JSON-массива read_servers, write_servers, filter_schemas даже для одной пары.
+  Пустой массив запрещает категорию. Прежние rs, ws, filt запрещены.
+  Для записи обязательна подтверждённая привязка Oracle независимо от служебного
+  project_mode. Повторный init сохраняет данные, состояние, журнал, права,
+  последовательности и подтверждённые маршруты. User mapping
   сервера чтения использует read-only пользователя, сервера записи — write-пользователя.
 - Создать foreign tables с именами колонок 1:1 для источников `oracle2pg` и приёмников `pg2oracle`.
   Для `upsert` и `replace` указать `OPTIONS (key 'true')` на всех колонках первичного ключа Oracle.
@@ -499,7 +558,7 @@ etl/README.md                 -- как поднять контур, иници�
 | 13 | Конкурентность | Два параллельных вызова с разными `id` и одним приёмником. Второй ждёт завершения первой транзакции до чтения снимка (ФТ-25) |
 | 14 | Pushdown | `EXPLAIN` показывает предикаты watermark и бизнес-фильтра в `Oracle query` (ФТ-23) |
 | 15 | Независимые расписания Airflow | Два демонстрационных потока из YAML с разными cron на разные приёмники имеют отдельные DAG и запускаются по своим расписаниям. Проверяются `timezone`, `max_active_runs=1`, `catchup=False` и ручной запуск с допустимым `conf` (ФТ-25, ФТ-27, ФТ-28) |
-| 16 | Новый поток через конфиг | добавление тестового потока в YAML → поток работает, код ядра не менялся (ФТ-39) |
+| 16 | Новый поток через конфиг | Добавить crm__orders из §9 только в YAML на хосте. Без перезапуска Airflow дождаться автоматической регистрации и проверки, подтвердить паузу crm_load_orders и загрузить данные после ручного включения (ФТ-39) |
 
 ### Направление pg2oracle
 

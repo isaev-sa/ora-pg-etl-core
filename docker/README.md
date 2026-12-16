@@ -1,55 +1,112 @@
-# Локальный тестовый контур
+# Локальный стенд ETL
 
-[Запуск, повторная инициализация и тесты](../etl/README.md).
+В [Compose](docker-compose.yml) входят Oracle, PostgreSQL 17.5 с oracle_fdw и
+Airflow 2.9.3 с Python 3.11 и LocalExecutor. Данные вымышленные. Все пароли
+тестовые, порты опубликованы только на `127.0.0.1`.
 
-## Запуск отдельного стенда
+| БД PostgreSQL | Назначение | Пара подключений DEV |
+|---|---|---|
+| `dwh` | CRM и Billing в обоих направлениях, отдельные схемы для SQL-тестов | `pg_crm_dev`, `pg_billing_dev` и их варианты с суффиксом `_admin` |
+| `analytics` | Платежи Billing из Oracle | `pg_analytics_dev` и `pg_analytics_dev_admin` |
+| `airflow` | Метаданные и Variable | Отдельный логин без доступа к ETL |
 
-Из корня проекта войдите в [Oracle Container Registry](https://docs.oracle.com/cd/G30554_01/books/DeployCont/c-Setting-Up-Oracle-Database.html)
-после получения доступа к образу Enterprise 19c. Выберите свободные порты
-и новое имя проекта. Все пароли в Compose тестовые.
+[Тестовый backend](lab_secrets.py) предоставляет подключения только DEV.
+Вызовы загрузки и очистки используют runner. Для административных операций
+в образе есть выделенный Python `/opt/airflow/admin/bin/python` с pglast.
+SQL смонтирован в PostgreSQL из `../etl/sql` в `/etl`, готовое дерево DAG
+в Airflow из `../etl/airflow_dags` в `/opt/airflow/dags`. Оба каталога доступны
+контейнерам только для чтения.
+
+## Запуск
+
+Нужны Docker Compose V2 с поддержкой `--wait` и Python 3.11 Linux x86_64
+для загрузки [колёс admin](admin/requirements.txt). В новой оболочке из корня
+репозитория задайте отдельное имя проекта, свободные порты и подсеть.
 
 ```bash
 cd docker
-export COMPOSE_PROJECT_NAME="etl19-$(date +%s)" ORA_PORT=32198 PG_PORT=35198 AF_PORT=38198
-docker login container-registry.oracle.com
-docker compose config -q
-docker compose up -d
-docker compose up -d --no-build --wait
-docker compose ps
-docker compose exec -T airflow curl -fsS localhost:8080/health
-docker compose exec -T airflow airflow jobs check --job-type SchedulerJob --local
-docker compose exec -T airflow python /opt/airflow/tests/airflow_probe.py
+export COMPOSE_PROJECT_NAME=etl19lab ORA_PORT=11521 PG_PORT=15432 AF_PORT=18080
+export LAB_SUBNET=10.241.110.0/24
 ```
 
-После `up` дождитесь трёх `healthy` в `ps` перед проверками Airflow.
-Проба рассчитана на демонстрационный комплект. Для [XE](../etl/README.md#запуск)
-откройте отдельную оболочку в `docker/`, выберите другой проект и перед
-`config` вместо входа в реестр выполните `set -a`, `. ./xe.env.example`, `set +a`.
-При нехватке подсетей завершайте свой тестовый проект через
-`docker compose down` перед следующим. Это сохраняет именованные тома.
-При [обновлении с Р8](../etl/README.md#обновление-с-р8) нужны оба исходных тома.
+По умолчанию используется Oracle Enterprise 19.3.0.0 с тестовой PDB `XEPDB1`.
+Если образ ещё не подготовлен, получите доступ в Oracle Container Registry,
+выполните `docker login container-registry.oracle.com` и `docker compose pull oracle`.
 
-## Airflow
+Для **отдельного** прогона на Oracle XE 21c вместо этого выберите новый проект
+с собственными томами и подключите [настройки XE](xe.env.example).
 
-По умолчанию `ETL_ENV=dev`, `ETL_CONFIG_DIR=../etl/config` относительно
-этого каталога. Скрипты, YAML и рабочие DAG доступны контейнеру только
-для чтения. [Тестовый backend](lab_secrets.py) передаёт Connection `lab`
-от runner. Для метаданных Airflow используется отдельный вход.
-До [сверки конфигурации и расписаний](../etl/README.md#фабрика-dag-загрузки-р95)
-оставьте DAG на паузе. Запуск контейнера не применяет YAML в PostgreSQL.
-Для регрессии используйте [порядок Р9](../tests/README.md#итоговая-проверка-р9).
+```bash
+export COMPOSE_PROJECT_NAME=etlxe21lab ORA_PORT=11522 PG_PORT=15433 AF_PORT=18081
+export LAB_SUBNET=10.241.111.0/24
+set -a
+. ./xe.env.example
+set +a
+docker compose pull oracle
+```
 
-## Состав
+Если готовых образов PostgreSQL и Airflow нет, подготовьте их один раз.
 
-- `docker-compose.yml` — Oracle 19c (`container-registry.oracle.com/database/enterprise:19.3.0.0`),
-  PostgreSQL 17.5 и Airflow 2.9 с Python 3.11 и LocalExecutor.
-- `Dockerfile.pg` — многостадийная сборка PostgreSQL с `oracle_fdw` и Oracle Instant Client 21 basiclite.
-- `oracle/init/` — идемпотентные скрипты тестовых пользователей, таблиц и выдуманных данных.
-  Каталог монтируется в `/opt/oracle/scripts/setup`.
-- `postgres/init/` — роли, схемы, FDW, user mappings, foreign tables, фильтрующие view и тестовые источники.
+```bash
+python3.11 -m pip download --require-hashes --only-binary=:all: --no-deps \
+  --dest admin/dist -r admin/requirements.txt
+docker compose build airflow
+docker compose build postgres
+```
 
-Имена серверов, схем и пользователей задаются параметрами. Для чтения Oracle используется отдельный
-FDW-сервер с `SELECT` на источники. Для записи на втором сервере Oracle-пользователь получает `SELECT`,
-`INSERT` и `DELETE` на приёмники. У тестовых Oracle-приёмников `upsert` и `replace` есть первичный ключ.
-В их foreign tables опция `key` ставится на каждую колонку этого ключа.
-Тестовые пароли должны быть явно помечены, реальные секреты в репозитории не хранятся.
+Запустите сервисы из этой же оболочки. Дождитесь `healthy` у всех трёх.
+
+```bash
+docker compose config -q
+docker compose up -d --no-build --wait
+docker compose ps
+docker compose exec -T airflow airflow variables get environment
+docker compose exec -T airflow airflow dags list-import-errors
+python3.11 -u ../tests/integration/lab.py  # на XE добавьте --xe
+```
+
+[Проверка](../tests/integration/lab.py) сверяет версии, монтирования,
+чтение источников через FDW и доступ к обеим БД из двух окружений Python.
+Сценарии, изменяющие данные, выполняйте по [инструкции тестов](../tests/README.md)
+в выделенном проекте. Результаты XE фиксируйте отдельно от приёмки на 19c.
+
+## Работа с YAML
+
+Откройте Airflow по адресу `http://127.0.0.1:$AF_PORT`, пользователь `lab`,
+тестовый пароль `TestR10Web`. На свежей БД метаданных создаётся Variable
+`environment=DEV`. Если удалить или изменить её, перезапуск сохранит этот выбор.
+Для возврата на DEV выполните
+`docker compose exec -T airflow airflow variables set environment DEV`.
+
+Дождитесь успешного `ora_pg_etl_sync` и проверьте регистрацию пяти потоков
+в `dwh` и одного в `analytics`. Загрузки остаются на паузе до ручного включения.
+Для проверки подхвата YAML добавьте `crm__orders` из [инструкции ETL](../etl/README.md)
+в [базовый файл CRM](../etl/airflow_dags/crm/etl/config/integrations.base.yaml)
+на хосте. Объекты `oracle_crm.orders` и `crm.orders` подготовлены при init.
+После разбора фабрики и очередного цикла sync проверьте `crm_load_orders` в UI,
+статус задачи синхронизации и запись в БД. Перезапуск контейнеров не требуется.
+
+```bash
+docker compose exec -T postgres psql -X -U postgres -d dwh \
+  -c "SELECT id, enabled FROM etl.table_config WHERE id='crm__orders'"
+```
+
+## Повторный init и остановка
+
+При запуске на заполненных томах init автоматически не повторяется.
+Дождитесь завершения операций, приостановите планирование на время работ
+и выполните оба скрипта в той же оболочке с исходными параметрами проекта.
+
+```bash
+docker compose exec -T oracle bash "${LAB_SETUP:-/opt/oracle/scripts/setup}/01_lab.sh"
+docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
+```
+
+При обновлении старого проектного стенда запускайте сервисы по очереди
+через `docker compose up -d --no-build oracle`, затем аналогично `postgres`.
+Как только доступен SQL-клиент соответствующей БД, выполните её команду init
+выше, чтобы добавить новые тестовые объекты до проверки готовности.
+После этого запустите весь проект через `docker compose up -d --no-build --wait`.
+Сохраняйте имя проекта, обе исходные БД ETL, PDB и тома.
+
+Остановка через `docker compose down` сохраняет именованные тома Oracle и PostgreSQL.

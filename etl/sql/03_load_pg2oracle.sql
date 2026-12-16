@@ -9,18 +9,64 @@ RETURNS boolean LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
     );
 $$;
 
+-- Права проверяем до планирования доступа к удалённой таблице. Даже для
+-- append_only требуется SELECT, чтобы получить блокировку определения.
+CREATE OR REPLACE VIEW etl.oracle_routes AS
+SELECT f.ftrelid AS oid, s.srvname::text AS server_name,
+       (SELECT option_value FROM pg_options_to_table(f.ftoptions)
+        WHERE option_name = 'schema') AS remote_schema,
+       (SELECT option_value FROM pg_options_to_table(f.ftoptions)
+        WHERE option_name = 'table') AS remote_table
+FROM pg_foreign_table f
+JOIN pg_foreign_server s ON s.oid = f.ftserver
+JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+JOIN etl.oracle_policy p ON s.srvname::text = ANY (p.write_servers)
+WHERE w.fdwname = 'oracle_fdw'
+  AND etl.oracle_access(f.ftrelid, s.oid, (SELECT oid FROM pg_roles WHERE rolname = current_user), 0)
+  AND has_any_column_privilege(f.ftrelid, 'INSERT')
+  AND NOT EXISTS (
+      SELECT FROM pg_options_to_table(f.ftoptions)
+      WHERE option_name = 'readonly' AND lower(option_value COLLATE "C") IN ('true', 'yes', 'on')
+         OR option_name = 'dblink'
+  );
+
+CREATE OR REPLACE VIEW etl.oracle_targets AS SELECT oid FROM etl.oracle_routes;
+REVOKE ALL ON etl.oracle_routes, etl.oracle_targets FROM PUBLIC, :"etl_runner";
+
+-- После записи конфигурации в той же транзакции администратор передаёт
+-- ожидаемое назначение из доверенной политики. Любое расхождение прерывает её.
+CREATE OR REPLACE FUNCTION etl.confirm_oracle_target(
+    p_id text, p_target oid, p_server text, p_schema text, p_table text
+)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM etl.table_config c JOIN etl.oracle_routes r ON r.oid = c.target
+        WHERE c.id = p_id AND c.direction = 'pg2oracle' AND r.oid = p_target
+          AND r.server_name = p_server AND r.remote_schema = p_schema AND r.remote_table = p_table
+    ) THEN
+        RAISE EXCEPTION 'Поток %: назначение oracle_fdw не совпадает с политикой', p_id;
+    END IF;
+    INSERT INTO etl.oracle_bindings AS b (id, target, server_name, remote_schema, remote_table)
+    VALUES (p_id, p_target, p_server, p_schema, p_table)
+    ON CONFLICT (id) DO UPDATE SET target = excluded.target, server_name = excluded.server_name,
+        remote_schema = excluded.remote_schema, remote_table = excluded.remote_table
+    WHERE (b.target, b.server_name, b.remote_schema, b.remote_table)
+        IS DISTINCT FROM (p_target, p_server, p_schema, p_table);
+END;
+$$;
+REVOKE EXECUTE ON FUNCTION etl.confirm_oracle_target(text,oid,text,text,text)
+    FROM PUBLIC, :"etl_runner";
+
 -- Локальная проверка до записи. Состав PK в Oracle сверяется при настройке FDW.
 CREATE OR REPLACE FUNCTION etl.validate_pg2oracle(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_class WHERE oid = p_config.source AND relkind = 'r')
-       OR NOT EXISTS (
-           SELECT FROM pg_foreign_table f
-           JOIN pg_foreign_server s ON s.oid = f.ftserver
-           JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
-           WHERE f.ftrelid = p_config.target AND w.fdwname = 'oracle_fdw'
-       ) THEN
-        RAISE EXCEPTION 'Поток %: требуются локальный источник и приёмник oracle_fdw', p_config.id;
+       OR EXISTS (SELECT FROM pg_inherits WHERE inhparent = p_config.source)
+       OR NOT EXISTS (SELECT FROM etl.oracle_targets WHERE oid = p_config.target) THEN
+        RAISE EXCEPTION 'Поток %: требуются локальный источник и приёмник oracle_fdw '
+                        '(сервер записи, SELECT, INSERT, USAGE, mapping, без readonly)', p_config.id;
     END IF;
     -- Идентификация строки нужна только способам записи с DELETE.
     IF p_config.write_mode IN ('replace', 'upsert') AND NOT EXISTS (

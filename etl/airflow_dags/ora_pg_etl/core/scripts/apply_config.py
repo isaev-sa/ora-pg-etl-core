@@ -1,0 +1,161 @@
+"""Предварительная сверка или атомарное применение выбранных потоков YAML."""
+
+from dataclasses import fields
+
+import psycopg2
+from psycopg2 import sql
+from psycopg2.extras import Json
+
+from .config import TableConfig
+from .config_db import (
+    Busy, DatabaseError, binding_matches, check_objects, differences,
+    expected_binding, group_rule, registered, transaction,
+)
+
+
+def _lock(cur, tables):
+    # load читает config ДО advisory lock, retention берёт SHARE уже ПОСЛЕ него.
+    # Не ждём блокировку цели по OID. Даже читатель,
+    # ещё не создавший первое состояние, удерживает AccessShare до конца
+    # транзакции. Состояние дополнительно защищаем от прямого DML.
+    try:
+        # Тот же ключ, что у сеанса runner. Удерживаем до COMMIT регистрации.
+        for flow_id in sorted(t.id for t in tables):
+            cur.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0))",
+                        (flow_id,))
+            if cur.fetchone() != (True,):
+                raise Busy(f"{flow_id} — операция ещё выполняется")
+        cur.execute("LOCK TABLE etl.table_config IN ACCESS EXCLUSIVE MODE NOWAIT")
+        cur.execute("LOCK TABLE etl.table_state, etl.row_state IN SHARE MODE NOWAIT")
+    except psycopg2.errors.LockNotAvailable:
+        raise Busy("Конфигурация или состояние заняты. Повторите после завершения операции.") from None
+
+
+def _state_error(previous, row):
+    if previous is None:
+        return "есть состояние без конфигурации"
+    protected = ("source", "target", "direction", "profile", "watermark_col")
+    changed = [key for key in protected if row[key] != previous[key]]
+    old_keys = previous["key_cols"] or []
+    if (not all(isinstance(k, str) for k in old_keys)
+            or set(old_keys) != set(row["key_cols"] or [])):
+        changed.append("key_cols")
+    if changed:
+        return "есть состояние, нельзя менять " + ", ".join(changed)
+    return None
+
+
+def _display(value):
+    return "NULL" if value is None else repr(value)
+
+
+def _plan(cur, tables, grants):
+    projects, errors = check_objects(cur, tables, grants=grants)
+    previous = registered(cur, projects)
+    # Начинаем с выбранных id. У осиротевшего состояния строки config нет.
+    cur.execute("""
+        SELECT id FROM unnest(%s::text[]) AS t(id) WHERE
+            EXISTS (SELECT FROM etl.table_state s WHERE s.id = t.id) OR
+            EXISTS (SELECT FROM etl.row_state r WHERE r.id = t.id)
+    """, (list(projects),))
+    for key, in cur.fetchall():
+        row = projects[key].row
+        reason = _state_error(previous.get(key), row)
+        # ALTER FOREIGN TABLE меняет удалённый объект без смены OID.
+        # Без прежней привязки перенос watermark тоже нельзя обосновать.
+        if (not reason and row["direction"] == "pg2oracle"
+                and not binding_matches(cur, grants[key], row["target"])):
+            reason = "есть состояние, нельзя менять подтверждение приёмника Oracle"
+        if reason:
+            errors[key] = f"{key} — {reason}. Используйте новый id или отдельную миграцию."
+    if errors:
+        raise DatabaseError("\n".join(errors.values()))
+
+    changes, report = [], []
+    for table in tables:
+        key = table.id
+        project = projects[key]
+        old = previous.get(key)
+        diff = differences(project, old)
+        if old is None:
+            status = "новый"
+        elif not diff:
+            status = "без изменений"
+        elif old["enabled"] and not project.row["enabled"]:
+            status = "отключение"
+        else:
+            status = "изменение"
+        report.append(f"{key} — {status}")
+        if not binding_matches(cur, grants[key], project.row["target"]):
+            report.append("  Требуется обновление подтверждения маршрута Oracle")
+        # Не выводим произвольные значения из ранее зарегистрированной строки.
+        for field, (_, after) in diff.items():
+            value = _display(after)
+            if field in ("source", "target"):
+                value = f"{getattr(table, field)} (OID {value})"
+            report.append(f"  {field}  {value}")
+        if old and "load_cols" in diff:
+            report.append("  Изменение load_cols может потребовать дозагрузки данных.")
+        if diff:
+            changes.append(project)
+    return projects, changes, report
+
+
+def _write(cur, changes):
+    # Явный перечень полей не затрагивает будущие колонки с DEFAULT (ФТ-42).
+    names = [field.name for field in fields(TableConfig)]
+    columns = sql.SQL(", ").join(map(sql.Identifier, names))
+    assignments = sql.SQL(", ").join(
+        sql.SQL("{0} = EXCLUDED.{0}").format(sql.Identifier(name)) for name in names if name != "id")
+    statement = sql.SQL("""
+        INSERT INTO etl.table_config ({columns})
+        SELECT {columns} FROM jsonb_populate_record(NULL::etl.table_config, %s)
+        ON CONFLICT (id) DO UPDATE SET {assignments}
+    """).format(columns=columns, assignments=assignments)
+    for project in changes:
+        try:
+            cur.execute(statement, (Json(project.row),))
+        except psycopg2.Error as exc:
+            raise DatabaseError(f"{project.row['id']} — ошибка записи etl.table_config "
+                                f"(SQLSTATE {exc.pgcode}).") from None
+        if cur.rowcount != 1:
+            raise DatabaseError(f"{project.row['id']} — запись не выполнена")
+    actual = registered(cur, (project.row["id"] for project in changes))
+    for project in changes:
+        key = project.row["id"]
+        if differences(project, actual.get(key)):
+            raise DatabaseError(f"{key} — фактические поля отличаются от проекта после записи")
+
+
+def _confirm(cur, projects, grants):
+    # Включаем неизменённые и отключённые записи. Восстановление утраченной
+    # привязки возможно даже при полном совпадении полей table_config.
+    for key, project in projects.items():
+        grant = grants[key]
+        target = project.row["target"]
+        if grant.direction == "pg2oracle":
+            cur.execute("SELECT etl.confirm_oracle_target(%s, %s::oid, %s, %s, %s)",
+                        (key, *expected_binding(grant, target)))
+        else:
+            cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
+    for key, project in projects.items():
+        if not binding_matches(cur, grants[key], project.row["target"]):
+            raise DatabaseError(f"{key} — маршрут не подтверждён после записи")
+
+
+def apply(tables: list[TableConfig], *, dry_run: bool, connect, grants) -> list[str]:
+    """Возвращает отчёт по выбранным потокам только после завершения транзакции.
+
+    В dry_run не выполняет DML. При ошибке сверки или записи возбуждает
+    DatabaseError и откатывает весь набор.
+    """
+    rule = group_rule(tables, grants)
+    with transaction(readonly=dry_run, connect=connect, rule=rule) as cur:
+        if not dry_run:
+            _lock(cur, tables)
+        projects, changes, report = _plan(cur, tables, grants)
+        if not dry_run:
+            if changes:
+                _write(cur, changes)
+            _confirm(cur, projects, grants)
+    return report

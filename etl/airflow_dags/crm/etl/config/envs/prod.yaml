@@ -1,0 +1,13 @@
+postgres:
+  dwh:
+    conn_id: pg_crm_prod
+    admin_conn_id: pg_crm_prod_admin
+
+integrations:
+  - id: crm__clients
+    enabled: true
+    schedule: "*/15 * * * *"
+    retention_interval: 365 days
+    retention_batch: 50000
+  - id: crm__export_results
+    enabled: true
