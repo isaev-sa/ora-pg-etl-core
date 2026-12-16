@@ -1,7 +1,9 @@
-"""Р10.09. Административные запросы и допуск без Airflow и сервера PostgreSQL."""
+"""Р11.08. Административные запросы и допуск без Airflow и сервера PostgreSQL."""
 
 from contextlib import redirect_stdout
 from io import StringIO
+import os
+import runpy
 import json
 from pathlib import Path
 from shutil import copytree
@@ -12,10 +14,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from etl.airflow_dags.ora_pg_etl.core import admin, reconcile, runtime
-from etl.airflow_dags.ora_pg_etl.core.scripts.catalog import compile_catalog
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import GroupResult
 
-_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"
+DAGS = Path(__file__).resolve().parents[2] / "etl/airflow_dags"
 _APPLY = dict(project="billing", operation="apply")
 _RELEASE = dict(project="billing", operation="reconcile_release", flow_id="billing__payments",
                 attempt_id="a" * 32, confirmed=True)
@@ -24,13 +25,18 @@ _RELEASE = dict(project="billing", operation="reconcile_release", flow_id="billi
 class TestAdmin(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())) / "dags"
-        build = compile_catalog(_FIXTURES / "02/shared", _FIXTURES / "03/policy.json", self.root)
-        self.assertFalse(build.errors)
+        copytree(DAGS, self.root)
+        self.enterContext(patch.object(runtime, "__file__", str(self.root / "ora_pg_etl/core/runtime.py")))
         self.env = self.enterContext(patch.object(runtime, "_environment", return_value="DEV"))
         self.metadata = self.enterContext(patch.object(runtime, "_metadata"))
-        self.names = {"admin": runtime.Binding("DEV", build.version).task_display_name("admin")}
+        self.names = {}
+        self.bind()
         self.connect = self.enterContext(patch.object(admin, "_connect", side_effect=RuntimeError("private")))
         self.log = self.enterContext(redirect_stdout(StringIO()))
+
+    def bind(self):
+        binding = runtime.parse_projects(self.root).binding
+        self.names["admin"] = binding.task_display_name("admin")
 
     def invoke(self, conf, kind="manual"):
         self.log.seek(0)
@@ -85,6 +91,7 @@ class TestAdmin(unittest.TestCase):
             if state == "missing":
                 yaml.unlink()
             with self.subTest(state=state):
+                self.bind()
                 error, ok = self.invoke(request)
                 self.assertEqual((error["project"], error["status"]), ("crm", "unavailable"))
                 self.assertIn("envs/dev.yaml", error["message"])
@@ -97,27 +104,25 @@ class TestAdmin(unittest.TestCase):
         dag, operator = Mock(), Mock()
         dag.return_value.__enter__ = Mock(return_value=object())
         dag.return_value.__exit__ = Mock(return_value=False)
-        with patch.dict(sys.modules, {"airflow": SimpleNamespace(DAG=dag),
+        with patch.dict(os.environ, ORA_PG_ETL_ADMIN_PYTHON="/test/python"), patch.dict(sys.modules, {
+                                     "airflow": SimpleNamespace(DAG=dag),
+                                     "ora_pg_etl.core.admin": admin,
                                      "airflow.operators.python": SimpleNamespace(ExternalPythonOperator=operator)}):
-            admin.build_admin(self.root)
+            entry = self.root / "ora_pg_etl/etl_admin/dag_ora_pg_etl_admin.py"
+            self.assertIs(runpy.run_path(str(entry))["dag"], dag.return_value.__enter__.return_value)
+        self.assertFalse(dag.call_args.kwargs["is_paused_upon_creation"])
+        self.assertIsNone(dag.call_args.kwargs["schedule"])
+        self.assertEqual(operator.call_args.kwargs["python"], "/test/python")
+        self.assertEqual(operator.call_args.kwargs["op_args"], [str(self.root)])
         self.assertIn("crm/etl/config", dag.call_args.kwargs["doc_md"])
         self.assertIs(dag.call_args.kwargs["auto_register"], False)
         self.assertEqual(operator.call_args.kwargs["task_display_name"], self.names["admin"])
         return dag.call_args.kwargs["doc_md"]
 
-    def test_report_unavailable_project_in_other_environment(self):
-        projects = copytree(_FIXTURES / "02/shared", self.root.parent / "projects")
-        (projects / "crm/etl/config/envs/prod.yaml").unlink()
-        self.root = self.root.parent / "partial"
-        build = compile_catalog(projects, _FIXTURES / "03/policy.json", self.root)
-        self.assertEqual(set(build.errors), {"crm"})
-        self.names["admin"] = runtime.Binding("DEV", build.version).task_display_name("admin")
-        error, ok = self.invoke(dict(project="billing", operation="validate"))
-        self.assertEqual((error["project"], error["status"]), ("crm", "unavailable"))
-        for note in (error["message"], self.description()):
-            self.assertIn("envs/prod.yaml", note)
-            self.assertNotIn("envs/dev.yaml", note)
-        self.assertEqual(ok["status"], "ok")
+    def test_ignore_other_environment(self):
+        (self.root / "crm/etl/config/envs/prod.yaml").unlink()
+        self.assertEqual(self.invoke(dict(project="billing", operation="validate")),
+                         [dict(project="billing", status="ok", flows=3)])
         self.connect.assert_not_called()
 
     def test_guarded_run(self):
@@ -127,39 +132,50 @@ class TestAdmin(unittest.TestCase):
             self.env.return_value = "DEV"
             with patch.dict(self.names, {"extra": "another version"}):
                 self.reject(_RELEASE)
-            (self.root / "ora_pg_etl/catalog/policy.json").write_text("private", encoding="utf-8")
+            dev = self.root / "billing/etl/config/envs/dev.yaml"
+            dev.write_text(dev.read_text().replace("0 10 ", "0 11 "), encoding="utf-8")
+            self.reject(_RELEASE)
+            (self.root / "ora_pg_etl/policy.json").write_text("private", encoding="utf-8")
             self.reject(_RELEASE)
             release.assert_not_called()
 
     def test_all_flows_selected_scope_partial_commit(self):
-        db = Mock()
-        db.run_groups.return_value = (GroupResult("dwh", "committed", ()), GroupResult("analytics", "busy", ()))
-        with patch.object(admin, "_database", return_value=db):
+        db, manage = Mock(), Mock()
+        manage.return_value = (GroupResult("dwh", "committed", ()), GroupResult("analytics", "busy", ()))
+        with patch.object(admin, "_database", return_value=db) as load, patch.dict(
+                sys.modules, {admin.__package__ + ".sync": SimpleNamespace(manage=manage)}):
             self.reject(_APPLY)
             self.assertEqual([r["status"] for r in self.results()], ["committed", "busy"])
-            db.run_groups.assert_called_once()
-            (operation, flows, policy, connect), scope = db.run_groups.call_args
-            self.assertEqual(scope, dict(project="billing", flow_id=None, postgres=None))
-            self.assertEqual(operation, "apply")
-            self.assertTrue(policy)
-            self.assertIs(connect, self.connect)
-            self.assertEqual([f.table.id for f in flows], [
-                "billing__clients", "billing__payments", "billing__export_balances",
-                "crm__clients", "crm__export_results",
-            ])
-            self.assertFalse(flows[1].table.enabled)
-            db.run_groups.return_value = (GroupResult("analytics", "ok", ()),)
+            manage.assert_called_once_with(runtime.parse_projects(self.root), db, self.connect, operation="apply",
+                                           project="billing", flow_id=None, postgres=None)
+            load.assert_called_once_with("check")
+            manage.return_value = (GroupResult("analytics", "ok", ()),)
             self.invoke(dict(project="billing", operation="check", postgres="analytics"))
-            self.assertEqual(db.run_groups.call_args.kwargs["postgres"], "analytics")
+            manage.assert_called_with(runtime.parse_projects(self.root), db, self.connect, operation="check",
+                                      project="billing", flow_id=None, postgres="analytics")
+            db.run_groups.assert_not_called()
+
+    def test_ddl_and_status(self):
+        db = Mock()
+        db.run_groups.return_value = (GroupResult("dwh", "ok", ("CREATE TABLE",)),)
+        with patch.object(admin, "_database", return_value=db), patch.object(
+                reconcile, "reconcile_status", return_value={"status": "absent"}) as status:
+            self.invoke(dict(project="crm", operation="generate_ddl", flow_id="crm__products"))
+            snap = runtime.parse_projects(self.root)
+            db.run_groups.assert_called_once_with(
+                "generate_ddl", snap.flows, snap.policy, self.connect,
+                project="crm", flow_id="crm__products", postgres=None)
+            self.invoke(dict(project="billing", operation="reconcile_status", flow_id="billing__payments"))
+            status.assert_called_once_with("DEV", "billing__payments", read_session=db.read_session.return_value)
 
     def test_missing_dependencies_and_connection_failure(self):
         with patch.object(admin, "version", side_effect=ImportError("private")) as lookup:
             self.reject(_APPLY | dict(operation="check"))
             lookup.assert_called_once_with("pglast")
             self.assertEqual([r["status"] for r in self.results()], ["failed", "failed"])
-        with patch.object(admin, "version", return_value="2.9.9") as lookup:
+        with patch.object(admin, "version", side_effect=["7.0", "2.9.9"]) as lookup:
             self.reject(_APPLY)
-            lookup.assert_called_once_with("psycopg2-binary")
+            lookup.assert_called_with("psycopg2-binary")
         with patch.object(admin, "version", return_value="2.9.13") as lookup:
             with self.assertRaises(admin._Rejected) as exc:
                 self.invoke(dict(project="billing", operation="preview", flow_id="billing__payments"))

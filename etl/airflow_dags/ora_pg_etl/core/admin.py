@@ -1,4 +1,4 @@
-"""Ручные операции Р10. Доступ к запуску и журналам выдаёт администратор Airflow."""
+"""Ручные операции ETL. Доступ к запуску и журналам выдаёт администратор Airflow."""
 
 from datetime import datetime, timezone
 from importlib.metadata import version
@@ -48,26 +48,13 @@ def _report(**result):
     print("ETL_ADMIN", json.dumps(result, ensure_ascii=False), flush=True)
 
 
-def _unavailable(project, env, error):
+def _unavailable(project, env):
     # Не транслируем исходный текст ошибки YAML в журнал или Markdown DAG.
-    # Ошибка сборки любой из сред исключает проект и в остальных средах.
-    files = ["integrations.base.yaml", *(f"envs/{name.lower()}.yaml" for name in runtime.ENVIRONMENTS)]
-    affected = [name for name in files if name in error] or [files[0], f"envs/{env.lower()}.yaml"]
-    return f"{project}/etl/config — проверьте {', '.join(affected)}, каталог и политику"
-
-
-def _flows(dags_root, service):
-    parsed = runtime.parse_projects(dags_root)
-    if (service.env, service.version) != (parsed.binding.env, parsed.binding.version):
-        raise _Rejected("Среда или версия поставки изменилась")
-    flows = []
-    for project in parsed.projects:
-        try:
-            flows.extend(service.project(project.project).flows)
-        except (runtime.ConfigError, runtime.access.PolicyError) as exc:
-            _report(project=project.project, status="unavailable",
-                    message=_unavailable(project.project, service.env, str(exc)))
-    return flows
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", project.project):
+        return "Недопустимое имя каталога проекта"
+    files = ["integrations.base.yaml", f"envs/{env.lower()}.yaml"]
+    affected = [name for name in files if any(name in error for error in project.errors)] or files
+    return f"{project.project}/etl/config — проверьте {', '.join(affected)} и политику"
 
 
 def _connect(conn_id):
@@ -77,7 +64,7 @@ def _connect(conn_id):
 
 
 def _database(operation):
-    # Полная сверка требует парсера SQL. Для preview, apply и DDL он не нужен.
+    # Полная сверка, включая проверку после применения, требует парсера SQL.
     if operation == "check" and version("pglast").split(".")[0] != "7":
         raise ImportError
     driver = tuple(map(int, version("psycopg2-binary").split(".")))
@@ -88,12 +75,15 @@ def _database(operation):
 
 
 def _execute(dags_root, run_id):
-    service = runtime.check_service(dags_root, _DAG, _TASK, run_id, allowed_conf=_FIELDS)
-    conf = _request(service.dag_run)
+    snapshot = runtime.parse_projects(dags_root)
+    run = runtime._check_run(snapshot.binding, _DAG, _TASK, run_id, _FIELDS)
+    conf = _request(run)
     project, operation = conf["project"], conf["operation"]
     flow_id, postgres = conf.get("flow_id"), conf.get("postgres")
-    flows = _flows(dags_root, service)
-    selected = [f for f in flows if f.project == project and flow_id in (None, f.table.id)
+    for item in snapshot.projects:
+        if item.errors:
+            _report(project=item.project, status="unavailable", message=_unavailable(item, snapshot.env))
+    selected = [f for f in snapshot.flows if f.project == project and flow_id in (None, f.table.id)
                 and postgres in (None, f.postgres)]
     if not selected:
         raise _Rejected("Проверьте доступность проекта, принадлежность полного ID и логической БД")
@@ -105,28 +95,35 @@ def _execute(dags_root, run_id):
         raise _Rejected("DDL доступен только для локальной цели oracle2pg")
     if operation == "reconcile_release":
         result = reconcile.reconcile_release(
-            service.env, flow_id, attempt_id=conf["attempt_id"], confirmed=conf["confirmed"],
+            snapshot.env, flow_id, attempt_id=conf["attempt_id"], confirmed=conf["confirmed"],
         )
         _report(project=project, **result)
         return
 
+    managed = operation in ("check", "apply")
     try:
-        database = _database(operation)
+        database = _database("check" if managed else operation)
     except (ImportError, ValueError):
         message = "Проверьте psycopg2-binary>=2.9.10,<3"
-        if operation == "check":
+        if managed:
             message += " и pglast>=7,<8"
         for name in dict.fromkeys(f.postgres for f in selected):
             _report(project=project, postgres=name, status="failed", messages=[message])
         raise _Rejected("Нет зависимостей административной операции") from None
     if operation == "reconcile_status":
-        session = database.read_session(flow, service.policy, _connect)
-        result = reconcile.reconcile_status(service.env, flow_id, read_session=session)
+        session = database.read_session(flow, snapshot.policy, _connect)
+        result = reconcile.reconcile_status(snapshot.env, flow_id, read_session=session)
         _report(project=project, **result)
         return
 
-    groups = database.run_groups(operation, flows, service.policy, _connect,
-                                 project=project, flow_id=flow_id, postgres=postgres)
+    scope = dict(project=project, flow_id=flow_id, postgres=postgres)
+    if managed:
+        # Ручное применение использует те же паузы и подтверждения, что и sync.
+        from .sync import manage
+
+        groups = manage(snapshot, database, _connect, operation=operation, **scope)
+    else:
+        groups = database.run_groups(operation, snapshot.flows, snapshot.policy, _connect, **scope)
     for group in groups:
         _report(project=project, postgres=group.postgres, status=group.status, messages=group.messages)
     if not groups or not all(group.ok for group in groups):
@@ -155,7 +152,7 @@ def _external(dags_root, run_id):
 
 
 def build_admin(dags_root):
-    """Создаёт ручной DAG без обращения к ETL. Ошибка среды или индекса прерывает разбор.
+    """Создаёт ручной DAG без обращения к ETL. Ошибка среды или политики прерывает разбор.
 
     Ошибки отдельных проектов видны в описании DAG. Перед операцией внешний
     Python сверяет исходный DagRun и заново проверяет YAML и политику.
@@ -173,16 +170,16 @@ def build_admin(dags_root):
     ]
     for project in parsed.projects:
         if project.errors:
-            notes.append("Недоступен проект " + _unavailable(
-                project.project, parsed.binding.env, "\n".join(project.errors)))
+            notes.append("Недоступен проект " + _unavailable(project, parsed.env))
     with DAG(
         _DAG, schedule=None, start_date=datetime(2025, 1, 1, tzinfo=timezone.utc),
         catchup=False, max_active_runs=1, auto_register=False, tags=["etl", "admin"], doc_md="\n\n".join(notes),
+        is_paused_upon_creation=False,
         access_control={"Admin": {"can_read", "can_edit"}},
     ) as dag:
         ExternalPythonOperator(
             task_id=_TASK, task_display_name=parsed.binding.task_display_name(_TASK),
-            python=os.environ.get("R10_ADMIN_PYTHON", "/opt/airflow/admin/bin/python"),
+            python=os.environ.get("ORA_PG_ETL_ADMIN_PYTHON", "/opt/airflow/admin/bin/python"),
             python_callable=_external, op_args=[root], retries=0, do_xcom_push=False,
             show_return_value_in_logs=False,
         )

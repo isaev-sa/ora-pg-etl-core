@@ -131,7 +131,7 @@ def reconcile_release(env: str, flow_id: str, *, attempt_id: str, confirmed: boo
         raise ReconcileError("attempt_mismatch")
     try:
         # Чтение выше проверяет формат. От замены после чтения защищает
-        # сравнение Р9 под FOR UPDATE в той же транзакции, что и удаление.
+        # сравнение под FOR UPDATE в той же транзакции, что и удаление.
         marker(env, flow_id, release_attempt=attempt_id)
     except (TypeError, KeyError, ValueError):
         raise ReconcileError("marker_changed") from None

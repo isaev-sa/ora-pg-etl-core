@@ -102,6 +102,10 @@ def candidate(flow, policy):
 def _decode(row, env):
     record = Record(**json.loads(row.val))
     if (record.env != env or record.key != row.key
+            or record.phase not in {"pending", "applying", "unknown", "verify", "ready",
+                                    "disabled", "removed", "blocked"}
+            or not all(re.fullmatch("[a-f0-9]{64}", token)
+                       for token in (record.database, record.registration, record.schedule))
             or not re.fullmatch("[a-f0-9]{32}", record.generation)
             or not record.flow_id.startswith(record.project + "__")
             or record.dag_id != record.project + "_load_" + record.flow_id[len(record.project) + 2:]):

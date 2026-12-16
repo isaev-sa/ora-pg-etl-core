@@ -1,6 +1,7 @@
 """Раздельные версии регистрации и планирования, отказ при потере допуска."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -43,3 +44,10 @@ class Versions(unittest.TestCase):
         with self.assertRaises(runtime.ConfigError):
             runtime.lock_runner(cursor, "crm__clients")
         self.assertIn("pg_try_advisory_lock_shared", cursor.execute.call_args.args[0])
+
+    def test_damaged_confirmation(self):
+        for field in ("phase", "generation", "database", "schedule", "registration"):
+            damaged = replace(self.approved, **{field: "invalid"})
+            row = Mock(key=damaged.key, val=json.dumps(asdict(damaged)))
+            with self.subTest(field=field), self.assertRaises(runtime.ConfigError):
+                runtime._decode(row, damaged.env)
