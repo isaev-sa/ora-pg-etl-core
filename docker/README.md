@@ -17,16 +17,38 @@ SQL смонтирован в PostgreSQL из `../etl/sql` в `/etl`, готов
 в Airflow из `../etl/airflow_dags` в `/opt/airflow/dags`. Оба каталога доступны
 контейнерам только для чтения.
 
+## Копия для демонстрации
+
+Для опыта с новым потоком создайте копию **до запуска Compose**. Пример
+`crm__orders` добавляет седьмой поток, а регрессионные проверки ожидают
+исходные шесть. Из корня репозитория в новой оболочке Bash выполните
+
+```bash
+R11_DISPOSABLE="$(mktemp -d)" &&
+  mkdir "$R11_DISPOSABLE/tests" &&
+  cp -R etl docker "$R11_DISPOSABLE/" &&
+  cp -R tests/integration "$R11_DISPOSABLE/tests/" &&
+  cd "$R11_DISPOSABLE" &&
+  export R11_DISPOSABLE
+pwd
+```
+
+Убедитесь, что `pwd` показывает каталог копии. Сохраните путь до остановки
+проекта. Для каждой независимой проверки создавайте новую копию
+из исходного репозитория.
+
 ## Запуск
 
 Нужны Docker Compose V2 с поддержкой `--wait` и Python 3.11 Linux x86_64
-для загрузки [колёс admin](admin/requirements.txt). В новой оболочке из корня
-репозитория задайте отдельное имя проекта, свободные порты и подсеть.
+для загрузки [колёс admin](admin/requirements.txt). Из корня подготовленной
+копии или репозитория задайте новое имя проекта, свободные порты и подсеть.
+Для 19c начните в оболочке без настроек XE.
 
 ```bash
 cd docker
 export COMPOSE_PROJECT_NAME=etl19lab ORA_PORT=11521 PG_PORT=15432 AF_PORT=18080
 export LAB_SUBNET=10.241.110.0/24
+lab_args=()
 ```
 
 По умолчанию используется Oracle Enterprise 19.3.0.0 с тестовой PDB `XEPDB1`.
@@ -42,6 +64,7 @@ export LAB_SUBNET=10.241.111.0/24
 set -a
 . ./xe.env.example
 set +a
+lab_args=(--xe)
 docker compose pull oracle
 ```
 
@@ -54,7 +77,9 @@ docker compose build airflow
 docker compose build postgres
 ```
 
-Запустите сервисы из этой же оболочки. Дождитесь `healthy` у всех трёх.
+Запустите сервисы из этой же оболочки. При первом запуске на пустых томах
+init создаёт объекты Oracle и устанавливает SQL в обе БД ETL.
+Дождитесь `healthy` у всех трёх сервисов.
 
 ```bash
 docker compose config -q
@@ -62,7 +87,7 @@ docker compose up -d --no-build --wait
 docker compose ps
 docker compose exec -T airflow airflow variables get environment
 docker compose exec -T airflow airflow dags list-import-errors
-python3.11 -u ../tests/integration/lab.py  # на XE добавьте --xe
+python3.11 -u ../tests/integration/lab.py "${lab_args[@]}"
 ```
 
 [Проверка](../tests/integration/lab.py) сверяет версии, монтирования,
@@ -78,24 +103,41 @@ python3.11 -u ../tests/integration/lab.py  # на XE добавьте --xe
 Для возврата на DEV выполните
 `docker compose exec -T airflow airflow variables set environment DEV`.
 
-Дождитесь успешного `ora_pg_etl_sync` и проверьте регистрацию пяти потоков
-в `dwh` и одного в `analytics`. Загрузки остаются на паузе до ручного включения.
-Для проверки подхвата YAML добавьте `crm__orders` из [инструкции ETL](../etl/README.md)
-в [базовый файл CRM](../etl/airflow_dags/crm/etl/config/integrations.base.yaml)
-на хосте. Объекты `oracle_crm.orders` и `crm.orders` подготовлены при init.
-После разбора фабрики и очередного цикла sync проверьте `crm_load_orders` в UI,
-статус задачи синхронизации и запись в БД. Перезапуск контейнеров не требуется.
+В журнале `ora_pg_etl_sync` проверьте [статус каждой группы](../docs/airflow-dags.md#синхронизация-и-допуск).
+До добавления заказов у CRM и Billing вместе должно быть пять потоков
+в `dwh` и один в `analytics`. Считайте в `etl.table_config` только ID
+с префиксами `crm__` и `billing__`. В `dwh` есть также [записи для SQL-тестов](postgres/init/sql/lab.sql).
+Все шесть DAG загрузки остаются на паузе до ручного включения.
+
+На [демонстрационной копии](#копия-для-демонстрации) добавьте
+[`crm__orders`](../etl/README.md#новый-поток) в файл
+`$R11_DISPOSABLE/etl/airflow_dags/crm/etl/config/integrations.base.yaml`
+на хосте. Проверку `--offline` выполняйте из `$R11_DISPOSABLE`.
+После следующего цикла sync из `$R11_DISPOSABLE/docker` проверьте
+запись в БД и состояние допуска в метаданных Airflow.
 
 ```bash
 docker compose exec -T postgres psql -X -U postgres -d dwh \
   -c "SELECT id, enabled FROM etl.table_config WHERE id='crm__orders'"
+docker compose exec -T airflow python - <<'PY'
+from ora_pg_etl.core.runtime import records
+
+for flow_id, record in sorted(records("DEV").items()):
+    print(flow_id, record.dag_id, record.phase)
+PY
 ```
+
+Для заказов ожидается `enabled = t` и строка `crm__orders crm_load_orders ready`.
+После обновления определения DAG включите его вручную в Airflow.
+Перезапуск контейнеров не требуется.
 
 ## Повторный init и остановка
 
 При запуске на заполненных томах init автоматически не повторяется.
-Дождитесь завершения операций, приостановите планирование на время работ
+Приостановите планирование и внешние вызовы, дождитесь завершения операций
 и выполните оба скрипта в той же оболочке с исходными параметрами проекта.
+Они сохраняют [разные списки серверов и схем](postgres/init/sql/database.psql)
+для `dwh` и `analytics`.
 
 ```bash
 docker compose exec -T oracle bash "${LAB_SETUP:-/opt/oracle/scripts/setup}/01_lab.sh"
@@ -103,10 +145,32 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 ```
 
 При обновлении старого проектного стенда запускайте сервисы по очереди
-через `docker compose up -d --no-build oracle`, затем аналогично `postgres`.
+через `docker compose up -d --no-build oracle`, затем
+`docker compose up -d --no-build --no-deps postgres`.
 Как только доступен SQL-клиент соответствующей БД, выполните её команду init
 выше, чтобы добавить новые тестовые объекты до проверки готовности.
 После этого запустите весь проект через `docker compose up -d --no-build --wait`.
 Сохраняйте имя проекта, обе исходные БД ETL, PDB и тома.
 
 Остановка через `docker compose down` сохраняет именованные тома Oracle и PostgreSQL.
+
+## Завершение одноразовой проверки
+
+Сохраните результаты и убедитесь, что повтор или диагностика уже не нужны.
+В [серии SQL](../tests/acceptance/r11-sql.md#повторная-выгрузка-и-остановка-стенда)
+сначала сверьте контейнеры и удалите слот репликации. При [проверке обновления](../tests/acceptance/r11-upgrade.md)
+между фазами используйте только `docker compose down`. Вторая фаза работает
+с данными первой.
+
+После последней фазы в том же каталоге, с теми же переменными окружения и
+файлами Compose проверьте имя проекта, его контейнеры и тома.
+
+```bash
+echo "${COMPOSE_PROJECT_NAME:?Задайте имя одноразового проекта}"
+docker compose ps -a
+docker volume ls --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME"
+```
+
+Если имя и оба тома (`ora-data`, `pg-data`) соответствуют завершённой проверке,
+выполните `docker compose down --volumes`. Данные обеих БД и метаданные Airflow
+будут удалены безвозвратно. Для стенда разработки сохраняйте тома.

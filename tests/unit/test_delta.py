@@ -68,7 +68,7 @@ class SourceScan(unittest.TestCase):
 
 class Pushdown(unittest.TestCase):
     def setUp(self):
-        saved = (TESTS / "acceptance" / "delta-plan.json").read_text(encoding="utf-8")
+        saved = (TESTS / "fixtures/pushdown/delta-plan.json").read_text(encoding="utf-8")
         self.scan = json.loads(saved)[0]["Plan"]
         self.query = self.scan["Oracle query"]
 

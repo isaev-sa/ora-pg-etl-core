@@ -10,6 +10,7 @@ import unittest
 
 from etl.airflow_dags.ora_pg_etl.core.scripts.pushdown import Source, Unconfirmed, verify_pushdown
 ROOT = Path(__file__).resolve().parents[2]
+PLANS = ROOT / "tests/fixtures/pushdown"
 CUTOFF = "2025-01-01 02:46:35.123456"
 DELTA = f" WHERE changed_at > TIMESTAMP '{CUTOFF}'"
 SOURCE = Source("oracle_read", "state_src", "DEMO_DATA", "STATE_SRC",
@@ -54,7 +55,7 @@ runpy.run_module("ora_pg_etl.core.scripts.check", run_name="__main__")
 
 class Pushdown(unittest.TestCase):
     def setUp(self):
-        path = ROOT / "tests/acceptance/delta-plan.json"
+        path = PLANS / "delta-plan.json"
         self.plan = json.loads(path.read_text(encoding="utf-8"))
         self.node = self.plan[0]["Plan"]
         self.sql = self.node["Oracle query"]
@@ -69,7 +70,7 @@ class Pushdown(unittest.TestCase):
         self.verify(self.sql.replace('r2."ID" > 50', '50 < r2."ID"'))
 
     def test_xe_trace(self):
-        path = ROOT / "tests/acceptance/r8-check-plan.json"
+        path = PLANS / "r8-check-plan.json"
         plan = json.loads(path.read_text(encoding="utf-8"))
         source = Source(SOURCE.schema, SOURCE.relation, SOURCE.owner, SOURCE.table, SOURCE.columns,
                         """SELECT p.id, p.label, p.changed_at AS "Clock ""T"

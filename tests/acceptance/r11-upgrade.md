@@ -80,7 +80,7 @@ SQL*Plus в независимом сеансе прочитал `maple` для 
 
 ```bash
 set -eo pipefail
-export COMPOSE_PROJECT_NAME=orar11upgradeb24 PG_PORT=15426 ORA_PORT=11526 AF_PORT=18026
+export COMPOSE_PROJECT_NAME=orar11upgrade_demo PG_PORT=15426 ORA_PORT=11526 AF_PORT=18026
 export LAB_SUBNET=10.241.126.0/24 LAB_PDB=XEPDB1
 export R10_SUBNET="$LAB_SUBNET" R10_ENV=dev R10_SQL=multi
 export TMPDIR="$PWD/test-results/$COMPOSE_PROJECT_NAME"
@@ -99,7 +99,8 @@ python3.11 -B -u tests/integration/r11_upgrade.py --xe --seed "$TMPDIR/before.js
 docker compose down
 ```
 
-Продолжайте в той же оболочке. На прежних томах проверки готовности Р11
+Между фазами оставьте оба тома. Продолжайте в той же оболочке.
+На прежних томах проверки готовности Р11
 ждут ещё не созданных объектов, поэтому запускайте сервисы раздельно.
 В первой попытке совместный запуск ждал нового маркера Oracle. Попытка
 проверить версию во время открытия PDB дала ORA-01012 до изменения данных.
@@ -130,6 +131,9 @@ docker compose up -d --no-build --wait oracle postgres
 docker compose ps
 docker compose down
 ```
+
+Только после успешной второй фазы и сохранения результатов можно
+[удалить одноразовые тома](../../docker/README.md#завершение-одноразовой-проверки).
 
 Для 19c повторите обе фазы на другом проекте с новыми томами, без подключения
 `xe.env.example` и без `--xe`. Сохраните `LAB_PDB=XEPDB1`. Номера объектов,
