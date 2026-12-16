@@ -45,7 +45,7 @@ ALTER TABLE etl.table_config ADD COLUMN IF NOT EXISTS retention_mode text NOT NU
 -- Списки имён задаёт установщик. В момент установки серверов может ещё не быть.
 CREATE TABLE IF NOT EXISTS etl.oracle_policy (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-  project_mode boolean NOT NULL,
+  project_mode boolean NOT NULL, -- Служебное поле прежних установок. На проверку маршрутов не влияет.
   read_servers text[] NOT NULL,
   write_servers text[] NOT NULL,
   filter_schemas text[] NOT NULL,

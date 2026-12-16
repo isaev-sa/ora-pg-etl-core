@@ -24,33 +24,23 @@ END;
 $$;
 REVOKE EXECUTE ON FUNCTION etl.fdw_names(jsonb) FROM PUBLIC, :"etl_runner";
 
--- Даже один параметр нового режима исключает подстановку из старого комплекта.
-SELECT :{?read_servers} OR :{?write_servers} OR :{?filter_schemas} AS project_mode,
+-- Отклоняем и смешанные параметры, чтобы устаревший init был заметен сразу.
+SELECT :{?rs} OR :{?ws} OR :{?filt} AS obsolete_parameters,
        :{?read_servers} AND :{?write_servers} AND :{?filter_schemas} AS complete_lists \gset
-\if :project_mode
-    \if :complete_lists
-        SELECT :'read_servers'::jsonb AS etl_read, :'write_servers'::jsonb AS etl_write,
-               :'filter_schemas'::jsonb AS etl_filters \gset
-    \else
-        DO $$ BEGIN RAISE EXCEPTION 'Задайте read_servers, write_servers и filter_schemas вместе'; END $$;
-    \endif
+\if :obsolete_parameters
+    DO $$ BEGIN RAISE EXCEPTION 'Параметры rs, ws и filt запрещены. Задайте read_servers, write_servers и filter_schemas'; END $$;
+\elif :complete_lists
+    INSERT INTO etl.oracle_policy AS p (project_mode, read_servers, write_servers, filter_schemas)
+    VALUES (true, etl.fdw_names(:'read_servers'::jsonb), etl.fdw_names(:'write_servers'::jsonb),
+            etl.fdw_names(:'filter_schemas'::jsonb))
+    ON CONFLICT (singleton) DO UPDATE SET project_mode = true,
+        read_servers = excluded.read_servers, write_servers = excluded.write_servers,
+        filter_schemas = excluded.filter_schemas
+    WHERE (p.project_mode, p.read_servers, p.write_servers, p.filter_schemas)
+        IS DISTINCT FROM (true, excluded.read_servers, excluded.write_servers, excluded.filter_schemas);
 \else
-    SELECT jsonb_build_array(:'rs'::text) AS etl_read,
-           jsonb_build_array(:'filt'::text) AS etl_filters \gset
-    \if :{?ws}
-        SELECT jsonb_build_array(:'ws'::text) AS etl_write \gset
-    \else
-        -- Установка Р9 без ws разрешает только чтение.
-        \set etl_write '[]'
-    \endif
+    DO $$ BEGIN RAISE EXCEPTION 'Задайте read_servers, write_servers и filter_schemas вместе'; END $$;
 \endif
-
-INSERT INTO etl.oracle_policy (project_mode, read_servers, write_servers, filter_schemas)
-VALUES (:'project_mode', etl.fdw_names(:'etl_read'), etl.fdw_names(:'etl_write'),
-        etl.fdw_names(:'etl_filters'))
-ON CONFLICT (singleton) DO UPDATE SET project_mode = excluded.project_mode,
-    read_servers = excluded.read_servers, write_servers = excluded.write_servers,
-    filter_schemas = excluded.filter_schemas;
 
 -- У обычной view доступ к таблице и mapping нужны владельцу view, даже
 -- когда у владельца ядра нет прямого доступа к той же foreign table.
@@ -73,7 +63,7 @@ WITH sources AS (
     WHERE w.fdwname = 'oracle_fdw'
       -- Внешняя политика привязывает сервер к одной системе и PDB.
       AND NOT EXISTS (SELECT FROM pg_options_to_table(f.ftoptions)
-                      WHERE p.project_mode AND option_name = 'dblink')
+                      WHERE option_name = 'dblink')
       AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhparent = f.ftrelid)
 ), filters AS (
     SELECT c.oid, CASE WHEN coalesce((
@@ -139,12 +129,10 @@ BEGIN
     -- Предварительная сверка YAML возможна до регистрации. В самой загрузке
     -- сверяем маршрут до и после блокировок и после чтения источника.
     IF p_config.direction = 'pg2oracle' AND NOT EXISTS (
-        SELECT FROM etl.oracle_policy p WHERE NOT p.project_mode OR EXISTS (
-            SELECT FROM etl.oracle_bindings b
-            JOIN etl.oracle_routes r ON r.oid = b.target AND r.server_name = b.server_name
-                AND r.remote_schema = b.remote_schema AND r.remote_table = b.remote_table
-            WHERE b.id = p_config.id AND b.target = p_config.target
-        )
+        SELECT FROM etl.oracle_bindings b
+        JOIN etl.oracle_routes r ON r.oid = b.target AND r.server_name = b.server_name
+            AND r.remote_schema = b.remote_schema AND r.remote_table = b.remote_table
+        WHERE b.id = p_config.id AND b.target = p_config.target
     ) THEN
         RAISE EXCEPTION 'Поток %: назначение oracle_fdw не подтверждено или изменилось', p_config.id;
     END IF;

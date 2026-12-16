@@ -27,7 +27,7 @@ WHERE w.fdwname = 'oracle_fdw'
   AND NOT EXISTS (
       SELECT FROM pg_options_to_table(f.ftoptions)
       WHERE option_name = 'readonly' AND lower(option_value COLLATE "C") IN ('true', 'yes', 'on')
-         OR p.project_mode AND option_name = 'dblink'
+         OR option_name = 'dblink'
   );
 
 CREATE OR REPLACE VIEW etl.oracle_targets AS SELECT oid FROM etl.oracle_routes;
