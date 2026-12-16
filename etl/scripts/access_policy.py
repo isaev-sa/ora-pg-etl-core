@@ -1,0 +1,204 @@
+"""Политика владельца поставки. Решения не зависят от Airflow или драйвера БД."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+from .config import _RELATION, _qualified
+
+
+class PolicyError(ValueError):
+    """Отказ без включения значений из файла или ответа сервера."""
+
+
+def _require(condition, field):
+    if not condition:
+        raise PolicyError(f"Политика доступа: {field}")
+
+
+def _pairs(items):
+    result = dict(items)
+    _require(len(result) == len(items), "повтор поля")
+    return result
+
+
+def _fields(row, names):
+    _require(isinstance(row, dict) and row.keys() == set(names.split()), "состав полей")
+
+
+def _string(value):
+    _require(isinstance(value, str) and value.isprintable() and value.strip()
+             and len(value.encode()) <= 63, "идентификатор")
+    return value
+
+
+def _token(value):
+    _require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", _string(value)), "логическое имя")
+    return value
+
+
+Name = tuple[str, str]
+
+
+def relation(value: str) -> Name:
+    """Возвращает точные части имени из YAML или вызывает PolicyError."""
+    _require(isinstance(value, str) and _qualified(value), "имя объекта")
+    # В UTF-8 PostgreSQL приводит к нижнему регистру только ASCII.
+    fold = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    schema, table = (part[1:-1].replace('""', '"') if part.startswith('"')
+                     else part.translate(fold) for part in _RELATION.fullmatch(value).groups())
+    _require(schema not in {"etl", "information_schema"} and not schema.startswith("pg_"),
+             "служебная схема")
+    return schema, table
+
+
+@dataclass(frozen=True)
+class Binding:
+    """Факты FDW после сверки oracle_fdw и прав. Имена точные, без SQL-кавычек."""
+
+    relation: Name
+    server: str
+    schema: str
+    table: str
+
+
+@dataclass(frozen=True)
+class Rule:
+    project: str
+    env: str
+    postgres: str
+    installation: str
+    database: str
+    conn_id: str
+    admin_conn_id: str
+    runner_sha256: str
+    admin_sha256: str
+    sources: tuple[str, ...]
+    targets: tuple[str, ...]
+    reads: tuple[Binding, ...]
+    writes: tuple[Binding, ...]
+
+    @property
+    def identity(self):
+        """Ключ сравнения объектов PostgreSQL, в том числе между алиасами."""
+        return self.installation, self.database
+
+
+@dataclass(frozen=True)
+class Grant:
+    rule: Rule
+    flow_id: str
+    direction: str
+    source: Name
+    target: Name
+    retention: bool
+
+
+SESSION_SQL = """
+    SELECT pg_catalog.shobj_description(oid, 'pg_database'),
+           pg_catalog.current_database(), session_user, current_user
+    FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()
+"""
+
+
+def verify_session(rule: Rule, facts, *, admin: bool):
+    """Проверяет результат SESSION_SQL до SET ROLE. При несовпадении вызывает PolicyError."""
+    expected = rule.admin_sha256 if admin else rule.runner_sha256
+    _require(isinstance(facts, tuple) and len(facts) == 4 and facts[:2] == rule.identity
+             and facts[2] == facts[3] and isinstance(facts[2], str)
+             and sha256(facts[2].encode()).hexdigest() == expected, "идентичность БД или роли")
+
+
+def _unique(index, key, value, field):
+    _require(index.setdefault(key, value) == value, field)
+
+
+def _schemas(names):
+    _require(isinstance(names, list) and names, "схемы")
+    values = tuple(map(_string, names))
+    _require(len(set(values)) == len(values), "повтор схемы")
+    return values
+
+
+def load_policy(path: str | Path) -> tuple[Rule, ...]:
+    """Загружает целый JSON доверенной команды. Ошибки чтения и конфликты дают PolicyError."""
+    try:
+        rows = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_pairs)
+    except (OSError, ValueError, RecursionError):
+        raise PolicyError("Ошибка чтения политики доступа") from None
+    _require(isinstance(rows, list) and rows, "список разрешений")
+    rules, sessions, physical, objects, servers, databases = {}, {}, {}, {}, {}, {}
+    roles = {}
+    for row in rows:
+        _fields(row, "project env postgres installation database conn_id admin_conn_id "
+                     "runner_sha256 admin_sha256 sources targets reads writes")
+        key = tuple(_token(row[k]) for k in ("project", "env", "postgres"))
+        _require(key not in rules and row["env"] in ("DEV", "STAGE", "PROD"), "маршрут")
+        db = _token(row["installation"]), _string(row["database"])
+        _unique(databases, db, row["env"], "среда БД")
+        for kind, prefix in (("runner", ""), ("admin", "admin_")):
+            digest = row[kind + "_sha256"]
+            _require(isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest), "SHA-256 роли")
+            _unique(roles, (db, digest), kind, "разделение ролей")
+            _unique(sessions, _token(row[prefix + "conn_id"]),
+                    (db, kind, digest), "назначение Connection")
+        values = dict(row, sources=_schemas(row["sources"]), targets=_schemas(row["targets"]))
+        for mode in ("reads", "writes"):
+            _require(isinstance(row[mode], list), mode)
+            bindings = []
+            for item in row[mode]:
+                _fields(item, "relation server system pdb schema table")
+                obj = relation(item["relation"])
+                _require(obj[0] in values["sources" if mode == "reads" else "targets"], mode)
+                server = _string(item["server"])
+                remote = (_token(item["system"]), _string(item["pdb"]),
+                          _string(item["schema"]), _string(item["table"]))
+                _unique(servers, (db, server), (mode, remote[:2]), "назначение сервера")
+                _unique(objects, (db, obj), (server, remote), "назначение foreign table")
+                if mode == "writes":
+                    # Конкуренция разрешается общей блокировкой только на одном локальном OID.
+                    _unique(physical, remote, (db, obj, server), "второй маршрут записи")
+                bindings.append(Binding(obj, server, *remote[2:]))
+            _require(len(set(bindings)) == len(bindings), "повтор объекта")
+            values[mode] = tuple(bindings)
+        _require(values["reads"] or values["writes"], "нет разрешённых направлений")
+        rules[key] = Rule(**values)
+    return tuple(rules.values())
+
+
+def authorize(policy, *, project, env, postgres, conn_id, admin_conn_id, flow_id,
+              direction, source, target, retention=False) -> Grant:
+    """Разрешает эффективное направление и объекты до подключения или вызывает PolicyError."""
+    rule = next((r for r in policy if (r.project, r.env, r.postgres, r.conn_id, r.admin_conn_id)
+                 == (project, env, postgres, conn_id, admin_conn_id)), None)
+    _require(rule and isinstance(flow_id, str) and flow_id.startswith(project + "__")
+             and len(flow_id) > len(project) + 2, "проект, поток или пара подключений")
+    src, dst = relation(source), relation(target)
+    _require(src[0] in rule.sources and dst[0] in rule.targets, "схема вне проекта")
+    _require(direction == "oracle2pg" and rule.reads or
+             direction == "pg2oracle" and not retention and any(
+                 b.relation == dst for b in rule.writes), "направление или назначение")
+    return Grant(rule, flow_id, direction, src, dst, retention)
+
+
+def verify_catalog(grant: Grant, *, source: Name, target: Name, bindings, view=False):
+    """Сверяет полные факты под блокировкой, включая все зависимости view, иначе PolicyError."""
+    _require((source, target) == (grant.source, grant.target), "подмена объекта")
+    facts = set(bindings)
+    if grant.direction == "oracle2pg":
+        _require(facts and facts.issubset(grant.rule.reads)
+                 and (view or {b.relation for b in facts} == {source}), "источник FDW")
+    else:
+        _require(not view and len(facts) == 1 and facts.issubset(grant.rule.writes)
+                 and next(iter(facts)).relation == target, "приёмник FDW")
+
+
+def verify_retention(grants):
+    """Отклоняет конфликт владельцев очистки в полном наборе, включая отключённые потоки."""
+    owners = {}
+    for grant in grants:
+        if grant.retention:
+            _unique(owners, (grant.rule.identity, grant.target),
+                    (grant.rule.project, grant.flow_id), "несколько владельцев retention")

@@ -1,0 +1,126 @@
+"""Автономные проверки двух этапов допуска к объектам проекта."""
+
+from dataclasses import replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from etl.scripts.access_policy import (
+    PolicyError, authorize, load_policy, relation, verify_catalog, verify_retention, verify_session,
+)
+
+
+FILE = Path(__file__).resolve().parents[1] / "fixtures/r10/03/policy.json"
+
+
+class PolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.rules = load_policy(FILE)
+        self.rows = json.loads(FILE.read_text())
+        self.params = dict(project="crm", env="DEV", postgres="dwh", conn_id="pg_crm_dev",
+                           admin_conn_id="pg_crm_dev_admin", flow_id="crm__clients",
+                           direction="oracle2pg", source="oracle_crm.clients", target="CRM.clients")
+
+    def grant(self, **kwargs):
+        return authorize(self.rules, **(self.params | kwargs))
+
+    def parse(self, content=None):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            path.write_text(json.dumps(self.rows) if content is None else content)
+            return load_policy(path)
+
+    def test_qualified(self):
+        self.assertEqual(relation('"a.b"."c""D"'), ("a.b", 'c"D'))
+        self.assertEqual(relation('ABCЯ.t'), ("abcЯ", "t"))
+        for invalid in ("public", "a..b", '"".b', "a.b.c", "pg_temp.t", "etl.run_log"):
+            with self.assertRaises(PolicyError):
+                relation(invalid)
+
+    def test_pair(self):
+        crm, billing = self.rules[:2]
+        self.assertEqual(crm.identity, billing.identity)
+        self.assertNotEqual(crm.identity, self.rules[3].identity)
+        for admin, role in ((False, "r10_crm"), (True, "r10_crm_admin")):
+            facts = (*crm.identity, role, role)
+            verify_session(crm, facts, admin=admin)
+            for i in range(4):
+                with self.assertRaises(PolicyError):
+                    verify_session(crm, (*facts[:i], "wrong", *facts[i+1:]), admin=admin)
+            with self.assertRaises(PolicyError):
+                verify_session(crm, None, admin=admin)
+
+    def test_project_changes(self):
+        for field, value in dict(conn_id="pg_billing_dev", admin_conn_id="pg_crm_prod_admin",
+                                 project="billing", flow_id="billing__clients", postgres="other",
+                                 env="STAGE", source="billing.clients", target="billing.clients",
+                                 direction="pg2oracle").items():
+            with self.subTest(field=field), self.assertRaises(PolicyError):
+                self.grant(**{field: value})
+
+    def test_view(self):
+        g = self.grant()
+        verify_catalog(g, source=g.source, target=g.target, bindings=g.rule.reads)
+        view = self.grant(source="filter_crm.clients")
+        with self.assertRaises(PolicyError):
+            verify_catalog(view, source=view.source, target=g.target, view=True,
+                           bindings=g.rule.reads + self.rules[1].reads)
+        self.rows[0]["sources"].append("oracle_billing")
+        self.rows[0]["reads"].extend(self.rows[1]["reads"])
+        allowed = self.parse()
+        view = authorize(allowed, **(self.params | {"source": "filter_crm.clients"}))
+        verify_catalog(view, source=view.source, target=g.target, view=True,
+                       bindings=view.rule.reads)
+        with self.assertRaises(PolicyError):
+            verify_catalog(view, source=view.source, target=g.target, bindings=view.rule.reads)
+
+    def test_write(self):
+        g = self.grant(direction="pg2oracle", source="crm.results", target="oracle_crm.results")
+        b, = g.rule.writes
+        verify_catalog(g, source=g.source, target=g.target, bindings=[b])
+        for facts in ([], [replace(b, table="OTHER")], [replace(b, server="other")],
+                      [replace(b, schema="OTHER")], [*g.rule.reads, b]):
+            with self.assertRaises(PolicyError):
+                verify_catalog(g, source=g.source, target=g.target, bindings=facts)
+        with self.assertRaises(PolicyError):
+            verify_catalog(g, source=g.source, target=("other", "results"), bindings=[b])
+
+    def test_alias(self):
+        self.rows.append(dict(self.rows[0], postgres="alias"))
+        self.parse()
+        self.rows[-1]["writes"] = [dict(self.rows[0]["writes"][0], relation="oracle_crm.other")]
+        with self.assertRaises(PolicyError):
+            self.parse()
+
+    def test_other_cluster(self):
+        self.rows[3]["writes"][0]["system"] = "xe_dev"
+        with self.assertRaisesRegex(PolicyError, "второй маршрут"):
+            self.parse()
+
+    def test_role_separation(self):
+        self.rows[1]["runner_sha256"] = self.rows[0]["admin_sha256"]
+        with self.assertRaisesRegex(PolicyError, "разделение ролей"):
+            self.parse()
+
+    def test_duplicate_key(self):
+        text = json.dumps(self.rows).replace('"env": "DEV"', '"env": "PROD", "env": "DEV"', 1)
+        with self.assertRaises(PolicyError):
+            self.parse(text)
+
+    def test_policy_errors(self):
+        for text in ('[{"x":1,"x":2}]', "[]", "null", '[{"secret":"do-not-print"}]'):
+            with self.assertRaises(PolicyError) as err:
+                self.parse(text)
+            self.assertNotIn("do-not-print", str(err.exception))
+        del self.rows[0]["writes"][0]["system"]
+        with self.assertRaises(PolicyError):
+            self.parse()
+
+    def test_retention(self):
+        g = self.grant(retention=True)
+        other = replace(g, rule=self.rules[1], flow_id="billing__clients")
+        verify_retention([g, replace(other, retention=False)])
+        verify_retention([g, replace(other, rule=self.rules[3])])
+        with self.assertRaises(PolicyError):
+            verify_retention([g, other])
