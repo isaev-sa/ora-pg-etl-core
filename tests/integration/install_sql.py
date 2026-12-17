@@ -292,6 +292,30 @@ class Install(unittest.TestCase):
             INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__old',1);
             INSERT INTO etl.row_state VALUES ('crm__history','test',1,2);
         """)
+
+    def test_upgrade_from_first_release(self):
+        old = subprocess.check_output(["git", "show", "v0.1.0:etl/sql/install.sql"], cwd=ROOT, text=True)
+        self.cur.execute(_configured(old))
+        self.assertEqual(self.rows(VERSION), [("0.1.0", 1)])
+        self.cur.execute("""
+            INSERT INTO etl.run_log(id, status) VALUES ('crm__old','ok');
+            INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__old',1);
+        """)
+        history = "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision"
+        original = self.rows(history)
+        self.assertEqual(len(original), 1)
+        before = self.snapshot(versioned=False, definitions=False)
+        self.cur.execute(_configured())
+        self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
+        self.assertEqual(self.rows(history), original)
+        self.assertEqual(self.snapshot(versioned=False, definitions=False), before)
+        installed = self.snapshot()
+        self.psql()
+        self.assertEqual(self.snapshot(), installed)
+        with self.assertRaisesRegex(psycopg2.Error, "Понижение версии"):
+            self.cur.execute(_configured(old))
+        self.assertEqual(self.snapshot(), installed)
+
     def test_unversioned_r11(self):
         self.install_r11()
         # При обновлении разрешена замена кода с сохранением OID и прав.

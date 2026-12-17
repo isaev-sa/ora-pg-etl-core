@@ -2,7 +2,6 @@
 
 from contextlib import closing
 from importlib.metadata import version
-from importlib.util import find_spec
 from pathlib import Path
 import sys
 
@@ -49,18 +48,27 @@ def _check_session(rule, admin):
 
 
 def main():
-    """Проверяет версии, изоляцию Python, metastore и три сеанса DEV. При ошибке прерывает проверку."""
+    """Проверяет общий Python, metastore и три сеанса выбранной роли DEV. Ошибка прерывает проверку."""
     if not __debug__ or sys.argv[1:] not in (["admin"], ["runner"]):
         raise SystemExit("Запускайте через tests/integration/lab.py")
     admin = sys.argv[1] == "admin"
-    assert sys.version_info[:2] == (3, 11)
-    assert version("apache-airflow") == "2.9.3" and conf.get("core", "executor") == "LocalExecutor"
-    assert (find_spec("pglast") is not None) == admin
-    if admin:
-        from pglast import parse_sql
-        from ora_pg_etl.core.scripts import check_db
+    assert sys.version_info[:3] == (3, 12, 4), sys.version
+    assert conf.get("core", "executor") == "LocalExecutor"
+    expected = {
+        "apache-airflow": "2.9.3", "apache-airflow-providers-postgres": "5.11.2",
+        "psycopg2-binary": "2.9.9", "pglast": "7.25", "PyYAML": "6.0.1",
+        "croniter": "2.0.5", "SQLAlchemy": "1.4.52",
+    }
+    packages = {name: version(name) for name in expected}
+    assert packages == expected, packages
+    from pglast import parse_sql
+    from ora_pg_etl.core import runtime
+    from ora_pg_etl.core.admin import _database
+    from ora_pg_etl.core.scripts import check_db
 
-        assert parse_sql("SELECT 1") and callable(check_db.check_registered)
+    assert runtime.admin_python() == sys.executable
+    assert parse_sql("SELECT 1") and callable(check_db.check_registered)
+    assert callable(_database("check").run_groups)
     env = Variable.get("environment")
     assert env == "DEV"
     rules = access_policy.load_policy(Path("/opt/airflow/dags/ora_pg_etl/policy.json"))
@@ -79,9 +87,7 @@ def main():
             _check_session(rule, admin)
     except Exception:
         raise RuntimeError("Проверьте установку PostgreSQL и права подключений стенда") from None
-    print(sys.argv[1], sys.version.split()[0], "Airflow", version("apache-airflow"),
-          "psycopg2", version("psycopg2-binary"), "pglast", version("pglast") if admin else "нет",
-          env, "сеансов", len(active))
+    print(sys.argv[1], sys.executable, sys.version.split()[0], packages, env, "сеансов", len(active))
 
 
 if __name__ == "__main__":

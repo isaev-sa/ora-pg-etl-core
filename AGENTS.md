@@ -14,7 +14,7 @@
 - `docker/` — тестовый контур и init-скрипты Oracle/PostgreSQL.
 - `tests/` — модульные, интеграционные и приёмочные проверки.
 
-Стек по ТЗ: PostgreSQL 17.5, Oracle 19c, oracle_fdw, Airflow 2.9 и Python 3.11+.
+Стек по ТЗ: PostgreSQL 17.5, Oracle 19c, oracle_fdw, Airflow 2.9.3 и Python 3.12.4.
 Команды запуска приведены в [Docker](docker/README.md), тесты — в [инструкции проверок](tests/README.md).
 
 ## Проекты Airflow

@@ -17,6 +17,25 @@ import replace
 
 
 class Preflight(unittest.TestCase):
+    def test_airflow_snapshot(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "req.txt"
+            path.write_text("task INFO - Python 3.12.4\ntask INFO - /example/python\n"
+                            "task INFO - psycopg2-binary==2.9.9\ntask INFO - external==1.0\n",
+                            encoding="utf-8")
+            packages = "external==1.0\npglast==7.25\npsycopg2-binary==2.9.9"
+            with patch.object(lab, "execute", side_effect=["Python 3.12.4", packages]):
+                lab._check_snapshot(path)
+            for python, freeze in [
+                ("Python 3.12.5", packages), ("Python 3.12.4", packages.replace("2.9.9", "2.9.10")),
+                ("Python 3.12.4", packages.replace("external==1.0\n", "")),
+                ("Python 3.12.4", packages.replace("pglast==7.25\n", "")),
+                ("Python 3.12.4", packages + "\nunexpected==1.0"),
+            ]:
+                with self.subTest(python=python, freeze=freeze), patch.object(
+                        lab, "execute", side_effect=[python, freeze]), self.assertRaises(AssertionError):
+                    lab._check_snapshot(path)
+
     def test_optimized_python_stops_before_docker(self):
         for script, flags, optimize in [
             ("replace.py", ["-O"], ""), ("replace.py", [], "1"),

@@ -242,7 +242,7 @@ def _upgrade(before, setup):
         assert pg("""
             SELECT release_version, schema_revision FROM etl.core_version;
             SELECT revision, release_version, length(checksum) FROM etl.schema_migrations;
-        """, database=db) == "0.1.0|1\n1|0.1.0|64"
+        """, database=db) == "0.2.0|1\n1|0.2.0|64"
         for name, count in (("version_relation", 4), ("version_column", 11), ("version_constraint", 7),
                             ("version", 1), ("migration", 1)):
             key = f"{db}.{name}"

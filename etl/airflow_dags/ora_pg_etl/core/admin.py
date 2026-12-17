@@ -3,7 +3,6 @@
 from datetime import datetime, timezone
 from importlib.metadata import version
 import json
-import os
 from pathlib import Path
 import re
 
@@ -68,7 +67,7 @@ def _database(operation):
     if operation == "check" and version("pglast").split(".")[0] != "7":
         raise ImportError
     driver = tuple(map(int, version("psycopg2-binary").split(".")))
-    if not (2, 9, 10) <= driver < (3,):
+    if not (2, 9, 9) <= driver < (3,):
         raise ImportError
     from .scripts import project_db
     return project_db
@@ -115,7 +114,7 @@ def _execute(dags_root, run_id):
     try:
         database = _database("check" if managed else operation)
     except (ImportError, ValueError):
-        message = "Проверьте psycopg2-binary>=2.9.10,<3"
+        message = "Проверьте psycopg2-binary>=2.9.9,<3"
         if managed:
             message += " и pglast>=7,<8"
         for name in dict.fromkeys(f.postgres for f in selected):
@@ -157,6 +156,10 @@ def _run(dags_root, run_id):
 def _external(dags_root, run_id):
     # ExternalPythonOperator переносит только текст функции. run_id поступает
     # из контекста задачи, а тип и conf запуска повторно читаются из metastore.
+    import sys
+
+    # Новый процесс запускается из временного каталога без путей загрузчика DAG.
+    sys.path.append(dags_root)
     from ora_pg_etl.core.admin import _run
 
     _run(dags_root, run_id)
@@ -190,7 +193,7 @@ def build_admin(dags_root):
     ) as dag:
         ExternalPythonOperator(
             task_id=_TASK, task_display_name=parsed.binding.task_display_name(_TASK),
-            python=os.environ.get("ORA_PG_ETL_ADMIN_PYTHON", "/opt/airflow/admin/bin/python"),
+            python=runtime.admin_python(),
             python_callable=_external, op_args=[root], retries=0, do_xcom_push=False,
             show_return_value_in_logs=False,
         )

@@ -203,12 +203,30 @@ def prepare(xe):
     return setup
 
 
+def _check_snapshot(path):
+    # Снимок одной задачи содержит команды, путь Python и строки pip freeze.
+    # Сравниваем весь список без установки пакетов по данным журнала.
+    lines = [line.partition(" INFO - ")[2] for line in path.read_text(encoding="utf-8").splitlines()]
+    versions = [line for line in lines if line.startswith("Python ")]
+    packages = [line for line in lines if "==" in line]
+    if not packages or versions != [execute("airflow", "python", "--version")]:
+        raise AssertionError("Проверьте версию Python и наличие pip freeze в снимке")
+    expected = packages + ["pglast==7.25"]
+    actual = execute("airflow", "python", "-m", "pip", "freeze").splitlines()
+    if sorted(expected) != sorted(actual):
+        raise AssertionError("Состав пакетов отличается от снимка с добавленным pglast")
+    print("Проверено пакетов из снимка", len(packages), "и pglast==7.25")
+
+
 def main():
-    """Проверяет обе БД и оба исполнителя Airflow без изменения данных или регистрации."""
+    """Проверяет обе БД и обе роли Airflow без изменения данных или регистрации."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xe", action="store_true", help="дополнительный прогон на Oracle XE 21c")
+    parser.add_argument("--snapshot", type=Path, help="сверить все пакеты с журналом specs/req.txt")
     args = parser.parse_args()
     _check_installation(args.xe)
+    if args.snapshot:
+        _check_snapshot(args.snapshot)
     print(pg("SELECT public.oracle_diag();"))
     for database, sources in (
         ("dwh", ["oracle_crm.clients", "oracle_crm.orders", "oracle_crm.products", "oracle_billing.clients"]),
@@ -220,8 +238,8 @@ def main():
         counts = pg(sql, database=database).splitlines()
         print(database, dict(zip(sources, map(int, counts), strict=True)))
     probe = Path(__file__).with_name("lab_probe.py").read_text(encoding="utf-8")
-    for binary, role in [("python", "runner"), ("/opt/airflow/admin/bin/python", "admin")]:
-        print(execute("airflow", binary, "-", role, sql=probe))
+    for role in ("runner", "admin"):
+        print(execute("airflow", "python", "-", role, sql=probe))
 
 
 if __name__ == "__main__":
