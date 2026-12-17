@@ -15,6 +15,7 @@ python3.11 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r etl/airflow_dags/ora_pg_etl/core/requirements-db.txt
 python -m pip check
+python tools/build_install_sql.py --check
 PYTHONPATH=etl/airflow_dags python -m ora_pg_etl.core.scripts.check --offline
 python -m unittest discover -s tests/unit
 ```
@@ -23,13 +24,28 @@ python -m unittest discover -s tests/unit
 В каждой группе по три потока. В [итоговой проверке Р11](acceptance/stage11.md#проверка-исправлений-после-ревью-ветки)
 прошли 196 модульных тестов.
 
-Если есть локальный образ PostgreSQL 17.5, отдельно проверьте установку SQL,
-отказ при ошибочных параметрах, повторный init и обязательность подтверждения
-маршрута Oracle. Эта проверка использует Docker без сети.
+## Установка SQL
+
+Код ядра меняйте в исходниках `01_schema.sql` — `04_retention.sql`.
+После изменений в них или в [генераторе](../tools/build_install_sql.py)
+выполните `python tools/build_install_sql.py` и включите [install.sql](../etl/sql/install.sql)
+в те же изменения. Режим `--check` и модульные тесты выявляют расхождение
+с готовым файлом. Для [установки](../etl/README.md#один-файл-для-sql-клиента)
+сборка не требуется.
+
+С локальным Docker на Linux и образом `ora-pg-etl-postgres:17.5` выполните
+обе проверки. Они создают одноразовые контейнеры без сети и не подключаются к Oracle.
 
 ```bash
+python tests/integration/install_sql.py -v
 bash tests/integration/r11_install.sh
 ```
+
+Первая проверка передаёт файл одним запросом через psycopg2 по временному
+Unix-сокету. Она проверяет роли, параметры и защиту списков, чередует оба
+способа установки на заполненной БД и проверяет откат при ошибке миграции.
+Вторая проверяет установку через psql, отказ при ошибочных параметрах,
+повторный init и обязательность подтверждения маршрута Oracle.
 
 ## Scheduler и 100 потоков
 
