@@ -23,6 +23,9 @@ def _verify_mounts(setup, old):
         "postgres": {f"/etl/{name}": f"etl/sql/{name}" for name in FILES},
         "oracle": {},
     }
+    if not old:
+        for migration in (ROOT / "etl/sql/migrations").glob("*.sql"):
+            files["postgres"][f"/etl/migrations/{migration.name}"] = str(migration.relative_to(ROOT))
     for service, remote, names in (
         ("oracle", setup, ("01_r10.sh", "r10.sql.in") if old
          else ("01_lab.sh", "lab.sql.in", "projects.sql.in")),
@@ -122,23 +125,28 @@ def _seed():
 
 # Группируем по видам объектов, чтобы локализовать расхождения. Текст изменяемых
 # функций и view не сравниваем. Параметры mappings остаются внутри PostgreSQL.
-CATALOG = """
+VERSION_OBJECTS = """SELECT oid FROM pg_class WHERE relnamespace='etl'::regnamespace
+    AND relname IN ('core_version', 'core_version_pkey', 'schema_migrations', 'schema_migrations_pkey')"""
+CATALOG = f"""
     SELECT 'cluster', system_identifier FROM pg_control_system();
     SELECT 'db', oid, datname, datdba, datacl, shobj_description(oid, 'pg_database')
     FROM pg_database WHERE datname IN ('dwh','analytics','airflow');
     SELECT 'membership', roleid, member, grantor, admin_option, inherit_option, set_option FROM pg_auth_members;
     SELECT 'schema', oid, nspname, nspowner, nspacl FROM pg_namespace
     WHERE nspname !~ '^pg_' AND nspname <> 'information_schema';
-    SELECT 'relation', oid, relname, relnamespace, relkind, relowner, relacl
+    SELECT CASE WHEN oid IN ({VERSION_OBJECTS}) THEN 'version_relation' ELSE 'relation' END,
+           oid, relname, relnamespace, relkind, relowner, relacl
     FROM pg_class WHERE relnamespace IN (SELECT oid FROM pg_namespace
         WHERE nspname !~ '^pg_' AND nspname <> 'information_schema');
-    SELECT 'column', attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity,
+    SELECT CASE WHEN attrelid IN ({VERSION_OBJECTS}) THEN 'version_column' ELSE 'column' END,
+           attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity,
            attacl, attfdwoptions, pg_get_expr(adbin,adrelid)
     FROM pg_attribute LEFT JOIN pg_attrdef ON (adrelid,adnum)=(attrelid,attnum)
     WHERE attnum>0 AND attrelid IN (SELECT oid FROM pg_class WHERE relnamespace IN (
         SELECT oid FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'));
     SELECT CASE WHEN conrelid='etl.oracle_policy'::regclass AND conname='distinct_fdw_servers'
-                THEN 'distinct_fdw_servers' ELSE 'constraint' END,
+                THEN 'distinct_fdw_servers' WHEN conrelid IN ({VERSION_OBJECTS}) THEN 'version_constraint'
+                ELSE 'constraint' END,
            oid, conrelid, conname, pg_get_constraintdef(oid)
     FROM pg_constraint WHERE connamespace='etl'::regnamespace;
     SELECT 'routine', oid, proname, prokind, proowner, proacl, prosecdef, proconfig,
@@ -163,10 +171,15 @@ PROJECT_DATA = {
 }
 
 
-def _snapshot(stage):
+def _snapshot(stage, *, versioned=True):
     records = {}
     for db in DATABASES:
         sql = CATALOG + "SET ROLE etl_owner;\n"
+        if versioned:
+            sql += """
+                SELECT 'version', xmin, * FROM etl.core_version;
+                SELECT 'migration', xmin, * FROM etl.schema_migrations;
+            """
         for table in PROJECT_DATA[db]:
             role = "etl_owner" if table.startswith("oracle_") else "app_owner"
             sql += f"SET ROLE {role}; SELECT '{table}', * FROM {table};\n"
@@ -207,7 +220,7 @@ def _compare(before, after, *, expanded=False):
 
 
 def _upgrade(before, setup):
-    _compare(before, _snapshot("remounted"))
+    _compare(before, _snapshot("remounted", versioned=False))
     for db in DATABASES:
         # Сначала обновляем только ядро с исходными параметрами обеих БД.
         policy = pg("""
@@ -220,12 +233,22 @@ def _upgrade(before, setup):
         for file in FILES:
             args.extend(["-f", "/etl/" + file])
         execute("postgres", "psql", "-Xq", "-1", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", db, *args)
-    # Единственное ожидаемое удаление из обоих каталогов. В остальном
-    # сохраняем строгое сравнение вплоть до OID и определения ограничений.
+    # Разрешаем только снятие старого ограничения и появление таблиц версий.
+    # Дальше сравниваем и новые объекты, включая xmin обеих записей.
+    upgraded = _snapshot("SQL")
     for db in DATABASES:
         old_check = before.pop(f"{db}.distinct_fdw_servers")
         assert len(old_check) == 1
-    _compare(before, _snapshot("SQL"))
+        assert pg("""
+            SELECT release_version, schema_revision FROM etl.core_version;
+            SELECT revision, release_version, length(checksum) FROM etl.schema_migrations;
+        """, database=db) == "0.1.0|1\n1|0.1.0|64"
+        for name, count in (("version_relation", 4), ("version_column", 11), ("version_constraint", 7),
+                            ("version", 1), ("migration", 1)):
+            key = f"{db}.{name}"
+            assert key not in before and len(upgraded[key]) == count, key
+            before[key] = upgraded[key]
+    _compare(before, upgraded)
     initialize(setup)
     expanded = _snapshot("lab")
     _compare(before, expanded, expanded=True)
@@ -284,7 +307,7 @@ def main():
     if args.seed:
         with args.seed.open("x", encoding="utf-8") as output:
             _seed()
-            json.dump(_snapshot("R10"), output, sort_keys=True)
+            json.dump(_snapshot("R10", versioned=False), output, sort_keys=True)
     else:
         _upgrade(json.loads(args.upgrade.read_text(encoding="utf-8")), setup)
 

@@ -86,10 +86,10 @@ class Profiles(unittest.TestCase):
                 self.rejected("row_hash", **row, row_hash=not expected["row_hash"])
 
     def test_schema_and_defaults(self):
-        sql = (SQL / "01_schema.sql").read_text(encoding="utf-8")
-        definition = sql.split("CREATE TABLE IF NOT EXISTS etl.table_config (")[1].split(");")[0]
-        names = re.findall(r"^  (\w+) ", definition, re.MULTILINE)
-        names += re.findall(r"ALTER TABLE etl.table_config ADD COLUMN IF NOT EXISTS (\w+)", sql)
+        sql = "\n".join(file.read_text(encoding="utf-8") for file in sorted((SQL / "migrations").glob("*.sql")))
+        definition = sql.split("CREATE TABLE etl.table_config (")[1].split(");")[0]
+        names = re.findall(r"^ +(\w+) ", definition, re.MULTILINE)
+        names += re.findall(r"ALTER TABLE etl.table_config ADD COLUMN (?:IF NOT EXISTS )?(\w+)", sql)
         self.assertCountEqual([f.name for f in fields(TableConfig)], names)
         flow = self.read({})
         table = flow.table

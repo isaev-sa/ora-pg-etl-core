@@ -18,7 +18,7 @@ RESTORE_ROLE = "PERFORM pg_catalog.set_config('role', v_original_role, true);"
 HEADER = """\
 -- Установка и обновление ядра ETL в одной БД PostgreSQL 17.5.
 -- В локальной копии заполните параметры ниже и выполните весь файл одним запросом.
--- Исходники для разработки — 01…04. Пересборка — python tools/build_install_sql.py
+-- Исходники для разработки — 01…04 и migrations/. Пересборка — python tools/build_install_sql.py
 DO $etl_install$
 DECLARE
     -- При обновлении укажите прежние имена групповых ролей.
@@ -143,6 +143,8 @@ def _statement(query: str) -> str:
         return comments + SET_OWNER
     if sql == "RESET ROLE":
         return comments + RESTORE_ROLE
+    if sql == "CALL pg_temp.etl_migrate(:'etl_runner'::text)":
+        return comments + "CALL pg_temp.etl_migrate(v_etl_runner);"
     if sql.startswith("INSERT INTO etl.oracle_policy "):
         return comments + POLICY_GUARD + sql + ";"
     # DDL не принимает параметры запроса. Форматируем только идентификатор роли.
@@ -158,6 +160,42 @@ def _statement(query: str) -> str:
 def _statements(source: str) -> list[str]:
     # Лексер PostgreSQL сохраняет вложенные блоки, комментарии и тела процедур.
     return [_statement(query) for query in split(source, with_parser=False)]
+
+
+def target(schema: str) -> tuple[str, int]:
+    """Возвращает целевую пару выпуска и ревизии из 01_schema.sql или сообщает об ошибке объявления."""
+    releases = re.findall(r"^    v_target_release constant text := '([^']+)';$", schema, re.M)
+    revisions = re.findall(r"^    v_target_revision constant integer := ([1-9][0-9]{0,2});$", schema, re.M)
+    if len(releases) != 1 or not re.fullmatch(r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}", releases[0]):
+        raise ValueError("Проверьте версию выпуска в 01_schema.sql")
+    if len(revisions) != 1:
+        raise ValueError("Целевая ревизия должна быть целым числом от 1 до 999")
+    return releases[0], int(revisions[0])
+
+
+def _include_migrations(directory: Path, schema: str) -> str:
+    """Подставляет те же миграции, что читает psql, проверяя порядок и неизменную форму обёртки."""
+    include = re.compile(r"^\\ir (migrations/\S+)$", re.M)
+    paths = include.findall(schema)
+    _, revision = target(schema)
+    if revision != len(paths):
+        raise ValueError("Целевая ревизия должна совпадать с числом миграций")
+    if sorted(p.relative_to(directory).as_posix() for p in (directory / "migrations").glob("*.sql")) != paths:
+        raise ValueError("Список миграций в 01_schema.sql отличается от каталога migrations")
+    bodies = {}
+    for index, path in enumerate(paths, 1):
+        if not re.fullmatch(rf"migrations/{index:03d}_[a-z0-9_]+\.sql", path):
+            raise ValueError(f"Нарушена нумерация миграций: {path}")
+        body = (directory / path).read_text(encoding="utf-8")
+        # Сервер сверяет prosrc. Вне тела допустима только стандартная обёртка.
+        prefix = (f"CREATE FUNCTION pg_temp.etl_migration_{index:03d}() RETURNS void LANGUAGE plpgsql\n"
+                  "SET search_path = pg_catalog, pg_temp AS $migration$\n-- ")
+        if (not body.startswith(prefix) or not body.endswith("\n$migration$;\n")
+                or body.count("$migration$") != 2 or len(parse_sql(body)) != 1):
+            raise ValueError(f"Проверьте оформление миграции: {path}")
+        parse_plpgsql(body)
+        bodies[path] = body.rstrip()
+    return include.sub(lambda match: bodies[match[1]], schema)
 
 
 def _section(name: str, source: str) -> list[str]:
@@ -184,6 +222,8 @@ def build(directory: Path = SQL) -> str:
         source = (directory / name).read_text(encoding="utf-8")
         digest = sha256(source.encode()).hexdigest()
         parts.append(f"-- {name} SHA-256 {digest}\n    RAISE NOTICE '{name}';")
+        if name == "01_schema.sql":
+            source = _include_migrations(directory, source)
         section = "\n\n".join(_section(name, source))
         if (section.count(SET_OWNER) != 1 or section.count(RESTORE_ROLE) != 1
                 or section.index(SET_OWNER) > section.index(RESTORE_ROLE)):
