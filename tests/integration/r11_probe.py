@@ -22,6 +22,23 @@ ROOT = Path("/opt/airflow/dags")
 RESULT = {}
 
 
+class LostResponse:
+    """Сохраняет настоящий результат БД, теряя подтверждение для клиента."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.committed = False
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+    def commit(self):
+        self.was_readonly = self.connection.readonly
+        self.connection.commit()
+        self.committed = True
+        raise ConnectionError("Тест потери подтверждения")
+
+
 def writer():
     """Отдельное соединение должно оставаться занятым между чтениями Variable."""
     def available():
@@ -43,17 +60,6 @@ def unknown(flow_id="crm__products"):
     grant = runtime.config.grant_for(snapshot.policy, flow)
     guard = Guard(snapshot.env, flow.table.id, "manual__r11_probe", 1)
 
-    class LostResponse:
-        def __init__(self, connection):
-            self.connection = connection
-
-        def __getattr__(self, name):
-            return getattr(self.connection, name)
-
-        def commit(self):
-            self.connection.commit()
-            raise ConnectionError("Тест потери подтверждения")
-
     attempts = []
 
     def connect():
@@ -71,6 +77,41 @@ def unknown(flow_id="crm__products"):
     else:
         raise AssertionError("Ожидалась потеря ответа")
     RESULT["attempt_id"] = guard.attempt_id
+
+
+def registration(*, lose_response):
+    """Пропускает реальную запись или сверку через весь путь sync до БД."""
+    database = admin._database("check")
+    snapshot = runtime.parse_projects(ROOT)
+    flow = next(f for f in snapshot.flows if f.table.id == "crm__fault_in")
+    previous = runtime.records(snapshot.env).get(flow.table.id)
+    if lose_response:
+        assert previous is None
+    else:
+        assert previous.phase == "unknown"
+    lost = []
+
+    def connect(conn_id):
+        connection = admin._connect(conn_id)
+        if lose_response and conn_id == flow.admin_conn_id and not lost:
+            lost.append(LostResponse(connection))
+            return lost[0]
+        return connection
+
+    # Даже повторный apply без DML не изменит xmin. Поэтому контролируем
+    # также вызовы самого диспетчера без подстановки статусов.
+    with patch.object(database, "run_groups", wraps=database.run_groups) as calls:
+        result, = sync.manage(snapshot, database, connect, flow_id=flow.table.id)
+    actions = [call.args[0] for call in calls.call_args_list]
+    assert actions == (["apply"] if lose_response else ["check"]), actions
+    assert result.status == "unknown", result
+    current = runtime.records(snapshot.env)[flow.table.id]
+    assert current.phase == "unknown" and not runtime.active(flow.dag_id)
+    if lose_response:
+        assert len(lost) == 1 and lost[0].committed and lost[0].was_readonly is False
+    else:
+        assert current == previous
+    RESULT.update(status=result.status, actions=actions, generation=current.generation)
 
 
 def busy():
@@ -94,6 +135,7 @@ def busy():
 
 def crm_labels():
     """Возвращает ожидаемые метки задач CRM для текущих подтверждений sync."""
+    RESULT["ora_pg_etl_admin"] = runtime.parse_projects(ROOT).binding.task_display_name("admin")
     for load in runtime.parse_loads("crm", ROOT / "crm/etl/config"):
         RESULT[load.flow.dag_id] = load.binding.task_display_name("load")
 
@@ -166,5 +208,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Требуется Python без оптимизации")
     {"writer": writer, "unknown": unknown, "payments": lambda: unknown("billing__payments"),
+     "registration": lambda: registration(lose_response=True),
+     "verify_registration": lambda: registration(lose_response=False),
      "parse": parse, "measure": measure, "busy": busy, "crm_labels": crm_labels}[sys.argv[1]]()
     print("RESULT", json.dumps(RESULT))

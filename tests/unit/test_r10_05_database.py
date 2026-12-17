@@ -60,6 +60,38 @@ class TestGroups(unittest.TestCase):
                     self.fail("Разрешена регистрация без обязательной привязки")
             connection.commit.assert_not_called()
 
+    def test_registration_transaction_outcomes(self):
+        from etl.airflow_dags.ora_pg_etl.core.scripts import apply_config, config_db
+
+        for failure, status in (("commit", "unknown"), ("rollback", "unknown"),
+                                ("write", "rolled_back"), (None, "committed")):
+            connection = MagicMock()
+            cursor = connection.cursor.return_value.__enter__.return_value
+            cursor.fetchall.return_value = [(True,)]
+            cursor.fetchone.return_value = (True,)
+            if failure in ("commit", "rollback"):
+                getattr(connection, failure).side_effect = ConnectionError("private")
+            with (self.subTest(failure=failure),
+                  patch.object(config_db, "_open_pair", return_value=connection),
+                  patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner"),
+                  patch.object(apply_config, "_plan", return_value=({}, [CRM], ["applied"])),
+                  patch.object(apply_config, "_write") as write):
+                if failure in ("write", "rollback"):
+                    write.side_effect = RuntimeError("private")
+                result, = run_groups("apply", FLOWS, POLICY, self.connect,
+                                     project="crm", flow_id=CRM.table.id)
+                self.assertEqual(result.status, status)
+                self.assertEqual(result.ok, failure is None)
+                self.assertNotIn("private", str(result))
+                write.assert_called_once_with(cursor, [CRM])
+                if failure in ("write", "rollback"):
+                    connection.rollback.assert_called_once_with()
+                    connection.commit.assert_not_called()
+                else:
+                    connection.commit.assert_called_once_with()
+                    connection.rollback.assert_not_called()
+                connection.close.assert_called_once_with()
+
     def test_scope_before_connect(self):
         for operation, scope in (
             ("apply", {"project": "missing"}),
