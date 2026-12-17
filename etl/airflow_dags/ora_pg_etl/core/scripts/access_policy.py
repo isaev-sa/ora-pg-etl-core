@@ -168,7 +168,9 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
                 server = _string(item["server"])
                 remote = (_token(item["system"]), _string(item["pdb"]),
                           _string(item["schema"]), _string(item["table"]))
-                _unique(servers, (db, server), (mode, remote[:2]), "назначение сервера")
+                # Общий сервер ведёт в одну систему и PDB даже у разных проектов.
+                # Разрешения на сами объекты проверяются отдельно в reads и writes.
+                _unique(servers, (db, server), remote[:2], "назначение сервера")
                 destinations.add((server, *remote[:2]))
                 _unique(objects, (db, obj), (server, remote), "назначение foreign table")
                 if mode == "writes":

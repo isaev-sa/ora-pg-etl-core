@@ -83,6 +83,9 @@ def boundaries():
         UPDATE etl.table_config SET source=format('%I.local_only', :'filt')::regclass WHERE id='in';
     """, "oracle_fdw")
     rejected("in", """
+        -- При общем сервере приёмник с SELECT тоже может служить источником.
+        -- Убираем допуск на чтение только на время отрицательной пробы.
+        UPDATE etl.oracle_policy SET read_servers=array_remove(read_servers, :'ws');
         UPDATE etl.table_config SET source=format('%I.catalog_dst', :'dst')::regclass
         WHERE id='in';
     """, "oracle_fdw")

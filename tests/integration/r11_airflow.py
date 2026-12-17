@@ -51,7 +51,7 @@ def wait(label, probe, timeout=300):
 
 
 def write(path, data):
-    """Атомарно заменяет только YAML на стороне хоста."""
+    """Атомарно заменяет конфигурацию в одноразовой копии на стороне хоста."""
     new = path.with_suffix(".tmp")
     new.write_text(data if isinstance(data, str) else yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     new.replace(path)
@@ -94,12 +94,16 @@ def version(flow, phase="ready", previous=None):
     return wait(flow + " " + phase, probe)
 
 
-def parsed(dag, *, after=None):
+def parsed(dag, *, after=None, expected=None):
     """Ждёт записи актуальной метки задачи scheduler после изменения YAML."""
     condition = "" if not after else f" AND last_updated > '{after}'"
-    return wait("parsed " + dag, lambda: meta(
-        "SELECT data->'dag'->'tasks'->0->>'_task_display_property_value' FROM serialized_dag "
-        f"WHERE dag_id='{dag}'" + condition))
+
+    def label():
+        value = meta("SELECT data->'dag'->'tasks'->0->>'_task_display_property_value' "
+                     f"FROM serialized_dag WHERE dag_id='{dag}'" + condition)
+        return value if expected is None or value == expected else None
+
+    return wait("parsed " + dag, label)
 
 
 def fingerprint():
@@ -225,6 +229,65 @@ def isolation():
     write(CRM, original)
     version(crm)
     wait("CRM restored", lambda: meta("SELECT count(*) FROM import_error") == "0")
+
+
+def shared_server():
+    """Экспортирует в Oracle и читает результат через ту же foreign table в другую цель."""
+    outbound = "crm__export_results"
+    inbound = "crm__import_results"
+    previous = version(outbound)
+    assert not record(inbound)
+    pg("""
+        BEGIN;
+        SET LOCAL ROLE etl_owner;
+        UPDATE etl.oracle_policy SET read_servers = array_append(read_servers, 'crm_write')
+            WHERE NOT ('crm_write' = ANY(read_servers));
+        SET LOCAL ROLE app_owner;
+        CREATE TABLE crm.results_copy (LIKE crm.results INCLUDING ALL);
+        GRANT SELECT, INSERT, UPDATE ON crm.results_copy TO etl_owner;
+        UPDATE crm.results SET label='shared' WHERE id=31;
+        COMMIT;
+    """)
+    # USER MAPPING crm_write уже даёт SELECT на RESULTS для проверки upsert.
+    # Допуск к импорту должен поступить из отдельной записи политики.
+    path = DAGS / "ora_pg_etl/policy.json"
+    policy = json.loads(path.read_text(encoding="utf-8"))
+    for rule in policy:
+        if rule["project"] == "crm" and rule["postgres"] == "dwh":
+            result, = (b for b in rule["writes"] if b["relation"] == "oracle_crm.results")
+            rule["reads"].append(result)
+    write(path, json.dumps(policy, indent=2))
+    rows = yaml.safe_load(CRM.read_text(encoding="utf-8"))
+    rows.append(dict(id=inbound, postgres="dwh", direction="oracle2pg",
+                     source="oracle_crm.results", target="crm.results_copy", profile="State-full",
+                     key_cols=["id"], schedule="0 8 * * *", timezone="UTC", enabled=True))
+    write(CRM, rows)
+    version(outbound, previous=previous)
+    version(inbound)
+    # После sync в serialized_dag ещё возможна метка предыдущего поколения или pending.
+    labels = probe("crm_labels")
+    for name in ("crm_load_export_results", "crm_load_import_results"):
+        parsed(name, expected=labels[name])
+        assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{name}'") == "t"
+        pause(name, False)
+        try:
+            trigger(name)
+        finally:
+            pause(name)
+    assert pg("""
+        SET ROLE etl_owner;
+        SELECT source = b.target AND b.server_name = 'crm_write'
+        FROM etl.table_config c JOIN etl.oracle_bindings b ON b.id='crm__export_results'
+        WHERE c.id='crm__import_results';
+        SELECT count(*) FROM crm.results WHERE id=31 AND label='shared';
+        SELECT count(*) FROM (
+            (TABLE crm.results EXCEPT ALL TABLE oracle_crm.results)
+            UNION ALL (TABLE oracle_crm.results EXCEPT ALL TABLE crm.results)
+            UNION ALL (TABLE crm.results EXCEPT ALL TABLE crm.results_copy)
+            UNION ALL (TABLE crm.results_copy EXCEPT ALL TABLE crm.results)
+        ) diff;
+    """) == "t\n1\n0"
+    log("shared server verified", records=payload())
 
 
 def admin_suite():
@@ -387,7 +450,8 @@ def main():
     """Запускает проверки в отдельной копии, оставляя исходные YAML в Git неизменными."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xe", action="store_true")
-    parser.add_argument("--suite", choices=("all", "flows", "admin", "reconcile", "isolation", "bench"), default="all")
+    parser.add_argument("--suite", choices=("all", "flows", "admin", "reconcile", "isolation", "shared", "bench"),
+                        default="all")
     args = parser.parse_args()
     if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
         raise SystemExit("Только в отдельной временной копии по инструкции tests/README.md")
@@ -396,7 +460,7 @@ def main():
     log("start", container=started)
     version("crm__clients")
     for name, function in (("flows", flow_suite), ("admin", admin_suite), ("reconcile", reconcile_scope),
-                           ("isolation", isolation), ("bench", benchmark)):
+                           ("isolation", isolation), ("shared", shared_server), ("bench", benchmark)):
         if args.suite in ("all", name):
             function()
             assert fingerprint() == started

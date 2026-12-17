@@ -48,9 +48,12 @@ CREATE TABLE IF NOT EXISTS etl.oracle_policy (
   project_mode boolean NOT NULL, -- Служебное поле прежних установок. На проверку маршрутов не влияет.
   read_servers text[] NOT NULL,
   write_servers text[] NOT NULL,
-  filter_schemas text[] NOT NULL,
-  CONSTRAINT distinct_fdw_servers CHECK (NOT read_servers && write_servers)
+  filter_schemas text[] NOT NULL
 );
+
+-- В прежних установках один сервер нельзя было разрешить в обоих направлениях.
+-- Списки остаются независимыми, разрешения действующих потоков не расширяем.
+ALTER TABLE etl.oracle_policy DROP CONSTRAINT IF EXISTS distinct_fdw_servers;
 
 -- Привязка принадлежит конкретному потоку. OID таблицы не меняется при
 -- ALTER FOREIGN TABLE ... OPTIONS, поэтому отдельно сохраняем назначение.

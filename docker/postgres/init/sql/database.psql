@@ -10,10 +10,12 @@ FROM pg_database WHERE datname = current_database() AND datname = :'db'
   \getenv fixture_read READ_SERVER
   \getenv fixture_write WRITE_SERVER
   \getenv fixture_filter FILTER_SCHEMA
-  -- Отдельная пара серверов нужна для SQL-сценариев с меняющимися данными.
-  SELECT :'fixture_read'::name = :'fixture_write'::name AS same_server \gset
-  \if :same_server
-    DO $$ BEGIN RAISE EXCEPTION 'READ_SERVER и WRITE_SERVER должны различаться'; END $$;
+  -- Фикстуры не должны переиспользовать mappings проектов даже в другом направлении.
+  SELECT :'fixture_read' = :'fixture_write' AS same_server,
+         ARRAY[:'fixture_read', :'fixture_write'] &&
+             ARRAY['crm_read','crm_write','billing_read','billing_write'] AS project_server \gset
+  \if :project_server
+    DO $$ BEGIN RAISE EXCEPTION 'READ_SERVER и WRITE_SERVER зарезервированы для тестовых объектов вне CRM и Billing'; END $$;
   \endif
   SELECT json_build_array('crm_read','billing_read',:'fixture_read') AS read_servers,
          json_build_array('crm_write','billing_write',:'fixture_write') AS write_servers,
