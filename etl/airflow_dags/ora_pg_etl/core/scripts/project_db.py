@@ -53,6 +53,8 @@ def _authorize_all(flows, policy, selected):
         if not any(t.id in selected for t in tables):
             continue
         verify_retention(grants[t.id] for t in tables)
+        if len(tables) > 1 and any(t.checks_keys for t in tables):
+            raise PolicyError("Для сверки удалений требуется отдельная цель")
         if len(tables) > 1 and any(t.profile == "History-generation" for t in tables):
             raise PolicyError("Для History-generation требуется отдельная цель")
         if (any(t.retention_col is not None for t in tables)

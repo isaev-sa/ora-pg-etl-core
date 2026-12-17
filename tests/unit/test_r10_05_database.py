@@ -28,6 +28,20 @@ class TestGroups(unittest.TestCase):
     def setUp(self):
         self.connect = Mock(side_effect=RuntimeError("hidden-credentials"))
 
+    def test_denied_view_dependency_before_key_plan(self):
+        from etl.airflow_dags.ora_pg_etl.core.scripts import config_db
+
+        table = replace(CRM.table, delete_check_mode="by_key_period",
+                        delete_check_col="updated_at", delete_check_interval="2 months")
+        grant = grant_for(POLICY, CRM)
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (dict(source=1, target=2, direction="oracle2pg"), True)
+        cursor.fetchall.return_value = [(3, "unknown", "orders", "other", "OTHER", "ORDERS")]
+        relations = [(1, config_db.sql.Identifier(*grant.source)), (2, config_db.sql.Identifier(*grant.target))]
+        with patch.object(config_db, "_relation", side_effect=relations), self.assertRaises(PolicyError):
+            config_db._project(cursor, table, [table.id], grant)
+        self.assertFalse(any("etl.load_columns" in call.args[0] for call in cursor.execute.call_args_list))
+
     def test_no_implicit_connection_or_unapproved_registration(self):
         from etl.airflow_dags.ora_pg_etl.core.scripts.check_db import check_registered
 
@@ -126,6 +140,7 @@ class TestGroups(unittest.TestCase):
                        if r.project == "billing" else r for r in POLICY)
         for changes in (dict(retention_col="updated_at", retention_interval="3 days"),
                         dict(profile="History-generation", write_mode="generation"),
+                        dict(delete_check_mode="by_key_full"),
                         dict(profile="State-replace", write_mode="replace")):
             other = replace(BILLING, table=replace(BILLING.table, enabled=False, target='CRM."clients"', **changes))
             result, = run_groups("apply", (CRM, other), policy, self.connect, project="crm")

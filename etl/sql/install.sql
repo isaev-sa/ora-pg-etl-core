@@ -28,7 +28,7 @@ BEGIN
     RAISE NOTICE 'Установка ETL в БД %, владелец %, исполнитель %',
         current_database(), v_etl_owner, v_etl_runner;
 
--- 01_schema.sql SHA-256 429a1f7a3c15df2e81440d38be8c9fce31fb98cdc545c75e86e97d2c6472752d
+-- 01_schema.sql SHA-256 dd5459f08795fb3ca1eade3f35b2c1f077c0527931513d318589ad7a1581c11f
     RAISE NOTICE '01_schema.sql';
 
 -- Блокировка охватывает и первую установку, когда таблиц для LOCK ещё нет.
@@ -162,13 +162,24 @@ BEGIN
 END;
 $migration$;
 
+CREATE FUNCTION pg_temp.etl_migration_002() RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $migration$
+-- Период сверки исчезнувших ключей State-профилей
+BEGIN
+    ALTER TABLE etl.table_config
+        ADD COLUMN IF NOT EXISTS delete_check_col text DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS delete_check_interval interval DEFAULT NULL,
+        ADD COLUMN IF NOT EXISTS delete_check_period_mode text NOT NULL DEFAULT 'rolling';
+END;
+$migration$;
+
 -- Нормализуем вывод pg_get_expr и pg_get_constraintdef только на время
 -- проверки. Настройки клиента восстанавливаются при выходе из процедуры.
 CREATE PROCEDURE pg_temp.etl_migrate(p_runner text) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.2.0';
-    v_target_revision constant integer := 1;
+    v_target_release constant text := '0.3.0';
+    v_target_revision constant integer := 2;
     v_release text;
     v_revision integer := 0;
     v_step integer;
@@ -288,7 +299,8 @@ BEGIN
          'safety_lag interval DEFAULT ' || quote_literal(interval '5 minutes') || '::interval, ' ||
          'load_cols text[], row_hash boolean NOT NULL DEFAULT false, retention_col text, retention_interval interval, ' ||
          'retention_batch integer DEFAULT 10000, enabled boolean NOT NULL DEFAULT true, ' ||
-         'retention_mode text NOT NULL DEFAULT ''rolling''::text', 'id'),
+         'retention_mode text NOT NULL DEFAULT ''rolling''::text, delete_check_col text, ' ||
+         'delete_check_interval interval, delete_check_period_mode text NOT NULL DEFAULT ''rolling''::text', 'id'),
         ('oracle_policy', 'singleton boolean NOT NULL DEFAULT true, project_mode boolean NOT NULL, ' ||
          'read_servers text[] NOT NULL, write_servers text[] NOT NULL, filter_schemas text[] NOT NULL', 'singleton'),
         ('oracle_bindings', 'id text NOT NULL, target oid NOT NULL, server_name text NOT NULL, ' ||
@@ -364,7 +376,7 @@ DROP PROCEDURE pg_temp.etl_migrate(text);
 
 PERFORM pg_catalog.set_config('role', v_original_role, true);
 
--- 02_load_oracle2pg.sql SHA-256 6121bde13867f49906ce64fdcf6f7bd051986b58382f2cd36f50aa233f57f914
+-- 02_load_oracle2pg.sql SHA-256 5a55220f5f9fc06d0d013fe72197e64ab1c6e9d7fb44f7a8f103dacb95edca83
     RAISE NOTICE '02_load_oracle2pg.sql';
 
 EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
@@ -479,6 +491,21 @@ BEGIN
     END IF;
     IF EXISTS (SELECT FROM pg_inherits WHERE inhparent = p_config.target) THEN
         RAISE EXCEPTION 'Поток %: приёмник с наследованием не поддерживается', p_config.id;
+    END IF;
+    -- Иначе чужие ключи выглядели бы как удаления в текущем потоке.
+    -- Для Oracle учитываем и подтверждённые привязки других foreign table.
+    IF EXISTS (
+        SELECT FROM etl.table_config c
+         WHERE c.id <> p_config.id AND c.id <> ALL(p_replaced)
+           AND (c.delete_check_mode IN ('by_key_full', 'by_key_period')
+                OR p_config.delete_check_mode IN ('by_key_full', 'by_key_period'))
+           AND (c.target = p_config.target OR (p_config.direction = 'pg2oracle' AND EXISTS (
+               SELECT FROM etl.oracle_routes r
+               JOIN etl.oracle_bindings b USING (server_name, remote_schema, remote_table)
+               WHERE r.oid = p_config.target AND b.id = c.id AND b.target = c.target)))
+    ) THEN
+        RAISE EXCEPTION 'Поток %: сверка удалений требует отдельного приёмника %',
+            p_config.id, p_config.target;
     END IF;
     -- Номера поколений локальны для потока. Даже отключённый поток
     -- резервирует свой приёмник, иначе max(load_id) смешает разные истории.
@@ -596,6 +623,120 @@ BEGIN
 END;
 $$;
 
+-- До допуска проверяем все части ключа на параметризованном плане.
+-- При загрузке проверяем отдельно каждую порцию фактических литералов.
+CREATE OR REPLACE FUNCTION etl.check_oracle_key_plan(p_query text, p_parameters int)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_plan jsonb;
+    v_remote text;
+BEGIN
+    EXECUTE format('EXPLAIN (%sFORMAT JSON) %s',
+                   CASE WHEN p_parameters IS NULL THEN '' ELSE 'GENERIC_PLAN, ' END, p_query)
+        INTO v_plan;
+    v_plan := v_plan->0->'Plan';
+    v_remote := coalesce(v_plan->>'Oracle query', '');
+    IF v_plan->>'Node Type' IS DISTINCT FROM 'Foreign Scan' OR v_plan ? 'Filter'
+       OR v_remote NOT LIKE '% WHERE %'
+       OR (p_parameters IS NOT NULL AND regexp_count(v_remote, ':p[0-9]+') < p_parameters) THEN
+        RAISE EXCEPTION 'Не подтверждена передача условий сверки ключей в Oracle';
+    END IF;
+END;
+$$;
+
+EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.check_oracle_key_plan(text,int) FROM PUBLIC, %I', v_etl_runner);
+
+-- Проверяется при регистрации и повторно под блокировками перед чтением.
+-- Отсутствие прав или неприменимый период не должны означать полную сверку.
+CREATE OR REPLACE FUNCTION etl.validate_delete_check(p_config etl.table_config)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_query text;
+BEGIN
+    IF p_config.delete_check_mode = 'by_key_period' THEN
+        IF p_config.delete_check_period_mode NOT IN ('rolling', 'calendar_month')
+           OR NOT EXISTS (
+               SELECT FROM etl.projected_attributes(p_config) a
+               JOIN pg_attribute t ON t.attrelid = p_config.target AND t.attnum = a.attnum
+               WHERE a.attname = p_config.delete_check_col
+                 AND t.atttypid IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)
+           ) THEN
+            RAISE EXCEPTION 'Поток %: неверный режим периода или колонка delete_check_col', p_config.id;
+        END IF;
+        BEGIN
+            PERFORM etl.retention_bound(p_config.delete_check_period_mode, p_config.delete_check_interval,
+                                        statement_timestamp());
+        EXCEPTION WHEN raise_exception THEN
+            RAISE EXCEPTION 'Поток %: требуется положительный delete_check_interval для %',
+                p_config.id, p_config.delete_check_period_mode USING ERRCODE = SQLSTATE;
+        END;
+    ELSIF p_config.delete_check_col IS NOT NULL OR p_config.delete_check_interval IS NOT NULL
+          OR p_config.delete_check_period_mode <> 'rolling' THEN
+        RAISE EXCEPTION 'Поток %: период сверки допустим только для by_key_period', p_config.id;
+    END IF;
+    IF p_config.delete_check_mode NOT IN ('by_key_full', 'by_key_period') THEN
+        RETURN;
+    END IF;
+    IF p_config.profile NOT IN ('State-full', 'State-incremental') OR p_config.write_mode <> 'upsert'
+       OR NOT has_table_privilege(p_config.target, 'DELETE')
+       OR row_security_active(p_config.target) OR row_security_active(p_config.source) THEN
+        RAISE EXCEPTION 'Поток %: сверка требует State-upsert и DELETE без RLS', p_config.id;
+    END IF;
+    -- EXCEPT приводит ключи к общему типу. При переходе от точного числа
+    -- к real или float8 разные ключи могут совпасть. В обратном запросе к
+    -- Oracle округлённый литерал уже не найдёт исходное значение NUMBER.
+    IF EXISTS (
+        SELECT FROM pg_attribute s JOIN pg_attribute t ON t.attname = s.attname
+        WHERE s.attrelid = p_config.source AND t.attrelid = p_config.target
+          AND s.attname::text = ANY(p_config.key_cols)
+          AND (pg_basetype(s.atttypid) IN ('real'::regtype, 'double precision'::regtype)
+               OR pg_basetype(t.atttypid) IN ('real'::regtype, 'double precision'::regtype))
+          AND (pg_basetype(s.atttypid) <> pg_basetype(t.atttypid)
+               OR (p_config.direction = 'oracle2pg' AND p_config.load_mode = 'incremental'
+                   AND p_config.delete_check_mode = 'by_key_period'))
+    ) THEN
+        RAISE EXCEPTION 'Поток %: сверка не допускает потери точности ключа real или double precision', p_config.id;
+    END IF;
+    -- Триггер или каскад может удалить строки вне выбранного периода.
+    IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = p_config.target AND NOT tgisinternal
+               AND tgenabled <> 'D' AND tgtype & 8 <> 0)
+       OR EXISTS (SELECT FROM pg_rewrite WHERE ev_class = p_config.target AND ev_enabled <> 'D'
+                  AND ev_type = '4')
+       OR EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND confrelid = p_config.target
+                  AND confdeltype IN ('c', 'n', 'd')) THEN
+        RAISE EXCEPTION 'Поток %: триггер, правило или каскад DELETE на приёмнике', p_config.id;
+    END IF;
+    -- Дельта и проверки ключей должны видеть один снимок Oracle. При
+    -- записи в Oracle он также нужен между отбором ключей и DELETE.
+    IF EXISTS (
+        SELECT FROM pg_foreign_table f
+        JOIN pg_foreign_server s ON s.oid = f.ftserver
+        CROSS JOIN LATERAL pg_options_to_table(s.srvoptions) o
+        WHERE (f.ftrelid = p_config.target OR (p_config.load_mode = 'incremental' AND
+               (f.ftrelid = p_config.source OR f.ftrelid IN (
+                   SELECT d.refobjid FROM pg_rewrite r JOIN pg_depend d
+                     ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                    AND d.refclassid = 'pg_class'::regclass
+                   WHERE r.ev_class = p_config.source AND r.rulename = '_RETURN'))))
+          AND o.option_name = 'isolation_level'
+          AND lower(o.option_value COLLATE "C") <> 'serializable'
+          AND (f.ftrelid = p_config.target OR lower(o.option_value COLLATE "C") <> 'read_only')
+    ) THEN
+        RAISE EXCEPTION 'Поток %: для сверки требуется единый снимок oracle_fdw', p_config.id;
+    END IF;
+    IF p_config.direction = 'oracle2pg' AND p_config.load_mode = 'incremental'
+       AND p_config.delete_check_mode = 'by_key_period' THEN
+        SELECT format('SELECT %s FROM %s WHERE %s',
+                      string_agg(format('%I', k), ', ' ORDER BY n), p_config.source,
+                      string_agg(format('%I = $%s', k, n), ' AND ' ORDER BY n))
+        INTO v_query FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
+        PERFORM etl.check_oracle_key_plan(v_query, cardinality(p_config.key_cols));
+    END IF;
+END;
+$$;
+
+EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.validate_delete_check(etl.table_config) FROM PUBLIC, %I', v_etl_runner);
+
 -- Переносимые поля в порядке load_cols, по умолчанию в порядке приёмника.
 -- В динамический SQL попадают только имена из каталога, каждое экранировано отдельно.
 CREATE OR REPLACE FUNCTION etl.load_columns(p_config etl.table_config)
@@ -679,6 +820,7 @@ BEGIN
             END IF;
         END IF;
     END IF;
+    PERFORM etl.validate_delete_check(p_config);
     RETURN v_columns;
 END;
 $$;
@@ -707,8 +849,162 @@ EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.load_columns(etl.table_config),
     etl.projected_attributes(etl.table_config), etl.delta_predicate(etl.table_config,timestamp)
     FROM PUBLIC, %I', v_etl_runner);
 
--- После begin_load читаем источник один раз. Проекция снимка может быть
--- шире записи приёмника для хэша истории или технической метки дельты.
+-- Границы относятся к одной попытке, включая ожидание блокировки.
+-- Приводим параметры к типу колонки, сохраняя возможность поиска по индексу.
+CREATE OR REPLACE PROCEDURE etl.stage_delete_candidates(
+    p_config etl.table_config, p_run_id bigint, p_started timestamptz
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_candidates text := format('etl_candidates_%s', p_run_id);
+    v_keys text;
+    v_filter text := '';
+    v_bound timestamptz;
+    v_zone text;
+    v_type oid;
+BEGIN
+    SELECT string_agg(format('%I', k), ', ' ORDER BY n) INTO v_keys
+    FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
+    IF p_config.delete_check_mode = 'by_key_period' THEN
+        v_bound := etl.retention_bound(p_config.delete_check_period_mode, p_config.delete_check_interval, p_started);
+        v_zone := CASE WHEN p_config.delete_check_period_mode = 'rolling' THEN 'UTC' ELSE 'Europe/Moscow' END;
+        SELECT atttypid INTO STRICT v_type FROM pg_attribute WHERE attrelid = p_config.target
+          AND attnum > 0 AND NOT attisdropped AND attname::text = p_config.delete_check_col;
+        v_filter := format(' WHERE %I BETWEEN ', p_config.delete_check_col) ||
+            CASE v_type WHEN 'timestamptz'::regtype THEN '$1 AND $2'
+                WHEN 'date'::regtype THEN '($1 AT TIME ZONE $3)::date AND ($2 AT TIME ZONE $3)::date'
+                ELSE '($1 AT TIME ZONE $3) AND ($2 AT TIME ZONE $3)' END;
+    END IF;
+    EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM ONLY %s%s',
+                   v_candidates, v_keys, p_config.target, v_filter) USING v_bound, p_started, v_zone;
+    -- Неоднозначный или неполный ключ нельзя считать исчезнувшим.
+    EXECUTE format('ALTER TABLE pg_temp.%I ADD PRIMARY KEY (%s)', v_candidates, v_keys);
+END;
+$$;
+
+-- Соединение с локальной таблицей не гарантирует передачу ключей в Oracle.
+-- Выводим даты в ISO только при сборке литералов. Иначе повторный разбор
+-- может поменять местами день и месяц, а чтение view зависит от DateStyle.
+CREATE OR REPLACE FUNCTION etl.oracle_key_batches(
+    p_keys text, p_candidates text, p_delta text, p_key_cols text[]
+) RETURNS SETOF text LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+SET DateStyle = 'ISO, YMD' SET extra_float_digits = 1 AS $$
+DECLARE
+    v_terms text;
+BEGIN
+    SELECT string_agg(format('format(''%%I = %%L'', %L, c.%I)', k, k),
+                      ' || '' AND '' || ' ORDER BY n)
+      INTO v_terms FROM unnest(p_key_cols) WITH ORDINALITY AS keys(k,n);
+    RETURN QUERY EXECUTE format('
+        SELECT string_agg(''('' || predicate || '')'', '' OR '')
+        FROM (
+            SELECT %s AS predicate, (row_number() OVER () - 1) / 500 AS batch
+            FROM (TABLE pg_temp.%I EXCEPT SELECT %s FROM pg_temp.%I) c
+        ) q GROUP BY batch', v_terms, p_candidates, p_keys, p_delta);
+END;
+$$;
+
+EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.oracle_key_batches(text,text,text,text[]) FROM PUBLIC, %I', v_etl_runner);
+
+-- Отсутствие в дельте ничего не говорит об удалении. Для PostgreSQL
+-- объединяем оба чтения одним оператором, чтобы при READ COMMITTED они
+-- видели один снимок. Для Oracle его удерживает транзакция oracle_fdw.
+CREATE OR REPLACE PROCEDURE etl.stage_checked_delta(
+    p_config etl.table_config, p_run_id bigint, p_stage text, p_source text,
+    p_projection text, p_predicate text, OUT p_expected bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_present text := format('etl_present_%s', p_run_id);
+    v_candidates text := format('etl_candidates_%s', p_run_id);
+    v_keys text;
+    v_delta text := format('SELECT %s FROM %s%s', p_projection, p_source, p_predicate);
+    v_lookup text;
+    v_condition text;
+BEGIN
+    SELECT string_agg(format('%I', k), ', ' ORDER BY n) INTO v_keys
+    FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
+    IF p_config.direction = 'pg2oracle' THEN
+        EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS %s WITH NO DATA', p_stage, v_delta);
+        EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM pg_temp.%I WITH NO DATA',
+                       v_present, v_keys, p_stage);
+        v_lookup := format('SELECT %s FROM %s', v_keys, p_source);
+        IF p_config.delete_check_mode = 'by_key_period' THEN
+            v_lookup := format('SELECT %1$s FROM %2$s AS src JOIN
+                (SELECT %1$s FROM pg_temp.%3$I EXCEPT SELECT %1$s FROM delta) c USING (%1$s)',
+                v_keys, p_source, v_candidates);
+        END IF;
+        EXECUTE format('WITH delta AS (INSERT INTO pg_temp.%I %s RETURNING %s),
+                            found AS (INSERT INTO pg_temp.%I %s)
+                        SELECT count(*) FROM delta',
+                       p_stage, v_delta, v_keys, v_present, v_lookup) INTO p_expected;
+    ELSE
+        EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS %s', p_stage, v_delta);
+        GET DIAGNOSTICS p_expected = ROW_COUNT;
+        IF p_config.delete_check_mode = 'by_key_full' THEN
+            EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s',
+                           v_present, v_keys, p_source);
+        ELSE
+            EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM pg_temp.%I WITH NO DATA',
+                           v_present, v_keys, p_stage);
+            FOR v_condition IN SELECT * FROM etl.oracle_key_batches(v_keys, v_candidates, p_stage, p_config.key_cols)
+            LOOP
+                v_lookup := format('SELECT %s FROM %s WHERE %s', v_keys, p_source, v_condition);
+                PERFORM etl.check_oracle_key_plan(v_lookup, NULL);
+                EXECUTE format('INSERT INTO pg_temp.%I %s', v_present, v_lookup);
+            END LOOP;
+        END IF;
+    END IF;
+END;
+$$;
+
+-- Для полного профиля достаточно исходного снимка. В инкременте также
+-- исключаем ключи, найденные отдельной сверкой вне дельты.
+CREATE OR REPLACE PROCEDURE etl.delete_missing(
+    p_config etl.table_config, p_run_id bigint, p_target text, p_stage text, p_keys text, p_nulls text
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_candidates text := format('etl_candidates_%s', p_run_id);
+    v_present text := format('etl_present_%s', p_run_id);
+    v_missing text := format('etl_missing_%s', p_run_id);
+    v_extra text := '';
+    v_match text;
+    v_invalid boolean;
+    v_count bigint;
+    v_actual bigint;
+BEGIN
+    SELECT string_agg(format('c.%1$I = s.%1$I', k), ' AND ') INTO v_match
+    FROM unnest(p_config.key_cols) k;
+    IF p_config.load_mode = 'incremental' THEN
+        EXECUTE format('SELECT EXISTS (SELECT FROM pg_temp.%I WHERE %s)', v_present, p_nulls) INTO v_invalid;
+        IF v_invalid THEN
+            RAISE EXCEPTION 'Поток %: NULL в ключе при сверке удалений', p_config.id;
+        END IF;
+        v_extra := format(' AND NOT EXISTS (SELECT FROM pg_temp.%I s WHERE %s)', v_present, v_match);
+    END IF;
+    EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS
+                    SELECT c.* FROM pg_temp.%I c
+                    WHERE NOT EXISTS (SELECT FROM pg_temp.%I s WHERE %s)%s',
+                   v_missing, v_candidates, p_stage, v_match, v_extra);
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    IF v_count > 0 THEN
+        EXECUTE format('DELETE FROM ONLY %s WHERE (%s) IN (TABLE pg_temp.%I)',
+                       p_target, p_keys, v_missing);
+        GET DIAGNOSTICS v_actual = ROW_COUNT;
+        IF v_count <> v_actual THEN
+            RAISE EXCEPTION 'Поток %: ожидалось исчезнувших строк %, удалено %', p_config.id, v_count, v_actual;
+        END IF;
+    END IF;
+END;
+$$;
+
+EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.stage_delete_candidates(etl.table_config,bigint,timestamptz),
+    etl.stage_checked_delta(etl.table_config,bigint,text,text,text,text),
+    etl.delete_missing(etl.table_config,bigint,text,text,text,text) FROM PUBLIC, %I', v_etl_runner);
+
+-- Проекция снимка может быть шире записи приёмника для хэша истории
+-- или технической метки дельты. Сверка не меняет границу и состав дельты.
 CREATE OR REPLACE PROCEDURE etl.stage_source(
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_stage text, OUT p_target text, OUT p_expected bigint, OUT p_candidate timestamp
@@ -718,6 +1014,8 @@ DECLARE
     v_source text;
     v_projection text := p_columns;
     v_predicate text := '';
+    v_checked boolean := p_config.delete_check_mode IN ('by_key_full', 'by_key_period');
+    v_started timestamptz;
 BEGIN
     p_stage := format('etl_snapshot_%s', p_run_id);
     SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT v_source
@@ -740,10 +1038,25 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Поток %: изменился источник oracle_fdw', p_config.id;
     END IF;
-    -- При совпадении имени с объектом вызывающей роли CREATE должен завершиться ошибкой.
-    EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s%s',
-                   p_stage, v_projection, v_source, v_predicate);
-    GET DIAGNOSTICS p_expected = ROW_COUNT;
+    -- Окно отсчитываем от начала попытки, даже если ожидание блокировки
+    -- или чтение большого снимка перешло на следующий день.
+    IF p_config.delete_check_mode = 'by_key_period' THEN
+        SELECT started_at INTO STRICT v_started FROM etl.run_log WHERE run_id = p_run_id;
+    END IF;
+    -- Для единого чтения дельты и поиска по ключам нужны готовые кандидаты.
+    -- При полном чтении можно отложить их выбор до успешного получения снимка.
+    IF p_config.load_mode = 'incremental' AND v_checked THEN
+        CALL etl.stage_delete_candidates(p_config, p_run_id, v_started);
+        CALL etl.stage_checked_delta(p_config, p_run_id, p_stage, v_source, v_projection, v_predicate, p_expected);
+    ELSE
+        -- При совпадении имени с объектом вызывающей роли CREATE должен завершиться ошибкой.
+        EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s%s',
+                       p_stage, v_projection, v_source, v_predicate);
+        GET DIAGNOSTICS p_expected = ROW_COUNT;
+        IF v_checked THEN
+            CALL etl.stage_delete_candidates(p_config, p_run_id, v_started);
+        END IF;
+    END IF;
     -- ACCESS SHARE допускает присоединение потомка между сверкой и чтением.
     -- Отбрасываем такой снимок до DML, в том числе при чтении через view.
     PERFORM etl.validate_relations(p_config);
@@ -921,6 +1234,12 @@ BEGIN
         RAISE EXCEPTION 'Поток %: %, ключ %', p_config.id,
             CASE WHEN p_config.load_mode = 'full' THEN 'повтор ключа полного снимка'
                  ELSE 'разные данные на максимальной метке дельты' END, v_bad_key;
+    END IF;
+
+    -- Удаляем до INSERT, чтобы освободить уникальные значения исчезнувших
+    -- строк. Это нужно и при пустом наборе вставок и обновлений.
+    IF p_config.delete_check_mode IN ('by_key_full', 'by_key_period') THEN
+        CALL etl.delete_missing(p_config, p_run_id, p_target, v_stage, p_keys, v_nulls);
     END IF;
 
     -- Состав проекции уже проверен. Берём имена из снимка, чтобы не разбирать
@@ -1262,6 +1581,7 @@ DECLARE
     v_columns text;
     v_run_id bigint;
     v_result etl.load_result;
+    v_remaining boolean;
 BEGIN
     -- Только в READ COMMITTED оператор после ожидания получит свежий снимок.
     IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -1277,6 +1597,11 @@ BEGIN
     SELECT * INTO v_config FROM etl.table_config WHERE id = p_id;
     IF NOT FOUND OR NOT v_config.enabled THEN
         RAISE EXCEPTION 'Поток % не найден или отключён', p_id;
+    END IF;
+    IF (p_delete_check IN ('by_key_full', 'by_key_period')
+        OR v_config.delete_check_mode IN ('by_key_full', 'by_key_period'))
+       AND p_delete_check IS NOT NULL AND p_delete_check <> v_config.delete_check_mode THEN
+        RAISE EXCEPTION 'Поток %: измените режим сверки при регистрации', p_id;
     END IF;
     v_config.direction := coalesce(p_direction, v_config.direction);
     v_config.load_mode := coalesce(p_load_mode, v_config.load_mode);
@@ -1295,8 +1620,22 @@ BEGIN
         WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
              AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
                  IN (('State-full', 'full', 'upsert', 'none'),
-                     ('State-incremental', 'incremental', 'upsert', 'none')) THEN
+                     ('State-incremental', 'incremental', 'upsert', 'none'),
+                     ('State-full', 'full', 'upsert', 'by_key_full'),
+                     ('State-incremental', 'incremental', 'upsert', 'by_key_full'),
+                     ('State-full', 'full', 'upsert', 'by_key_period'),
+                     ('State-incremental', 'incremental', 'upsert', 'by_key_period')) THEN
             CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
+            IF v_config.delete_check_mode <> 'none' THEN
+                -- Исключаем смену режима и появление соседа после ожидания
+                -- общей цели, включая прямые записи в конфигурацию.
+                LOCK TABLE etl.table_config IN SHARE MODE;
+                IF NOT EXISTS (SELECT FROM etl.table_config c
+                               WHERE c.id = p_id AND to_jsonb(c) = to_jsonb(v_config)) THEN
+                    RAISE EXCEPTION 'Поток %: конфигурация сверки изменилась', p_id;
+                END IF;
+                PERFORM etl.validate_relations(v_config);
+            END IF;
             IF v_config.direction = 'oracle2pg' THEN
                 CALL etl.upsert_pg(v_config, v_columns, v_run_id, v_state,
                                    v_result.inserted, v_result.updated, v_result.watermark_candidate);
@@ -1305,6 +1644,21 @@ BEGIN
                                        v_result.inserted, v_result.updated, v_result.watermark_candidate);
             END IF;
             v_result.deleted := 0;
+            IF v_config.delete_check_mode <> 'none' THEN
+                -- Число уже сверено с ROW_COUNT операции DELETE. Убеждаемся,
+                -- что триггеры последующей записи не вернули прежние ключи.
+                EXECUTE format('SELECT count(*) FROM pg_temp.%I', format('etl_missing_%s', v_run_id))
+                    INTO v_result.deleted;
+                IF v_result.deleted > 0 THEN
+                    EXECUTE format('SELECT EXISTS (SELECT FROM ONLY %s JOIN pg_temp.%I USING (%s))',
+                                   v_config.target, format('etl_missing_%s', v_run_id),
+                                   (SELECT string_agg(format('%I', k), ', ') FROM unnest(v_config.key_cols) k))
+                        INTO v_remaining;
+                    IF v_remaining THEN
+                        RAISE EXCEPTION 'Поток %: исчезнувшие ключи остались в приёмнике', p_id;
+                    END IF;
+                END IF;
+            END IF;
             v_result.new_versions := 0;
         WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
              AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
@@ -1551,7 +1905,7 @@ EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.upsert_oracle(etl.table_config,t
 
 PERFORM pg_catalog.set_config('role', v_original_role, true);
 
--- 04_retention.sql SHA-256 9eca3cba376b93688af1be1d3d3ff1b24ee3a9491a49e014034349e36cace369
+-- 04_retention.sql SHA-256 8105e7293bdb1e5bb861a369d9d361d4a04869d4fa853cc75c914504618d3749
     RAISE NOTICE '04_retention.sql';
 
 EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
@@ -1560,7 +1914,8 @@ EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
 CREATE OR REPLACE FUNCTION etl.retention_profile(p_config etl.table_config)
 RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT p_config.direction = 'oracle2pg'
-       AND p_config.write_mode = 'upsert' AND p_config.delete_check_mode = 'none'
+       AND p_config.write_mode = 'upsert'
+       AND p_config.delete_check_mode IN ('none', 'by_key_full', 'by_key_period')
        AND (p_config.profile, p_config.load_mode) IN
            (('State-incremental', 'incremental'), ('State-full', 'full'))
 $$;

@@ -129,8 +129,8 @@ expect_rejection 'JSON-массив' install_etl "${shared[@]}" -v 'filter_schem
 [[ $(query -c "SELECT to_regclass('etl.core_version') IS NULL AND to_regclass('etl.schema_migrations') IS NULL") == t ]]
 flows_before=$(snapshot_flows)
 install_etl "${shared[@]}"
-[[ $(query -c 'SELECT release_version,schema_revision FROM etl.core_version') == '0.2.0|1' ]]
-[[ $(query -c 'SELECT revision,release_version,length(checksum) FROM etl.schema_migrations') == '1|0.2.0|64' ]]
+[[ $(query -c 'SELECT release_version,schema_revision FROM etl.core_version') == '0.3.0|2' ]]
+[[ $(query -c 'SELECT revision,release_version,length(checksum) FROM etl.schema_migrations ORDER BY revision') == $'1|0.3.0|64\n2|0.3.0|64' ]]
 [[ $(query -c "$legacy") == 0 && $(query -c "$visible") == '1|1' ]]
 [[ $(snapshot_flows) == "$flows_before" ]]
 both="SET ROLE etl_owner; SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid='crm.dst'::regclass),

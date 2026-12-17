@@ -17,13 +17,13 @@ def _execute_load(*, project, flow_id, config_dir, ti):
         if ti.dag_id != flow.dag_id or ti.task_id != "load":
             raise runtime.ConfigError("Задача не соответствует проверенному потоку")
 
-        # ФТ-28 не меняет профиль. Для каждого профиля в §5 есть только
-        # одна пара режимов, уже проверенная при чтении YAML.
+        # Область физического удаления согласуется при регистрации.
+        # Ручной запуск не может её изменить.
         table = flow.table
         for key, mode in (("load_mode", table.load_mode), ("delete_check", table.delete_check_mode)):
             if run.conf.get(key) not in (None, mode):
                 raise runtime.ConfigError(f"dag_run.conf.{key} не соответствует профилю")
-        if route.grant.direction == "pg2oracle" and table.delete_check_mode != "none":
+        if route.grant.direction == "pg2oracle" and table.profile in ("History-diff", "History-generation"):
             raise runtime.ConfigError("Профиль не поддерживает загрузку в Oracle")
 
         def connect():

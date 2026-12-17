@@ -138,7 +138,9 @@ CATALOG = f"""
            oid, relname, relnamespace, relkind, relowner, relacl
     FROM pg_class WHERE relnamespace IN (SELECT oid FROM pg_namespace
         WHERE nspname !~ '^pg_' AND nspname <> 'information_schema');
-    SELECT CASE WHEN attrelid IN ({VERSION_OBJECTS}) THEN 'version_column' ELSE 'column' END,
+    SELECT CASE WHEN attrelid IN ({VERSION_OBJECTS}) THEN 'version_column'
+                WHEN attrelid='etl.table_config'::regclass AND attname LIKE 'delete_check_%'
+                     AND attname<>'delete_check_mode' THEN 'check_column' ELSE 'column' END,
            attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity,
            attacl, attfdwoptions, pg_get_expr(adbin,adrelid)
     FROM pg_attribute LEFT JOIN pg_attrdef ON (adrelid,adnum)=(attrelid,attnum)
@@ -149,7 +151,10 @@ CATALOG = f"""
                 ELSE 'constraint' END,
            oid, conrelid, conname, pg_get_constraintdef(oid)
     FROM pg_constraint WHERE connamespace='etl'::regnamespace;
-    SELECT 'routine', oid, proname, prokind, proowner, proacl, prosecdef, proconfig,
+    SELECT CASE WHEN proname IN ('validate_delete_check', 'stage_delete_candidates', 'oracle_key_batches',
+                                 'check_oracle_key_plan',
+                                 'stage_checked_delta', 'delete_missing') THEN 'check_routine' ELSE 'routine' END,
+           oid, proname, prokind, proowner, proacl, prosecdef, proconfig,
            pg_get_function_arguments(oid), pg_get_function_result(oid)
     FROM pg_proc WHERE pronamespace='etl'::regnamespace;
     SELECT 'server', oid, srvname, srvowner, srvacl, srvoptions FROM pg_foreign_server;
@@ -159,7 +164,8 @@ CATALOG = f"""
     SELECT 'number', last_value, is_called FROM etl.run_log_run_id_seq;
     SELECT 'policy', xmin, * FROM etl.oracle_policy;
     SELECT 'binding', xmin, * FROM etl.oracle_bindings;
-    SELECT 'config', xmin, * FROM etl.table_config;
+    SELECT 'config', xmin, to_jsonb(c) - ARRAY['delete_check_col','delete_check_interval','delete_check_period_mode']
+    FROM etl.table_config c;
     SELECT 'state', xmin, * FROM etl.table_state;
     SELECT 'rows', xmin, * FROM etl.row_state;
     SELECT 'log', xmin, * FROM etl.run_log;
@@ -179,6 +185,8 @@ def _snapshot(stage, *, versioned=True):
             sql += """
                 SELECT 'version', xmin, * FROM etl.core_version;
                 SELECT 'migration', xmin, * FROM etl.schema_migrations;
+                SELECT 'check_config', id, delete_check_col, delete_check_interval, delete_check_period_mode
+                FROM etl.table_config;
             """
         for table in PROJECT_DATA[db]:
             role = "etl_owner" if table.startswith("oracle_") else "app_owner"
@@ -207,7 +215,7 @@ def _compare(before, after, *, expanded=False):
     # Полный init стенда добавляет тестовые объекты и третью пару серверов в dwh.
     # Новые строки разрешены лишь в соответствующих категориях.
     additions = {"oracle.object", "oracle.grant", *(f"dwh.{name}" for name in (
-        "schema", "relation", "column", "server", "mapping", "foreign", "binding", "config"
+        "schema", "relation", "column", "server", "mapping", "foreign", "binding", "config", "check_config"
     ))}
     differences = []
     for key in before.keys() | after.keys():
@@ -233,18 +241,20 @@ def _upgrade(before, setup):
         for file in FILES:
             args.extend(["-f", "/etl/" + file])
         execute("postgres", "psql", "-Xq", "-1", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", db, *args)
-    # Разрешаем только снятие старого ограничения и появление таблиц версий.
-    # Дальше сравниваем и новые объекты, включая xmin обеих записей.
+    # Учитываем новые таблицы версий, процедуры и поля, сохраняя проверку всех старых значений.
     upgraded = _snapshot("SQL")
     for db in DATABASES:
         old_check = before.pop(f"{db}.distinct_fdw_servers")
         assert len(old_check) == 1
         assert pg("""
             SELECT release_version, schema_revision FROM etl.core_version;
-            SELECT revision, release_version, length(checksum) FROM etl.schema_migrations;
-        """, database=db) == "0.2.0|1\n1|0.2.0|64"
+            SELECT revision, release_version, length(checksum) FROM etl.schema_migrations ORDER BY revision;
+            SELECT count(*) FROM etl.table_config WHERE delete_check_col IS NOT NULL
+                OR delete_check_interval IS NOT NULL OR delete_check_period_mode <> 'rolling';
+        """, database=db) == "0.3.0|2\n1|0.3.0|64\n2|0.3.0|64\n0"
         for name, count in (("version_relation", 4), ("version_column", 11), ("version_constraint", 7),
-                            ("version", 1), ("migration", 1)):
+                            ("version", 1), ("migration", 2), ("check_column", 3), ("check_routine", 6),
+                            ("check_config", len(before[f"{db}.config"]))):
             key = f"{db}.{name}"
             assert key not in before and len(upgraded[key]) == count, key
             before[key] = upgraded[key]

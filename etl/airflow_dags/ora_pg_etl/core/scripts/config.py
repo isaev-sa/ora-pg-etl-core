@@ -34,6 +34,14 @@ class TableConfig:
     retention_batch: int | None = 10000
     enabled: bool = True
     retention_mode: str = "rolling"
+    delete_check_col: str | None = None
+    delete_check_interval: str | None = None
+    delete_check_period_mode: str = "rolling"
+
+    @property
+    def checks_keys(self) -> bool:
+        """Возвращает True для физического удаления исчезнувших ключей."""
+        return self.delete_check_mode in KEY_CHECKS
 
 
 @dataclass(frozen=True)
@@ -60,7 +68,8 @@ class ConfigError(ValueError):
 _TABLE = {f.name: f for f in fields(TableConfig)}
 _PLANNING = {f.name: f for f in fields(Planning)}
 _FIELDS = _TABLE | _PLANNING
-_NULLABLE = {"key_cols", "load_cols", "watermark_col", "safety_lag",
+KEY_CHECKS = ("by_key_full", "by_key_period")
+_NULLABLE = {"delete_check_col", "delete_check_interval", "key_cols", "load_cols", "watermark_col", "safety_lag",
              "retention_col", "retention_interval", "retention_batch"}
 _TAG = "tag:yaml.org,2002:"
 _CONNECTION_ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
@@ -127,6 +136,8 @@ def _apply_profile(values: dict, location: str, errors: list[str]) -> None:
                     row_hash=profile == "History-diff")
     for name, mode in expected.items():
         actual = values.setdefault(name, mode)
+        if name == "delete_check_mode" and write == "upsert" and actual in KEY_CHECKS:
+            continue
         if actual != mode:
             errors.append(f"{location}: {name}: для {profile} ожидается {mode!r}")
 
@@ -178,7 +189,7 @@ def _check_columns(table: TableConfig, location: str, errors: list[str]) -> None
     for field in ("source", "target"):
         if not _qualified(getattr(table, field)):
             errors.append(f"{location}: {field}: требуется имя схема.объект")
-    for field in ("watermark_col", "retention_col"):
+    for field in ("watermark_col", "retention_col", "delete_check_col"):
         name = getattr(table, field)
         if name is not None and not _valid_name(name):
             errors.append(f"{location}: {field}: требуется имя колонки")
@@ -196,7 +207,7 @@ def _check_columns(table: TableConfig, location: str, errors: list[str]) -> None
         errors.append(f"{location}: load_cols: должны включать все key_cols")
     if table.load_cols is None and keys & _SERVICE_COLUMNS:
         errors.append(f"{location}: key_cols: пересечение исключает служебные колонки")
-    if table.delete_check_mode != "none" and _SERVICE_COLUMNS.intersection(table.load_cols or ()):
+    if table.profile in ("History-diff", "History-generation") and _SERVICE_COLUMNS.intersection(table.load_cols or ()):
         errors.append(f"{location}: load_cols: служебные колонки истории запрещены")
 
 
@@ -222,6 +233,22 @@ def _check_interval(value: str, mode: str, location: str, errors: list[str], *, 
         if months and (mode == "calendar_month" or months % 12 == 0):
             return
     errors.append(f"{location}: для {mode} требуется целое положительное число периодов")
+
+
+def _check_deletions(table: TableConfig, location: str, errors: list[str]) -> None:
+    mode, col, interval = table.delete_check_period_mode, table.delete_check_col, table.delete_check_interval
+    if table.delete_check_mode != "by_key_period":
+        if col is not None or interval is not None or mode != "rolling":
+            errors.append(f"{location}: параметры периода допустимы только для delete_check_mode=by_key_period")
+        return
+    if col is None or interval is None:
+        errors.append(f"{location}: для by_key_period нужны delete_check_col и delete_check_interval")
+    if col is not None and (col not in table.load_cols if table.load_cols is not None else col in _SERVICE_COLUMNS):
+        errors.append(f"{location}: delete_check_col должна входить в переносимые колонки")
+    if mode not in ("rolling", "calendar_month"):
+        errors.append(f"{location}: delete_check_period_mode: требуется rolling или calendar_month")
+    elif interval is not None:
+        _check_interval(interval, mode, f"{location}: delete_check_interval", errors)
 
 
 def _check_retention(table: TableConfig, location: str, errors: list[str]) -> None:
@@ -256,11 +283,12 @@ def _integration(values: dict, location: str, errors: list[str]) -> Integration 
     flow = Integration(table, Planning(**{k: v for k, v in values.items() if k in _PLANNING}))
     if table.direction not in ("oracle2pg", "pg2oracle"):
         errors.append(f"{location}: direction: неизвестное направление")
-    if table.direction == "pg2oracle" and table.delete_check_mode != "none":
+    if table.direction == "pg2oracle" and table.profile in ("History-diff", "History-generation"):
         errors.append(f"{location}: direction: для {table.profile} ожидается oracle2pg, получено pg2oracle")
     _check_planning(flow.planning, location, errors)
     _check_columns(table, location, errors)
     if table.safety_lag is not None:
         _check_interval(table.safety_lag, "rolling", f"{location}: safety_lag", errors, allow_zero=True)
+    _check_deletions(table, location, errors)
     _check_retention(table, location, errors)
     return flow if len(errors) == start else None

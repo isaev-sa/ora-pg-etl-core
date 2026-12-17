@@ -59,14 +59,17 @@ class Profiles(unittest.TestCase):
     def test_matrix_matches_dispatcher(self):
         sql = (SQL / "02_load_oracle2pg.sql").read_text(encoding="utf-8")
         dispatcher = sql.split("CREATE OR REPLACE PROCEDURE etl.load(")[1].split("END CASE;")[0]
-        # Ветка upsert объединяет две четвёрки, остальные содержат по одной.
+        # Сверяем все комбинации, включая опциональную сверку ключей.
         actual = []
         for branch in re.findall(r"WHEN v_config.direction (.*?) THEN", dispatcher, re.DOTALL):
             directions, modes = branch.split("AND (v_config.profile,")
             for direction in re.findall(r"'([^']+)'", directions):
                 for combo in re.findall(r"\('([^']+)',\s*'([^']+)',\s*'([^']+)',\s*'([^']+)'\)", modes):
                     actual.append((direction, *combo))
-        self.assertCountEqual(actual, MATRIX)
+        extra = [(direction, profile, load, write, mode)
+                 for direction, profile, load, write, _ in MATRIX if write == "upsert"
+                 for mode in ("by_key_full", "by_key_period")]
+        self.assertCountEqual(actual, [*MATRIX, *extra])
 
     def test_short_and_explicit_modes(self):
         for direction, profile, load, write, delete in MATRIX:
@@ -89,7 +92,7 @@ class Profiles(unittest.TestCase):
         sql = "\n".join(file.read_text(encoding="utf-8") for file in sorted((SQL / "migrations").glob("*.sql")))
         definition = sql.split("CREATE TABLE etl.table_config (")[1].split(");")[0]
         names = re.findall(r"^ +(\w+) ", definition, re.MULTILINE)
-        names += re.findall(r"ALTER TABLE etl.table_config ADD COLUMN (?:IF NOT EXISTS )?(\w+)", sql)
+        names += re.findall(r"ADD COLUMN (?:IF NOT EXISTS )?(\w+)", sql)
         self.assertCountEqual([f.name for f in fields(TableConfig)], names)
         flow = self.read({})
         table = flow.table
@@ -103,6 +106,45 @@ class Profiles(unittest.TestCase):
         self.assertEqual(table.retention_mode, "rolling")
         self.assertEqual(table.retention_batch, 10000)
         self.assertEqual(flow.planning.postgres_conn_id, "qa-1.pg")
+
+    def test_delete_check(self):
+        period = dict(delete_check_mode="by_key_period", delete_check_col="created_at",
+                      delete_check_interval="2 months")
+        for direction, profile, load, write, _ in MATRIX:
+            row = dict(direction=direction, profile=profile, key_cols=["id"], watermark_col="modified")
+            if write != "upsert":
+                for mode in ("by_key_full", "by_key_period"):
+                    self.rejected("delete_check_mode", **row, delete_check_mode=mode)
+                continue
+            with self.subTest(direction=direction, profile=profile):
+                base = self.read(row).table
+                self.assertFalse(base.checks_keys)
+                self.assertIsNone(base.delete_check_col)
+                self.assertIsNone(base.delete_check_interval)
+                self.assertTrue(self.read(row, dict(delete_check_mode="by_key_full")).table.checks_keys)
+                self.assertEqual(self.read(row | period).table.delete_check_period_mode, "rolling")
+                table = self.read(row | period, dict(delete_check_period_mode="calendar_month")).table
+                self.assertEqual((table.delete_check_col, table.delete_check_interval), ("created_at", "2 months"))
+                self.assertTrue(table.checks_keys)
+
+    def test_delete_period_validation(self):
+        row = dict(profile="State-full", key_cols=["id"], delete_check_mode="by_key_period",
+                   delete_check_col="created_at", delete_check_interval="1 month")
+        for field, changes in (
+            ("delete_check_mode", dict(delete_check_mode="by_key_full")),
+            ("delete_check_mode", dict(delete_check_mode="none")),
+            ("delete_check_col", dict(delete_check_col=None)),
+            ("delete_check_col", dict(load_cols=["id"])),
+            ("delete_check_interval", dict(delete_check_interval=None)),
+            ("delete_check_interval", dict(delete_check_interval="0 months")),
+            ("delete_check_interval", dict(delete_check_interval="-1 day")),
+            ("delete_check_interval", dict(delete_check_interval="30 days", delete_check_period_mode="calendar_month")),
+            ("delete_check_period_mode", dict(delete_check_period_mode="calendar_year")),
+        ):
+            self.rejected(field, **(row | changes))
+        # Отключение в одной среде очищает оба поля периода.
+        self.assertFalse(self.read(row, dict(delete_check_mode="none", delete_check_col=None,
+                                             delete_check_interval=None)).table.checks_keys)
 
     def test_conflicts_and_unsupported_directions(self):
         for profile in ("History-diff", "History-generation"):

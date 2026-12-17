@@ -30,14 +30,15 @@ GRANT USAGE ON SCHEMA etl TO :"etl_runner";
 ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC;
 
 \ir migrations/001_initial.sql
+\ir migrations/002_delete_check.sql
 
 -- Нормализуем вывод pg_get_expr и pg_get_constraintdef только на время
 -- проверки. Настройки клиента восстанавливаются при выходе из процедуры.
 CREATE PROCEDURE pg_temp.etl_migrate(p_runner text) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.2.0';
-    v_target_revision constant integer := 1;
+    v_target_release constant text := '0.3.0';
+    v_target_revision constant integer := 2;
     v_release text;
     v_revision integer := 0;
     v_step integer;
@@ -157,7 +158,8 @@ BEGIN
          'safety_lag interval DEFAULT ' || quote_literal(interval '5 minutes') || '::interval, ' ||
          'load_cols text[], row_hash boolean NOT NULL DEFAULT false, retention_col text, retention_interval interval, ' ||
          'retention_batch integer DEFAULT 10000, enabled boolean NOT NULL DEFAULT true, ' ||
-         'retention_mode text NOT NULL DEFAULT ''rolling''::text', 'id'),
+         'retention_mode text NOT NULL DEFAULT ''rolling''::text, delete_check_col text, ' ||
+         'delete_check_interval interval, delete_check_period_mode text NOT NULL DEFAULT ''rolling''::text', 'id'),
         ('oracle_policy', 'singleton boolean NOT NULL DEFAULT true, project_mode boolean NOT NULL, ' ||
          'read_servers text[] NOT NULL, write_servers text[] NOT NULL, filter_schemas text[] NOT NULL', 'singleton'),
         ('oracle_bindings', 'id text NOT NULL, target oid NOT NULL, server_name text NOT NULL, ' ||
