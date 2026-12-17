@@ -1,5 +1,8 @@
 # Проекты ETL в Airflow
 
+Для добавления и изменения потоков в готовом проекте используйте
+[руководство разработчика интеграций](../etl/airflow_dags/ora_pg_etl/README.md).
+
 ## Размещение
 
 На тестовом стенде используется Airflow 2.9.3 с Python 3.11. Скопируйте
@@ -11,6 +14,7 @@
 ```text
 dags/
 ├── ora_pg_etl/
+│   ├── README.md
 │   ├── .airflowignore
 │   ├── __init__.py
 │   ├── policy.json
