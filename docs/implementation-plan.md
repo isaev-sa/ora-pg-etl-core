@@ -7,6 +7,9 @@
 В него входят [регрессия SQL](../tests/acceptance/r11-sql.md),
 [проверка Airflow и 100 потоков](../tests/acceptance/r11-airflow.md)
 и [обновление заполненной Р10](../tests/acceptance/r11-upgrade.md).
+После Р11 отдельно проверены [сбои и восстановление](../tests/acceptance/r11-faults.md),
+включая сбой между COMMIT Oracle и PostgreSQL, регистрацию, откаты
+`State-replace`, DDL и права при повторной установке.
 **Приёмка по §13 открыта.** На Oracle 19c эти проверки ещё не выполнены.
 
 ## Как читать ТЗ после Р11
