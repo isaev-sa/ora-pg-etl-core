@@ -93,6 +93,50 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(PolicyError):
             self.parse()
 
+    def test_shared_server_permissions(self):
+        crm = self.rows[0]
+        crm["writes"][0]["server"] = "crm_read"
+        policy = self.parse()
+        read = authorize(policy, **self.params)
+        write = dict(self.params, direction="pg2oracle", source="crm.results", target="oracle_crm.results")
+        output = authorize(policy, **write)
+        for grant, facts in ((read, read.rule.reads), (output, output.rule.writes)):
+            verify_catalog(grant, source=grant.source, target=grant.target, bindings=facts)
+
+        # SELECT на приёмнике для upsert сам по себе не разрешает импорт из него.
+        back = dict(self.params, source="oracle_crm.results", target="crm.imported")
+        source = authorize(policy, **back)
+        with self.assertRaisesRegex(PolicyError, "источник FDW"):
+            verify_catalog(source, source=source.source, target=source.target, bindings=source.rule.writes)
+        with self.assertRaisesRegex(PolicyError, "направление"):
+            authorize(policy, **dict(write, target="oracle_crm.clients"))
+
+        crm["reads"].append(crm["writes"][0].copy())
+        policy = self.parse()
+        for params in (back, write):
+            grant = authorize(policy, **params)
+            verify_catalog(grant, source=grant.source, target=grant.target, bindings=grant.rule.writes)
+        self.assertEqual(policy[0].destinations, (("crm_read", "xe_dev", "XEPDB1"),))
+        crm["reads"][-1]["table"] = "OTHER"
+        with self.assertRaisesRegex(PolicyError, "назначение foreign table"):
+            self.parse()
+
+    def test_shared_server_across_projects(self):
+        output = self.rows[1]["writes"][0]
+        output["server"] = "crm_read"
+        self.parse()
+        for key in ("pdb", "system"):
+            with self.subTest(key=key), self.assertRaisesRegex(PolicyError, "назначение сервера"):
+                self.rows[1]["writes"][0] = dict(output, **{key: "other"})
+                self.parse()
+
+    def test_shared_server_single_write_route(self):
+        crm = self.rows[0]
+        crm["writes"][0]["server"] = "crm_read"
+        crm["writes"].append(dict(crm["writes"][0], relation="oracle_crm.other"))
+        with self.assertRaisesRegex(PolicyError, "второй маршрут"):
+            self.parse()
+
     def test_other_cluster(self):
         self.rows[3]["writes"][0]["system"] = "xe_dev"
         with self.assertRaisesRegex(PolicyError, "второй маршрут"):

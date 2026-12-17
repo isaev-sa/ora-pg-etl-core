@@ -5,8 +5,12 @@ x-oracle: &oracle
   LAB_OWNER: ${LAB_OWNER:-DEMO_DATA}
   LAB_READER: ${LAB_READER:-DEMO_READER}
   LAB_WRITER: ${LAB_WRITER:-DEMO_WRITER}
+  LAB_SHARED: ${LAB_SHARED:-DEMO_SHARED}
+  READ_SERVER: ${READ_SERVER:-demo_read}
+  WRITE_SERVER: ${WRITE_SERVER:-demo_write}
   READ_PASS: TestRead421
   WRITE_PASS: TestWrite421
+  SHARED_PASS: TestShared421
 
 x-logins: &logins
   RUN_PASS: TestR10Run
@@ -52,8 +56,6 @@ services:
       READ_SCHEMA: ${READ_SCHEMA:-oracle_read}
       WRITE_SCHEMA: ${WRITE_SCHEMA:-oracle_write}
       FILTER_SCHEMA: ${FILTER_SCHEMA:-oracle_filt}
-      READ_SERVER: ${READ_SERVER:-demo_read}
-      WRITE_SERVER: ${WRITE_SERVER:-demo_write}
     depends_on:
       oracle:
         condition: service_healthy

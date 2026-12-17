@@ -51,8 +51,10 @@ def oracle(sql, *, reader=False):
     """Читает результат SQL*Plus вне сессии FDW. При ошибке SQL откатывает транзакцию."""
     login = "$LAB_READER/$READ_PASS" if reader else "$LAB_WRITER/$WRITE_PASS"
     return execute("oracle", "bash", "-ec", f"""
+        login="{login}"
+        if [[ "$READ_SERVER" == "$WRITE_SERVER" ]]; then login="$LAB_SHARED/$SHARED_PASS"; fi
         {{ echo "define lab_owner=$LAB_OWNER"; cat; }} |
-            sqlplus -s -L "{login}@//localhost:1521/$LAB_PDB"
+            sqlplus -s -L "$login@//localhost:1521/$LAB_PDB"
     """, sql="""
         whenever sqlerror exit failure rollback
         whenever oserror exit failure rollback

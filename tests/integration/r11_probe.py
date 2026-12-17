@@ -92,6 +92,12 @@ def busy():
     RESULT["states"] = ["busy", "committed"]
 
 
+def crm_labels():
+    """Возвращает ожидаемые метки задач CRM для текущих подтверждений sync."""
+    for load in runtime.parse_loads("crm", ROOT / "crm/etl/config"):
+        RESULT[load.flow.dag_id] = load.binding.task_display_name("load")
+
+
 def parse():
     """Измеряет полный DagBag и каждую фабрику с запретом подключаться к ETL."""
     original = Path.read_text
@@ -160,5 +166,5 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Требуется Python без оптимизации")
     {"writer": writer, "unknown": unknown, "payments": lambda: unknown("billing__payments"),
-     "parse": parse, "measure": measure, "busy": busy}[sys.argv[1]]()
+     "parse": parse, "measure": measure, "busy": busy, "crm_labels": crm_labels}[sys.argv[1]]()
     print("RESULT", json.dumps(RESULT))

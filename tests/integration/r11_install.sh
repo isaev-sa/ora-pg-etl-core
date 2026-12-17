@@ -30,8 +30,12 @@ expect_rejection() {
 }
 
 snapshot() {
+    query -c 'SELECT xmin, * FROM etl.oracle_policy;'
+    snapshot_flows
+}
+
+snapshot_flows() {
     query <<'SQL'
-SELECT xmin, * FROM etl.oracle_policy;
 SELECT xmin, * FROM etl.oracle_bindings;
 SELECT xmin, * FROM etl.table_config;
 TABLE etl.table_state;
@@ -50,8 +54,11 @@ old='rs, ws и filt запрещены'
 missing='read_servers, write_servers и filter_schemas вместе'
 expect_rejection "$old" install_etl -v rs=crm_read -v ws=crm_write -v filt=filter_crm
 [[ $(query -c "SELECT to_regnamespace('etl') IS NULL") == t ]]
-install_etl "${single[@]}"
 policy='SELECT project_mode,read_servers,write_servers,filter_schemas FROM etl.oracle_policy'
+shared=(-v 'read_servers=["crm_write"]' -v "$write_list" -v "$filter_list")
+install_etl "${shared[@]}"
+[[ $(query -c "$policy") == 't|{crm_write}|{crm_write}|{filter_crm}' ]]
+install_etl "${single[@]}"
 [[ $(query -c "$policy") == 't|{crm_read}|{crm_write}|{filter_crm}' ]]
 before=$(snapshot)
 for obsolete in rs ws filt; do
@@ -63,7 +70,7 @@ expect_rejection "$missing" install_etl -v "$read_list" -v "$filter_list"
 expect_rejection "$missing" install_etl -v "$read_list" -v "$write_list"
 expect_rejection 'JSON-массив' install_etl "${single[@]}" -v 'read_servers=[null]'
 expect_rejection 'повторное' install_etl "${single[@]}" -v 'read_servers=["a","a"]'
-expect_rejection 'distinct_fdw_servers' install_etl "${single[@]}" -v 'write_servers=["crm_read"]'
+expect_rejection 'повторное' install_etl "${shared[@]}" -v 'write_servers=["crm_write","crm_write"]'
 [[ $(snapshot) == "$before" ]]
 
 # Сохранившийся старый признак не должен разрешать ни неподтверждённую
@@ -107,6 +114,35 @@ before=$(snapshot)
 install_etl "${single[@]}"
 install_etl "${single[@]}"
 [[ $(snapshot) == "$before" ]]
+
+# На старом томе ограничение уже существует. Проверяем откат неудачной
+# миграции и смену списков без замены таблиц и без потери подтверждения.
+query -c 'ALTER TABLE etl.oracle_policy ADD CONSTRAINT distinct_fdw_servers CHECK (NOT read_servers && write_servers)'
+legacy="SELECT count(*) FROM pg_constraint WHERE conrelid='etl.oracle_policy'::regclass AND conname='distinct_fdw_servers'"
+expect_rejection 'JSON-массив' install_etl "${shared[@]}" -v 'filter_schemas=null'
+[[ $(query -c "$legacy") == 1 && $(snapshot) == "$before" ]]
+flows_before=$(snapshot_flows)
+install_etl "${shared[@]}"
+[[ $(query -c "$legacy") == 0 && $(query -c "$visible") == '1|1' ]]
+[[ $(snapshot_flows) == "$flows_before" ]]
+both="SET ROLE etl_owner; SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid='crm.dst'::regclass),
+    EXISTS (SELECT FROM etl.oracle_targets WHERE oid='crm.dst'::regclass)"
+[[ $(query -c "$both") == 't|t' ]]
+query -c 'SET ROLE etl_owner; SELECT etl.validate_relations(c) FROM etl.table_config c'
+expect_rejection 'не подтверждено' query -c "ALTER FOREIGN TABLE crm.dst OPTIONS (SET table 'OTHER'); $load"
+[[ $(query -c "BEGIN; ALTER FOREIGN TABLE crm.dst OPTIONS (ADD readonly 'true'); $both; ROLLBACK") == 't|f' ]]
+[[ $(query -c "BEGIN; DROP USER MAPPING FOR etl_owner SERVER crm_write; $both; ROLLBACK") == 'f|f' ]]
+[[ $(query -c "BEGIN; REVOKE USAGE ON FOREIGN SERVER crm_write FROM etl_owner; $both; ROLLBACK") == 'f|f' ]]
+before=$(snapshot)
+install_etl "${shared[@]}"
+[[ $(snapshot) == "$before" ]]
+install_etl "${shared[@]}" -v 'read_servers=["crm_read","crm_write"]'
+[[ $(query -c "$visible") == '2|1' ]]
+install_etl "${single[@]}"
+[[ $(query -c "$both") == 'f|t' ]]
+install_etl "${shared[@]}" -v 'write_servers=[]'
+[[ $(query -c "$both") == 't|f' ]]
+expect_rejection 'сервер записи' query -c "$load"
 install_etl -v 'read_servers=["crm_read","billing_read"]' -v 'write_servers=[]' \
     -v 'filter_schemas=["filter_crm","filter_billing"]'
 [[ $(query -c "$policy") == 't|{crm_read,billing_read}|{}|{filter_crm,filter_billing}' ]]

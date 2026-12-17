@@ -3,8 +3,9 @@ whenever oserror exit failure rollback
 set verify off
 alter session set container = &1;
 
--- Владелец данных не может входить в БД. Пароли двух подключений только тестовые.
+-- Владелец данных не может входить в БД. Пароли только тестовые.
 declare
+  v_mismatches number;
   procedure ensure_user(p_name varchar2, p_options varchar2) is
     v_count number;
   begin
@@ -14,12 +15,25 @@ declare
     end if;
   end;
 begin
+  -- На сохранённом томе переменные могли смениться вместе с режимом.
+  -- Проверяем прежние назначения до первого DDL, так как GRANT не откатить.
+  select count(*) into v_mismatches from dba_tab_privs
+  where (owner = '&2' or grantee in ('&3', '&4'))
+    and ((table_name in ('STATE_SRC','VERSIONS_SRC','CASE_SRC','EVENT_SRC','HISTORY_SRC','CATALOG_SRC')
+          and (owner <> '&2' or grantee <> '&3'))
+      or (table_name in ('STATE_DST','KEYED_DST','EVENT_DST','CATALOG_DST')
+          and (owner <> '&2' or grantee <> '&4')));
+  if v_mismatches > 0 then
+    raise_application_error(-20002, 'Oracle fixture grants do not match the requested users');
+  end if;
   ensure_user('&2', 'no authentication quota unlimited on users');
   ensure_user('&3', 'identified by "&5"');
   ensure_user('&4', 'identified by "&6"');
 end;
 /
-grant create session to &3, &4;
+-- При общем сервере читатель и писатель совпадают.
+grant create session to &3;
+grant create session to &4;
 alter session set current_schema = &2;
 
 declare

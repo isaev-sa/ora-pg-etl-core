@@ -5,20 +5,28 @@
 \getenv src READ_SCHEMA
 \getenv dst WRITE_SCHEMA
 \getenv ora LAB_OWNER
-\getenv reader LAB_READER
-\getenv writer LAB_WRITER
-\getenv read_pass READ_PASS
-\getenv write_pass WRITE_PASS
 
 CREATE SCHEMA IF NOT EXISTS :"app" AUTHORIZATION :"app_owner";
 CREATE SCHEMA IF NOT EXISTS :"src" AUTHORIZATION :"etl_owner";
 CREATE SCHEMA IF NOT EXISTS :"dst" AUTHORIZATION :"etl_owner";
 CREATE SCHEMA IF NOT EXISTS :"fixture_filter" AUTHORIZATION :"etl_owner";
+\if :same_server
+  -- Единственный mapping сверяем ниже и для источников, и для приёмников.
+  \getenv reader LAB_SHARED
+  \getenv writer LAB_SHARED
+  \getenv read_pass SHARED_PASS
+\else
+  \getenv reader LAB_READER
+  \getenv writer LAB_WRITER
+  \getenv read_pass READ_PASS
+  \getenv write_pass WRITE_PASS
+  CREATE SERVER IF NOT EXISTS :"fixture_write" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
+  GRANT USAGE ON FOREIGN SERVER :"fixture_write" TO :"etl_owner";
+  CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"fixture_write" OPTIONS (user :'writer', password :'write_pass');
+\endif
 CREATE SERVER IF NOT EXISTS :"fixture_read" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
-CREATE SERVER IF NOT EXISTS :"fixture_write" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
-GRANT USAGE ON FOREIGN SERVER :"fixture_read", :"fixture_write" TO :"etl_owner";
+GRANT USAGE ON FOREIGN SERVER :"fixture_read" TO :"etl_owner";
 CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"fixture_read" OPTIONS (user :'reader', password :'read_pass');
-CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER :"fixture_write" OPTIONS (user :'writer', password :'write_pass');
 
 SET LOCAL ROLE :"etl_owner";
 CREATE FOREIGN TABLE IF NOT EXISTS :"src".state_src (id int, label text, changed_at timestamp)
@@ -212,17 +220,42 @@ VALUES ('in_history_diff', 'oracle2pg', format('%I.history_src', :'src')::regcla
         'generation', 'generation', false, false)
 ON CONFLICT (id) DO NOTHING;
 
--- Подтверждаем только заранее известные тестовые назначения, независимо
--- от фактических настроек таблиц. Существующие привязки не обновляем.
+-- При смене схем IF NOT EXISTS может создать новые таблицы, хотя потоки
+-- сохранили старые OID. Сверяем маршруты до фиксации новой политики.
 SET LOCAL ROLE :"etl_owner";
-WITH expected(id, remote_name) AS (
-    VALUES ('out', 'catalog_dst'), ('out_empty', 'catalog_dst'), ('out_bad', 'catalog_dst'),
+CREATE TEMP TABLE lab_targets ON COMMIT DROP AS
+SELECT id, format('%I.%I', :'dst', remote_name)::regclass AS target,
+       :'fixture_write'::text AS server_name, :'ora'::text AS remote_schema, upper(remote_name) AS remote_table
+FROM (VALUES
+           ('out', 'catalog_dst'), ('out_empty', 'catalog_dst'), ('out_bad', 'catalog_dst'),
            ('out_state', 'state_dst'), ('out_full', 'state_dst'), ('out_versions', 'state_dst'),
            ('out_case', 'keyed_dst'), ('out_case_full', 'keyed_dst'), ('out_peer', 'keyed_dst'),
            ('out_event', 'event_dst')
-)
-SELECT etl.confirm_oracle_target(e.id, format('%I.%I', :'dst', e.remote_name)::regclass,
-                                 :'fixture_write', :'ora', upper(e.remote_name))
-FROM expected e
+) AS expected(id, remote_name);
+
+SELECT EXISTS (
+    SELECT FROM lab_targets e JOIN etl.table_config c USING (id)
+    LEFT JOIN etl.oracle_bindings b USING (id)
+    WHERE c.direction <> 'pg2oracle' OR c.target <> e.target
+       OR NOT EXISTS (SELECT FROM etl.oracle_routes r WHERE r.oid = e.target)
+       OR (b.id IS NOT NULL AND (b.target, b.server_name, b.remote_schema, b.remote_table)
+            IS DISTINCT FROM (e.target, e.server_name, e.remote_schema, e.remote_table))
+) OR EXISTS (
+    SELECT FROM etl.table_config c
+    WHERE c.id IN ('in','in_empty','in_bad','in_state','in_full','in_versions','in_case','in_peer',
+                   'in_case_full','in_event','in_retention','in_retention_full','in_history_diff','in_history_generation')
+      AND (c.direction <> 'oracle2pg' OR NOT EXISTS (
+          SELECT FROM etl.oracle_sources s JOIN pg_class t ON t.oid = s.oid
+          WHERE s.oid = c.source AND t.relnamespace = format('%I', CASE WHEN t.relkind = 'v'
+              THEN :'fixture_filter' ELSE :'src' END)::regnamespace
+      ))
+) AS wrong_route \gset
+\if :wrong_route
+    DO $$ BEGIN RAISE EXCEPTION 'Проверьте сохранённые маршруты SQL-тестов'; END $$;
+\endif
+
+-- Существующие подтверждения не обновляем.
+SELECT etl.confirm_oracle_target(e.id, e.target, e.server_name, e.remote_schema, e.remote_table)
+FROM lab_targets e
 WHERE NOT EXISTS (SELECT FROM etl.oracle_bindings b WHERE b.id = e.id);
 RESET ROLE;

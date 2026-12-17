@@ -137,7 +137,9 @@ CATALOG = """
     FROM pg_attribute LEFT JOIN pg_attrdef ON (adrelid,adnum)=(attrelid,attnum)
     WHERE attnum>0 AND attrelid IN (SELECT oid FROM pg_class WHERE relnamespace IN (
         SELECT oid FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'));
-    SELECT 'constraint', oid, conrelid, conname, pg_get_constraintdef(oid)
+    SELECT CASE WHEN conrelid='etl.oracle_policy'::regclass AND conname='distinct_fdw_servers'
+                THEN 'distinct_fdw_servers' ELSE 'constraint' END,
+           oid, conrelid, conname, pg_get_constraintdef(oid)
     FROM pg_constraint WHERE connamespace='etl'::regnamespace;
     SELECT 'routine', oid, proname, prokind, proowner, proacl, prosecdef, proconfig,
            pg_get_function_arguments(oid), pg_get_function_result(oid)
@@ -218,6 +220,11 @@ def _upgrade(before, setup):
         for file in FILES:
             args.extend(["-f", "/etl/" + file])
         execute("postgres", "psql", "-Xq", "-1", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", db, *args)
+    # Единственное ожидаемое удаление из обоих каталогов. В остальном
+    # сохраняем строгое сравнение вплоть до OID и определения ограничений.
+    for db in DATABASES:
+        old_check = before.pop(f"{db}.distinct_fdw_servers")
+        assert len(old_check) == 1
     _compare(before, _snapshot("SQL"))
     initialize(setup)
     expanded = _snapshot("lab")
