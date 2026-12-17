@@ -115,14 +115,22 @@ install_etl "${single[@]}"
 install_etl "${single[@]}"
 [[ $(snapshot) == "$before" ]]
 
-# На старом томе ограничение уже существует. Проверяем откат неудачной
+# Воспроизводим том без отметки о версии со старым ограничением. Проверяем откат
 # миграции и смену списков без замены таблиц и без потери подтверждения.
-query -c 'ALTER TABLE etl.oracle_policy ADD CONSTRAINT distinct_fdw_servers CHECK (NOT read_servers && write_servers)'
+query -c 'DROP TABLE etl.core_version, etl.schema_migrations;
+    ALTER TABLE etl.oracle_policy ADD CONSTRAINT old_distinct CHECK (NOT read_servers && write_servers)'
+expect_rejection 'Несовместимые ограничения' install_etl "${single[@]}"
+[[ $(query -c "SELECT to_regclass('etl.core_version') IS NULL AND to_regclass('etl.schema_migrations') IS NULL") == t ]]
+[[ $(snapshot) == "$before" ]]
+query -c 'ALTER TABLE etl.oracle_policy RENAME CONSTRAINT old_distinct TO distinct_fdw_servers'
 legacy="SELECT count(*) FROM pg_constraint WHERE conrelid='etl.oracle_policy'::regclass AND conname='distinct_fdw_servers'"
 expect_rejection 'JSON-массив' install_etl "${shared[@]}" -v 'filter_schemas=null'
 [[ $(query -c "$legacy") == 1 && $(snapshot) == "$before" ]]
+[[ $(query -c "SELECT to_regclass('etl.core_version') IS NULL AND to_regclass('etl.schema_migrations') IS NULL") == t ]]
 flows_before=$(snapshot_flows)
 install_etl "${shared[@]}"
+[[ $(query -c 'SELECT release_version,schema_revision FROM etl.core_version') == '0.1.0|1' ]]
+[[ $(query -c 'SELECT revision,release_version,length(checksum) FROM etl.schema_migrations') == '1|0.1.0|64' ]]
 [[ $(query -c "$legacy") == 0 && $(query -c "$visible") == '1|1' ]]
 [[ $(snapshot_flows) == "$flows_before" ]]
 both="SET ROLE etl_owner; SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid='crm.dst'::regclass),

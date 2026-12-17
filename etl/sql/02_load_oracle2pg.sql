@@ -655,21 +655,8 @@ REVOKE EXECUTE ON PROCEDURE etl.stage_snapshot(etl.table_config,text,bigint),
     etl.prepare_upsert(etl.table_config,text,bigint,etl.table_state),
     etl.upsert_pg(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, :"etl_runner";
 
--- NULL сохраняет прежнее значение соответствующего поля состояния.
 DO $$
 BEGIN
-    IF to_regtype('etl.load_result') IS NULL THEN
-        CREATE TYPE etl.load_result AS (
-            inserted bigint, updated bigint, deleted bigint, new_versions bigint,
-            watermark_candidate timestamp, load_id_candidate bigint
-        );
-    ELSIF NOT EXISTS (
-        SELECT FROM pg_attribute WHERE attrelid = 'etl.load_result'::regclass
-          AND attname = 'load_id_candidate' AND NOT attisdropped
-    ) THEN
-        -- Сохраняем OID типа и зависимости процедур установленной версии Р5.
-        ALTER TYPE etl.load_result ADD ATTRIBUTE load_id_candidate bigint;
-    END IF;
     -- Позиционные конструкторы требуют совпадения и порядка, и типов полей.
     IF NOT (
         SELECT array_agg(attname ORDER BY attnum) =

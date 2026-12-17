@@ -18,6 +18,7 @@ class InstallSQL(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         for name in installer.SOURCES:
             shutil.copyfile(installer.SQL / name, root / name)
+        shutil.copytree(installer.SQL / "migrations", root / "migrations")
         return root
 
     def test_current_file(self):
@@ -35,6 +36,38 @@ class InstallSQL(unittest.TestCase):
         expected = definitions.findall(source)
         self.assertTrue(expected)
         self.assertEqual(definitions.findall(script), expected)
+
+    def test_migrations_are_included_in_order(self):
+        root = self.source_copy()
+        files = sorted((root / "migrations").glob("*.sql"))
+        script = installer.build(root)
+        self.assertNotIn(r"\ir ", script)
+        for file in files:
+            self.assertEqual(script.count(file.read_text(encoding="utf-8").strip()), 1)
+        shutil.copyfile(files[0], root / "migrations" / "999_extra.sql")
+        with self.assertRaisesRegex(ValueError, "Список миграций"):
+            installer.build(root)
+
+    def test_invalid_migration(self):
+        root = self.source_copy()
+        file = root / "migrations" / "001_initial.sql"
+        file.write_text(file.read_text(encoding="utf-8") + "SELECT 1;\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "оформление миграции"):
+            installer.build(root)
+        schema = root / "01_schema.sql"
+        source = schema.read_text(encoding="utf-8")
+        release, revision = installer.target(source)
+        schema.write_text(source.replace(f"'{release}'", "'0.01.0'"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "версию выпуска"):
+            installer.build(root)
+        schema.write_text(source.replace(f"v_target_revision constant integer := {revision};",
+                                         f"v_target_revision constant integer := {revision + 1};"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Целевая ревизия"):
+            installer.build(root)
+        file.rename(file.with_name("000_initial.sql"))
+        schema.write_text(source.replace("001_initial.sql", "000_initial.sql"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "нумерация"):
+            installer.build(root)
 
     def test_new_sql_around_psql_commands(self):
         root = self.source_copy()

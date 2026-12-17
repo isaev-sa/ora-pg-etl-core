@@ -1,9 +1,12 @@
 """Проверяет поставку одним запросом через psycopg2 на одноразовом PostgreSQL 17.5."""
 
 from contextlib import closing, contextmanager
+from hashlib import sha256
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
@@ -12,13 +15,21 @@ from unittest.mock import patch
 import psycopg2
 
 
-SQL = Path(__file__).resolve().parents[2] / "etl/sql"
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tools import build_install_sql as installer
+
+SQL = ROOT / "etl/sql"
 SCRIPT = (SQL / "install.sql").read_text(encoding="utf-8")
+RELEASE, REVISION = installer.target((SQL / "01_schema.sql").read_text(encoding="utf-8"))
+NEXT_MAJOR = int(RELEASE.split(".")[0]) + 1
+VERSION = "SELECT release_version, schema_revision FROM etl.core_version"
+R11 = "6b2241b2d5a5f1ad37bba2db12a46c96737eea75"
 LISTS = dict(read_servers='["read"]', write_servers='["write"]', filter_schemas='[]')
 
 
 @contextmanager
-def _postgres():
+def _postgres(sql_directory):
     # Контейнер без сети. Сокет доступен только внутри личного временного каталога.
     with TemporaryDirectory() as directory:
         socket = Path(directory) / "socket"
@@ -27,7 +38,7 @@ def _postgres():
         container = subprocess.check_output([
             "docker", "run", "--rm", "--detach", "--pull=never", "--network", "none",
             "--user", "postgres", "--mount", f"type=bind,source={socket},target=/socket",
-            "--mount", f"type=bind,source={SQL},target=/etl,readonly",
+            "--mount", f"type=bind,source={sql_directory},target=/etl,readonly",
             "--entrypoint", "bash", "ora-pg-etl-postgres:17.5", "-ec",
             "initdb -A trust -E UTF8 -D /tmp/db >/dev/null; "
             "exec postgres -D /tmp/db -k /socket -c listen_addresses=''",
@@ -54,9 +65,8 @@ def _postgres():
             subprocess.run(["docker", "stop", container], check=True, stdout=subprocess.DEVNULL)
 
 
-def _configured(**changes):
+def _configured(script=SCRIPT, **changes):
     # Меняем только объявления в начале файла, как при ручной установке.
-    script = SCRIPT
     for name, value in (LISTS | changes).items():
         prefix = f"    v_{name} "
         declaration = next(line for line in script.splitlines() if line.startswith(prefix))
@@ -68,42 +78,64 @@ def _configured(**changes):
 
 class Install(unittest.TestCase):
     def setUp(self):
-        self.container, self.cur = self.enterContext(_postgres())
+        self.directory = Path(self.enterContext(TemporaryDirectory())) / "sql"
+        shutil.copytree(SQL, self.directory)
+        self.container, self.cur = self.enterContext(_postgres(self.directory))
         self.assertEqual(self.cur.connection.server_version, 170005)
 
     def rows(self, sql):
         self.cur.execute(sql)
         return self.cur.fetchall()
 
-    def psql(self, **options):
-        args = ["docker", "exec", "-e", "PGOPTIONS=-c client_min_messages=warning", self.container,
+    def psql(self, *, quoted=False, **options):
+        settings = "PGOPTIONS=-c client_min_messages=warning" + (" -c quote_all_identifiers=on" if quoted else "")
+        args = ["docker", "exec", "-e", settings, self.container,
                 "psql", "-Xq", "-h", "/socket",
                 "-d", "postgres", "-v", "ON_ERROR_STOP=1", "--single-transaction"]
         for key, value in (LISTS | options).items():
             args.extend(["-v", f"{key}={value}"])
-        for name in ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql", "04_retention.sql"):
+        for name in installer.SOURCES:
             args.extend(["-f", f"/etl/{name}"])
-        subprocess.run(args, check=True, stderr=subprocess.PIPE, text=True)
+        subprocess.run(args, check=True, stderr=subprocess.PIPE, text=True, timeout=30)
 
-    def snapshot(self):
+    def snapshot(self, *, versioned=True, definitions=True):
         # Проверяем в том числе OID, права, определения процедур и отсутствие
         # перезаписи неизменённых строк. У последовательности важен и is_called.
-        return [self.rows(query) for query in (
+        queries = (
             "SELECT oid, nspowner, nspacl FROM pg_namespace WHERE nspname='etl'",
             "SELECT oid, relname, relowner, relacl FROM pg_class WHERE relnamespace='etl'::regnamespace ORDER BY oid",
-            "SELECT oid, proowner, proacl, pg_get_functiondef(oid) FROM pg_proc "
-            "WHERE pronamespace='etl'::regnamespace ORDER BY oid",
-            "SELECT viewname, definition FROM pg_views WHERE schemaname='etl' ORDER BY viewname",
+            "SELECT oid, proowner, proacl FROM pg_proc WHERE pronamespace='etl'::regnamespace ORDER BY oid",
             "SELECT last_value, is_called FROM etl.run_log_run_id_seq",
             "SELECT xmin, * FROM etl.table_config",
             "SELECT xmin, * FROM etl.table_state",
             "SELECT xmin, * FROM etl.row_state",
             "SELECT xmin, * FROM etl.run_log",
             "SELECT xmin, * FROM etl.oracle_bindings",
-        )]
+        )
+        if definitions:
+            queries += (
+                "SELECT oid, pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace='etl'::regnamespace ORDER BY oid",
+                "SELECT viewname, definition FROM pg_views WHERE schemaname='etl' ORDER BY viewname",
+            )
+        if versioned:
+            queries += ("SELECT xmin, * FROM etl.core_version",
+                        "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision")
+        return [self.rows(query) for query in queries]
 
     def test_driver_and_psql(self):
+        self.cur.execute("SET quote_all_identifiers = on")
         self.cur.execute(_configured())
+        self.assertEqual(self.rows("SHOW quote_all_identifiers"), [("on",)])
+        self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
+        body = (SQL / "migrations/001_initial.sql").read_text(encoding="utf-8").split("$migration$")[1]
+        self.assertEqual(self.rows("SELECT revision, release_version, checksum FROM etl.schema_migrations WHERE revision=1"),
+                         [(1, RELEASE, sha256(body.encode()).hexdigest())])
+        self.assertEqual(self.rows("""
+            SELECT relname FROM pg_class WHERE relnamespace='etl'::regnamespace
+            AND relname IN ('core_version','schema_migrations') AND
+                (has_table_privilege('etl_runner',oid,'SELECT,INSERT,UPDATE,DELETE')
+                 OR has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE'))
+        """), [])
         self.assertEqual(self.rows("SELECT rolname, rolcanlogin FROM pg_roles "
                                    "WHERE rolname IN ('etl_owner','etl_runner') ORDER BY 1"),
                          [("etl_owner", False), ("etl_runner", False)])
@@ -132,7 +164,7 @@ class Install(unittest.TestCase):
         original, lists = self.snapshot(), self.rows(policy)
         self.assertEqual(self.rows("SELECT project_mode, read_servers, write_servers, filter_schemas "
                                    "FROM etl.oracle_policy"), [(True, ["read"], ["write"], [])])
-        for run in (lambda: self.cur.execute(_configured()), self.psql, lambda: self.cur.execute(_configured())):
+        for run in (lambda: self.cur.execute(_configured()), lambda: self.psql(quoted=True), self.psql):
             run()
             self.assertEqual(self.snapshot(), original)
             self.assertEqual(self.rows(policy), lists)
@@ -252,20 +284,180 @@ class Install(unittest.TestCase):
         self.cur.execute("COMMIT")
         self.assertEqual(self.rows(session), before)
 
+    def install_r11(self):
+        old = subprocess.check_output(["git", "show", f"{R11}:etl/sql/install.sql"], cwd=ROOT, text=True)
+        self.cur.execute(_configured(old))
+        self.cur.execute("""
+            INSERT INTO etl.run_log(id, status) VALUES ('crm__old','ok');
+            INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__old',1);
+            INSERT INTO etl.row_state VALUES ('crm__history','test',1,2);
+        """)
+    def test_unversioned_r11(self):
+        self.install_r11()
+        # При обновлении разрешена замена кода с сохранением OID и прав.
+        before = self.snapshot(versioned=False, definitions=False)
+        self.psql(quoted=True)
+        after = self.snapshot(versioned=False, definitions=False)
+        # В Р11 добавились только две таблицы и их первичные ключи.
+        additions = {row[1] for row in set(after[1]) - set(before[1])}
+        self.assertEqual(additions, {"core_version", "core_version_pkey", "schema_migrations", "schema_migrations_pkey"})
+        after[1] = [row for row in after[1] if row[1] not in additions]
+        self.assertEqual(before, after)
+        self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
+        snapshot = self.snapshot()
+        self.cur.execute(_configured())
+        self.assertEqual(self.snapshot(), snapshot)
+
+    def test_version_privileges(self):
+        self.install_r11()
+        self.cur.execute("""
+            CREATE ROLE extra_version_access;
+            GRANT extra_version_access TO etl_runner WITH INHERIT TRUE;
+            ALTER DEFAULT PRIVILEGES FOR ROLE etl_owner IN SCHEMA etl
+                GRANT UPDATE ON TABLES TO extra_version_access;
+        """)
+        for versioned in (False, True):
+            before = self.snapshot(versioned=versioned)
+            for method in ("driver", "psql"):
+                with self.subTest(versioned=versioned, method=method):
+                    with self.assertRaises((psycopg2.Error, subprocess.CalledProcessError)) as caught:
+                        if method == "driver":
+                            self.cur.execute(_configured())
+                        else:
+                            self.psql()
+                    error = caught.exception
+                    message = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+                    self.assertIn("доступ к таблицам версий", message)
+                    self.assertEqual(self.snapshot(versioned=versioned), before)
+            if not versioned:
+                self.cur.execute("""
+                    ALTER DEFAULT PRIVILEGES FOR ROLE etl_owner IN SCHEMA etl
+                        REVOKE UPDATE ON TABLES FROM extra_version_access;
+                """)
+                self.psql()
+                self.cur.execute("GRANT UPDATE(checksum) ON etl.schema_migrations TO extra_version_access")
+        self.cur.execute("REVOKE extra_version_access FROM etl_runner")
+        self.cur.execute(_configured())
+        self.assertEqual(self.rows("""
+            SELECT has_column_privilege('extra_version_access','etl.schema_migrations','checksum','UPDATE')
+        """), [(True,)])
+
+    def test_unknown_schema_and_history(self):
+        self.cur.execute("CREATE ROLE etl_owner; CREATE SCHEMA etl AUTHORIZATION etl_owner; CREATE TABLE etl.other(id int)")
+        with self.assertRaisesRegex(psycopg2.Error, "Неизвестная структура"):
+            self.cur.execute(_configured())
+        self.assertEqual(self.rows("SELECT to_regclass('etl.core_version')"), [(None,)])
+        self.cur.execute("DROP TABLE etl.other")
+        self.psql()
+        original = self.snapshot()
+        for statement, message in (
+            ("UPDATE etl.core_version SET schema_revision=schema_revision+1", "Понижение версии"),
+            (f"UPDATE etl.core_version SET release_version='{NEXT_MAJOR}.0.0'", "Понижение версии"),
+            ("DELETE FROM etl.schema_migrations", "История миграций"),
+            ("DELETE FROM etl.core_version", "Повреждена запись"),
+            (f"UPDATE etl.schema_migrations SET release_version='{NEXT_MAJOR}.0.0'", "Версия выпуска в истории"),
+            ("UPDATE etl.schema_migrations SET checksum=repeat('0',64)", "контрольную сумму"),
+            ("DROP TABLE etl.core_version", "Повреждены таблицы"),
+            ("ALTER TABLE etl.row_state DROP COLUMN last_seen_load", "Несовместимая структура"),
+            ("ALTER TABLE etl.table_config ALTER enabled SET DEFAULT false", "Несовместимая структура"),
+            ("ALTER TABLE etl.oracle_bindings ALTER target DROP NOT NULL", "Несовместимая структура"),
+        ):
+            with self.subTest(statement=statement):
+                self.cur.execute("BEGIN")
+                self.cur.execute(statement)
+                with self.assertRaisesRegex(psycopg2.Error, message):
+                    self.cur.execute(_configured())
+                self.cur.execute("ROLLBACK")
+                self.assertEqual(original, self.snapshot())
+
+        self.cur.execute("BEGIN")
+        self.cur.execute(_configured())
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.psql()
+        self.assertIn("уже выполняется установка", caught.exception.stderr)
+        self.cur.execute("COMMIT")
+        self.assertEqual(original, self.snapshot())
+
+    def test_release_and_multiple_migrations(self):
+        self.psql(quoted=True)
+        self.cur.execute("INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__old',1)")
+        state = "SELECT xmin, * FROM etl.table_state"
+        initial_state = self.rows(state)
+        schema = self.directory / "01_schema.sql"
+        base = schema.read_text(encoding="utf-8")
+        history = "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision"
+        first = self.rows(history)
+        patch_release, next_release = f"{NEXT_MAJOR}.9.0", f"{NEXT_MAJOR}.10.0"
+        create, insert = REVISION + 1, REVISION + 2
+        # Патч выпуска без миграций должен заменить код процедур и сохранить журнал.
+        schema.write_text(base.replace(f"'{RELEASE}'", f"'{patch_release}'"), encoding="utf-8")
+        retention = self.directory / "04_retention.sql"
+        marker = "PROCEDURE etl.retention(p_id text)\nLANGUAGE plpgsql SECURITY INVOKER AS $$"
+        retention.write_text(retention.read_text(encoding="utf-8").replace(marker, marker + f"\n-- {patch_release}"),
+                             encoding="utf-8")
+        self.cur.execute(_configured(installer.build(self.directory)))
+        self.assertEqual(self.rows(VERSION), [(patch_release, REVISION)])
+        code = self.rows("SELECT prosrc FROM pg_proc WHERE oid='etl.retention(text)'::regprocedure")[0][0]
+        self.assertIn(f"-- {patch_release}", code)
+        self.assertEqual(self.rows(history), first)
+        self.assertEqual(self.rows(state), initial_state)
+        before = self.snapshot()
+        last = sorted((self.directory / "migrations").glob("*.sql"))[-1].name
+        include = f"\\ir migrations/{last}"
+        schema.write_text(base.replace(f"'{RELEASE}'", f"'{next_release}'").replace(
+            f"v_target_revision constant integer := {REVISION};", f"v_target_revision constant integer := {insert};"
+        ).replace(include, f"{include}\n\\ir migrations/{create:03d}_test.sql\n\\ir migrations/{insert:03d}_test.sql"),
+                          encoding="utf-8")
+        for step, command in (
+            (create, "CREATE TABLE etl.example(id int PRIMARY KEY);"),
+            (insert, "INSERT INTO etl.example VALUES (1);"),
+        ):
+            (self.directory / f"migrations/{step:03d}_test.sql").write_text(
+                f"CREATE FUNCTION pg_temp.etl_migration_{step:03d}() RETURNS void LANGUAGE plpgsql\n"
+                f"SET search_path = pg_catalog, pg_temp AS $migration$\n-- Шаг {step}\n"
+                f"BEGIN\n    {command}\nEND;\n$migration$;\n", encoding="utf-8")
+        script = installer.build(self.directory)
+        with self.assertRaisesRegex(psycopg2.Error, "Списки FDW"):
+            self.cur.execute(_configured(script, read_servers='["new"]'))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.rows("SELECT to_regclass('etl.example')"), [(None,)])
+        self.cur.execute(_configured(script))
+        self.assertEqual(self.rows("TABLE etl.example"), [(1,)])
+        self.assertEqual(self.rows(VERSION), [(next_release, insert)])
+        self.assertEqual(self.rows(state), initial_state)
+        self.assertEqual(self.rows(history)[:REVISION], first)
+        self.assertEqual(self.rows("SELECT revision, release_version FROM etl.schema_migrations ORDER BY 1"),
+                         [(i, RELEASE) for i in range(1, REVISION + 1)] + [(create, next_release), (insert, next_release)])
+        after = self.snapshot()
+        self.psql()
+        self.assertEqual(self.snapshot(), after)
+        changed = self.directory / f"migrations/{create:03d}_test.sql"
+        changed.write_text(changed.read_text(encoding="utf-8").replace("id int", "id bigint"), encoding="utf-8")
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.psql()
+        message = f"Миграция {create} отсутствует или изменена"
+        self.assertIn(message, caught.exception.stderr)
+        with self.assertRaisesRegex(psycopg2.Error, message):
+            self.cur.execute(_configured(installer.build(self.directory)))
+        self.assertEqual(self.snapshot(), after)
+
     def test_failed_upgrade(self):
         self.psql()
         self.cur.execute("""
+            DROP TABLE etl.core_version, etl.schema_migrations;
             ALTER TABLE etl.oracle_policy ADD CONSTRAINT distinct_fdw_servers
                 CHECK (NOT read_servers && write_servers);
             ALTER TYPE etl.load_result ADD ATTRIBUTE extra text;
         """)
         # Несовместимый тип обнаруживается после снятия ограничения и смены политики.
-        before = self.snapshot()
+        before = self.snapshot(versioned=False)
         policy = "SELECT xmin, * FROM etl.oracle_policy"
         lists = self.rows(policy)
         with self.assertRaisesRegex(psycopg2.Error, "Несовместимая структура"):
             self.cur.execute(_configured(read_servers='["write"]', allow_policy_change="true"))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.snapshot(versioned=False), before)
+        self.assertEqual(self.rows("SELECT to_regclass('etl.core_version'), to_regclass('etl.schema_migrations')"),
+                         [(None, None)])
         self.assertEqual(self.rows(policy), lists)
         self.assertEqual(self.rows("SELECT conname FROM pg_constraint "
                                    "WHERE conrelid='etl.oracle_policy'::regclass AND conname='distinct_fdw_servers'"),
