@@ -4,7 +4,8 @@ SET ROLE :"etl_owner";
 CREATE OR REPLACE FUNCTION etl.retention_profile(p_config etl.table_config)
 RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT p_config.direction = 'oracle2pg'
-       AND p_config.write_mode = 'upsert' AND p_config.delete_check_mode = 'none'
+       AND p_config.write_mode = 'upsert'
+       AND p_config.delete_check_mode IN ('none', 'by_key_full', 'by_key_period')
        AND (p_config.profile, p_config.load_mode) IN
            (('State-incremental', 'incremental'), ('State-full', 'full'))
 $$;

@@ -246,6 +246,76 @@ def flow_suite():
     log("removed", state=state)
 
 
+def deletions():
+    """Проверяет регистрацию режимов, ручной допуск и физический результат в обеих БД."""
+    from fixtures import oracle_admin
+
+    settings = {
+        "crm__clients": dict(delete_check_mode="by_key_period", delete_check_col="updated_at",
+                             delete_check_interval="2 months"),
+        "crm__export_results": dict(delete_check_mode="by_key_full"),
+    }
+    base = yaml.safe_load(CRM.read_text(encoding="utf-8"))
+    previous = {key: version(key) for key in settings}
+    assert all(meta(f"SELECT is_paused FROM dag WHERE dag_id='{record(key)['dag_id']}'") == "t"
+               for key in settings)
+    pg("""
+        INSERT INTO crm.clients VALUES (901, 'old', '2001-01-01'),
+                                       (902, 'recent', clock_timestamp() AT TIME ZONE 'UTC' - interval '1 day');
+    """)
+    oracle_admin("insert into r10_crm.results values (903, 'absent', timestamp '2001-01-01 00:00:00');\ncommit;")
+    write(CRM, [row | settings.get(row["id"], {}) for row in base])
+    for key, params in settings.items():
+        generation = version(key, previous=previous[key])
+        dag = record(key)["dag_id"]
+        assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
+        mode = params["delete_check_mode"]
+        assert pg(f"SELECT delete_check_mode FROM etl.table_config WHERE id='{key}';") == mode
+        # После допуска ждём повторного разбора именно этой версии задачи.
+        parsed(dag, expected=probe("crm_labels")[dag])
+        query = f"""SELECT r.run_id,r.status,r.inserted,r.updated,r.deleted
+                    FROM etl.table_state s JOIN etl.run_log r ON r.id=s.id AND r.run_id=s.last_run_id
+                    WHERE s.id='{key}';"""
+        assert not pg(query), "Требуется свежая копия без загрузок CRM"
+        pause(dag, False)
+        try:
+            # CronTriggerTimetable может немедленно запустить последнюю дату.
+            scheduled(dag)
+            result = pg(query)
+            assert result.endswith("|ok|2|0|1"), result
+            if key == "crm__clients":
+                bad = trigger(dag, dict(delete_check="by_key_full"), queued=True)
+                finished(dag, bad, expected="failed")
+                assert "dag_run.conf.delete_check" in execute("airflow", "bash", "-ec",
+                    'cat /opt/airflow/logs/dag_id=crm_load_clients/run_id="$1"/task_id=load/*.log', "--", bad)
+                assert pg(query) == result
+                assert pg("SELECT array_agg(id ORDER BY id) FROM crm.clients WHERE id IN (901,902);") == "{901}"
+            trigger(dag, dict(delete_check=mode))
+            repeat = pg(query)
+            assert repeat.endswith("|ok|0|0|0") and repeat != result, repeat
+            log("delete_check", flow=key, mode=mode, row=result, repeat=repeat)
+            if key == "crm__clients":
+                # Меняем только период у работающего DAG. Прежний допуск
+                # не должен позволить загрузку с новой областью удаления.
+                params["delete_check_interval"] = "3 months"
+                write(CRM, [row | settings.get(row["id"], {}) for row in base])
+                version(key, previous=generation)
+                assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
+                assert pg(f"""SELECT delete_check_interval = interval '3 months'
+                              FROM etl.table_config WHERE id='{key}';""") == "t"
+                parsed(dag, expected=probe("crm_labels")[dag])
+                assert pg(query) == repeat
+                pause(dag, False)
+                trigger(dag)
+                resumed = pg(query)
+                assert resumed.endswith("|ok|0|0|0") and resumed != repeat, resumed
+                log("delete_check resumed", flow=key, row=resumed)
+        finally:
+            pause(dag)
+    assert pg("SELECT array_agg(id ORDER BY id) FROM crm.clients WHERE id IN (901,902);") == "{901}"
+    assert oracle_admin("select count(*) from r10_crm.results where id=903;") == "0"
+
+
 def probe(mode):
     """Выполняет контрольную пробу без добавления файлов в каталог DAG."""
     source = Path(__file__).with_name("r11_probe.py").read_text(encoding="utf-8")
@@ -499,7 +569,7 @@ def main():
     parser.add_argument("--xe", action="store_true")
     suites = dict(neighbors=neighbors, flows=flow_suite, admin=admin_suite, reconcile=reconcile_scope,
                   faults=fault_suite, isolation=isolation, shared=shared_server, bench=benchmark)
-    parser.add_argument("--suite", choices=("all", *suites), default="all")
+    parser.add_argument("--suite", choices=("all", "deletions", *suites), default="all")
     args = parser.parse_args()
     if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
         raise SystemExit("Только в отдельной временной копии по инструкции tests/README.md")
@@ -507,6 +577,9 @@ def main():
     started = fingerprint()
     log("start", container=started)
     version("crm__clients")
+    # Сверка меняет исходные приёмники, нужные другим наборам в начальном виде.
+    if args.suite == "deletions":
+        suites = {"deletions": deletions}
     for name, function in suites.items():
         if args.suite in ("all", name):
             function()

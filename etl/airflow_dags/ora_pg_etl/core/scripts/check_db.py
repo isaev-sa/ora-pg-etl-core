@@ -95,7 +95,7 @@ def _compare(cur, table, actual, project, errors):
         for field in ("load_cols", "key_cols"):
             if row[field] is not None:
                 row[field] = list(row[field])
-        for field in ("source", "target", "safety_lag", "retention_interval"):
+        for field in ("source", "target", "safety_lag", "retention_interval", "delete_check_interval"):
             with _isolate(cur, errors, f"etl.table_config.{field} — ожидается допустимое значение"):
                 query = ("SELECT to_regclass(%s)::oid" if field in ("source", "target")
                          else "SELECT %s::interval::text")

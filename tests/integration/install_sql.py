@@ -294,9 +294,15 @@ class Install(unittest.TestCase):
         """)
 
     def test_upgrade_from_first_release(self):
-        old = subprocess.check_output(["git", "show", "v0.1.0:etl/sql/install.sql"], cwd=ROOT, text=True)
+        self.upgrade("0.1.0")
+
+    def test_upgrade_from_previous_release(self):
+        self.upgrade("0.2.0")
+
+    def upgrade(self, version):
+        old = subprocess.check_output(["git", "show", f"v{version}:etl/sql/install.sql"], cwd=ROOT, text=True)
         self.cur.execute(_configured(old))
-        self.assertEqual(self.rows(VERSION), [("0.1.0", 1)])
+        self.assertEqual(self.rows(VERSION), [(version, 1)])
         self.cur.execute("""
             INSERT INTO etl.run_log(id, status) VALUES ('crm__old','ok');
             INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__old',1);
@@ -304,11 +310,22 @@ class Install(unittest.TestCase):
         history = "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision"
         original = self.rows(history)
         self.assertEqual(len(original), 1)
+        self.cur.execute("""
+            INSERT INTO etl.table_config(id, source, target, profile, load_mode, write_mode, delete_check_mode)
+            VALUES ('crm__old', 'etl.table_state', 'etl.run_log', 'State-full', 'full', 'upsert', 'none');
+        """)
         before = self.snapshot(versioned=False, definitions=False)
         self.cur.execute(_configured())
         self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
-        self.assertEqual(self.rows(history), original)
-        self.assertEqual(self.snapshot(versioned=False, definitions=False), before)
+        self.assertEqual(self.rows(history)[:1], original)
+        self.assertEqual(self.rows("SELECT revision, release_version FROM etl.schema_migrations WHERE revision=2"),
+                         [(2, RELEASE)])
+        after = self.snapshot(versioned=False, definitions=False)
+        self.assertEqual(after[4], [(*before[4][0], None, None, "rolling")])
+        after[4] = before[4]
+        self.assertTrue(set(before[2]).issubset(after[2]))  # OID и права прежних подпрограмм
+        after[2] = before[2]
+        self.assertEqual(after, before)
         installed = self.snapshot()
         self.psql()
         self.assertEqual(self.snapshot(), installed)
@@ -326,6 +343,8 @@ class Install(unittest.TestCase):
         additions = {row[1] for row in set(after[1]) - set(before[1])}
         self.assertEqual(additions, {"core_version", "core_version_pkey", "schema_migrations", "schema_migrations_pkey"})
         after[1] = [row for row in after[1] if row[1] not in additions]
+        self.assertTrue(set(before[2]).issubset(after[2]))
+        after[2] = before[2]
         self.assertEqual(before, after)
         self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
         snapshot = self.snapshot()

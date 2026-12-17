@@ -5,14 +5,13 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
 import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import Json
 
-if TYPE_CHECKING:
-    from .config import TableConfig
+from .config import KEY_CHECKS, TableConfig
 
 
 class DatabaseError(ValueError):
@@ -390,6 +389,11 @@ def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict
         _require(attrs[name].read, f"source.{name}", "SELECT", "нет права")
     if table.write_mode == "upsert":
         _check_primary_key(cur, src, table.key_cols)
+    if table.delete_check_col is not None:
+        name = table.delete_check_col
+        _require(name in cols and attrs[name].retention, "delete_check_col", "дата или время в проекции", name)
+        cur.execute("SELECT etl.retention_bound(%s, %s::interval, statement_timestamp())",
+                    (table.delete_check_period_mode, table.delete_check_interval))
     if table.retention_col is not None:
         name = table.retention_col
         _require(name in cols and attrs[name].retention, "retention_col", "дата или время в проекции", name)
@@ -415,7 +419,7 @@ def _permissions(cur, row, cols, source, target):
     _require(not src_rls and not dst_rls, "RLS", "нет активной политики", (src_rls, dst_rls))
     if local:
         _require(lock, "target", "право SHARE ROW EXCLUSIVE", "нет права")
-    if mode == "replace" or (not local and mode == "upsert"):
+    if mode == "replace" or (not local and mode == "upsert") or row["delete_check_mode"] in KEY_CHECKS:
         _require(delete, "target", "DELETE", "нет права")
     for name in _reads(row, cols, source):
         _require(source[name].read, f"source.{name}", "SELECT", "нет права")
@@ -480,17 +484,23 @@ def _project(cur, table, ids, grant):
     values["target"], dst = _relation(cur, table.target, "target")
     cur.execute(_RECORD + "jsonb_populate_record(NULL::etl.table_config, %s) c", (Json(values),))
     row, profile = cur.fetchone()
+    # При сверке по ключам load_columns планирует запрос через oracle_fdw.
+    # До планирования проверяем разрешение проекта на фактический маршрут.
     cur.execute("""
-        SELECT etl.validate_relations(c, %s::text[]), etl.load_columns(c),
+        SELECT etl.validate_relations(c, %s::text[])
+        FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+    """, (ids, Json(row)))
+    _binding(cur, row, src, dst, grant)
+    cur.execute("""
+        SELECT etl.load_columns(c),
                ARRAY(SELECT attname FROM etl.projected_attributes(c)
                      ORDER BY array_position(c.load_cols, attname), attnum),
                isfinite(c.safety_lag) AND c.safety_lag >= interval '0'
         FROM jsonb_populate_record(NULL::etl.table_config, %s) c
-    """, (ids, Json(row)))
-    _, _, columns, lag = cur.fetchone()
+    """, (Json(row),))
+    _, columns, lag = cur.fetchone()
     _require(lag is not False, "safety_lag", "конечный неотрицательный интервал", table.safety_lag)
     _require(set(table.key_cols or ()).issubset(columns), "key_cols", columns, table.key_cols)
-    _binding(cur, row, src, dst, grant)
     source = _attributes(cur, row["source"])
     target = _attributes(cur, row["target"])
     _permissions(cur, row, columns, source, target)
@@ -503,6 +513,8 @@ def _project(cur, table, ids, grant):
 def _group_error(group):
     if sum(row["retention_col"] is not None for row, _ in group) > 1:
         return "несколько владельцев retention"
+    if len(group) > 1 and any(row["delete_check_mode"] in KEY_CHECKS for row, _ in group):
+        return "сверка удалений требует отдельной цели"
     if len(group) > 1 and any(row["profile"] == "History-generation" for row, _ in group):
         return "несовместимые настройки общей цели"
     rules = {(r["retention_col"], r["retention_interval"], r["retention_mode"])

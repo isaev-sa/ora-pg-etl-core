@@ -308,6 +308,9 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
         if owners and any(f.table.direction != "oracle2pg" or f.table.write_mode != "upsert" for f in group):
             for flow in group:
                 issues[flow.project].append(f"{flow.table.id}: несовместимая цель retention")
+        if len(group) > 1 and any(f.table.checks_keys for f in group):
+            for flow in group:
+                issues[flow.project].append(f"{flow.table.id}: сверка удалений требует отдельной цели")
         if len(group) > 1 and any(f.table.profile == "History-generation" for f in group):
             for flow in group:
                 issues[flow.project].append(f"{flow.table.id}: History-generation требует отдельной цели")
