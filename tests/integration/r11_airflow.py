@@ -72,10 +72,11 @@ def trigger(dag, conf=None, *, queued=False):
     return number
 
 
-def finished(dag, number, expected="success"):
+def finished(dag, number, expected="success", *, timeout=300):
     """Проверяет фактический терминальный статус указанного запуска."""
     state = wait(dag + " " + number, lambda: meta(
-        f"SELECT state FROM dag_run WHERE dag_id='{dag}' AND run_id='{number}' AND state IN ('success','failed')"))
+        f"SELECT state FROM dag_run WHERE dag_id='{dag}' AND run_id='{number}' AND state IN ('success','failed')"),
+        timeout=timeout)
     assert state == expected, (number, state)
 
 
@@ -203,7 +204,8 @@ def flow_suite():
 def probe(mode):
     """Выполняет контрольную пробу без добавления файлов в каталог DAG."""
     source = Path(__file__).with_name("r11_probe.py").read_text(encoding="utf-8")
-    binary = "/opt/airflow/admin/bin/python" if mode in ("measure", "busy") else "python"
+    admin_modes = ("measure", "busy", "registration", "verify_registration")
+    binary = "/opt/airflow/admin/bin/python" if mode in admin_modes else "python"
     output = execute("airflow", binary, "-", mode, sql=source)
     line, = [row for row in output.splitlines() if row.startswith("RESULT ")]
     result = json.loads(line[7:])
@@ -448,10 +450,13 @@ def benchmark():
 
 def main():
     """Запускает проверки в отдельной копии, оставляя исходные YAML в Git неизменными."""
+    from r11_faults import fault_suite
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xe", action="store_true")
-    parser.add_argument("--suite", choices=("all", "flows", "admin", "reconcile", "isolation", "shared", "bench"),
-                        default="all")
+    suites = dict(flows=flow_suite, admin=admin_suite, reconcile=reconcile_scope, faults=fault_suite,
+                  isolation=isolation, shared=shared_server, bench=benchmark)
+    parser.add_argument("--suite", choices=("all", *suites), default="all")
     args = parser.parse_args()
     if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
         raise SystemExit("Только в отдельной временной копии по инструкции tests/README.md")
@@ -459,8 +464,7 @@ def main():
     started = fingerprint()
     log("start", container=started)
     version("crm__clients")
-    for name, function in (("flows", flow_suite), ("admin", admin_suite), ("reconcile", reconcile_scope),
-                           ("isolation", isolation), ("shared", shared_server), ("bench", benchmark)):
+    for name, function in suites.items():
         if args.suite in ("all", name):
             function()
             assert fingerprint() == started

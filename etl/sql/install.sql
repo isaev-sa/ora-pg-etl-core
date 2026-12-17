@@ -138,7 +138,7 @@ EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA etl FROM PUBLIC, %I', v_et
 
 PERFORM pg_catalog.set_config('role', v_original_role, true);
 
--- 02_load_oracle2pg.sql SHA-256 35563e690cc2346efa0ad6e3fb2df2c644197c9775bcfa843e04de4ccbd8f3a3
+-- 02_load_oracle2pg.sql SHA-256 30b5e227ce5c403d36cfabeb3cbcb68e5031ce367a6bfd464bdc76449c9963f9
     RAISE NOTICE '02_load_oracle2pg.sql';
 
 EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
@@ -286,6 +286,13 @@ BEGIN
     END IF;
 END;
 $$;
+
+EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config) FROM PUBLIC, %I', v_etl_runner);
+
+IF pg_catalog.has_function_privilege(v_etl_runner, 'etl.validate_relations(etl.table_config)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'У исполнителя осталось EXECUTE на etl.validate_relations(etl.table_config). Проверьте членство в ролях.';
+END IF;
+
 
 -- Advisory lock сериализует потоки, но сам по себе не мешает DDL.
 CREATE OR REPLACE FUNCTION etl.lock_relation(p_relation regclass, p_target boolean)

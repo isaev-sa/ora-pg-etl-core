@@ -75,15 +75,15 @@ class Install(unittest.TestCase):
         self.cur.execute(sql)
         return self.cur.fetchall()
 
-    def psql(self):
+    def psql(self, **options):
         args = ["docker", "exec", "-e", "PGOPTIONS=-c client_min_messages=warning", self.container,
                 "psql", "-Xq", "-h", "/socket",
                 "-d", "postgres", "-v", "ON_ERROR_STOP=1", "--single-transaction"]
-        for key, value in LISTS.items():
+        for key, value in (LISTS | options).items():
             args.extend(["-v", f"{key}={value}"])
         for name in ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql", "04_retention.sql"):
             args.extend(["-f", f"/etl/{name}"])
-        subprocess.run(args, check=True)
+        subprocess.run(args, check=True, stderr=subprocess.PIPE, text=True)
 
     def snapshot(self):
         # Проверяем в том числе OID, права, определения процедур и отсутствие
@@ -150,6 +150,66 @@ class Install(unittest.TestCase):
         self.assertEqual(self.rows("SELECT read_servers, write_servers FROM etl.oracle_policy"),
                          [(["write"], ["write"])])
         self.assertEqual(self.snapshot(), original)
+
+    def test_runner_grants(self):
+        # Реальные выдачи фиксируем до установки. Откат тестовых GRANT до init
+        # скрывает сохранение ACL при CREATE OR REPLACE (CR-017).
+        roles = dict(etl_owner="Owner 1", etl_runner='Runner "2"')
+        script = _configured(**roles)
+        self.cur.execute(script)
+        self.cur.execute("""
+            CREATE ROLE extra_access NOLOGIN;
+            CREATE ROLE history_reader NOLOGIN;
+            GRANT SELECT ON etl.run_log TO history_reader;
+            INSERT INTO etl.run_log(id, status) VALUES ('crm__test', 'ok');
+            INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__test', 1);
+        """)
+        check = """
+            SELECT has_function_privilege('Runner "2"', oid, 'EXECUTE')
+            FROM pg_proc WHERE oid = 'etl.validate_relations(etl.table_config)'::regprocedure
+        """
+        grant = 'GRANT EXECUTE ON FUNCTION etl.validate_relations(etl.table_config) TO "Runner ""2"""'
+        for method in ("psql", "driver"):
+            def install():
+                if method == "psql":
+                    self.psql(**roles)
+                else:
+                    self.cur.execute(script)
+
+            with self.subTest(method=method, access="direct"):
+                before = self.snapshot()
+                self.cur.execute(grant)
+                self.assertEqual(self.rows(check), [(True,)])
+                install()
+                self.assertEqual(self.rows(check), [(False,)])
+                self.assertEqual(self.snapshot(), before)
+                install()
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.rows(check), [(False,)])
+                self.assertEqual(self.rows("SELECT has_table_privilege('history_reader', "
+                                           "'etl.run_log', 'SELECT')"), [(True,)])
+            with self.subTest(method=method, access="inherited"):
+                self.cur.execute('''
+                    GRANT EXECUTE ON FUNCTION etl.validate_relations(etl.table_config) TO extra_access;
+                    GRANT extra_access TO "Runner ""2""" WITH INHERIT TRUE;
+                    UPDATE etl.oracle_policy SET project_mode=false;
+                ''')
+                self.assertEqual(self.rows(check), [(True,)])
+                before = self.snapshot()
+                for _ in range(2):
+                    with self.assertRaises((psycopg2.Error, subprocess.CalledProcessError)) as caught:
+                        install()
+                    error = caught.exception
+                    message = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+                    self.assertIn("EXECUTE на etl.validate_relations", message)
+                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(self.rows("SELECT project_mode FROM etl.oracle_policy"), [(False,)])
+                    self.assertEqual(self.rows(check), [(True,)])
+                self.cur.execute('REVOKE extra_access FROM "Runner ""2"""')
+                install()
+                self.assertEqual(self.rows(check), [(False,)])
+                self.assertEqual(self.rows("SELECT has_function_privilege('extra_access', "
+                                           "'etl.validate_relations(etl.table_config)', 'EXECUTE')"), [(True,)])
 
     def test_parameters_and_transaction(self):
         with self.assertRaisesRegex(psycopg2.Error, "Заполните"):

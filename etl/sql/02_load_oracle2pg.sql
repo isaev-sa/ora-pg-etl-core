@@ -138,6 +138,14 @@ BEGIN
     END IF;
 END;
 $$;
+REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config) FROM PUBLIC, :"etl_runner";
+
+-- CREATE OR REPLACE сохраняет ручные выдачи. Унаследованные права
+-- нельзя отбирать у всей группы при обновлении одного исполнителя.
+SELECT pg_catalog.has_function_privilege(:'etl_runner', 'etl.validate_relations(etl.table_config)', 'EXECUTE') AS runner_access \gset
+\if :runner_access
+    DO $$ BEGIN RAISE EXCEPTION 'У исполнителя осталось EXECUTE на etl.validate_relations(etl.table_config). Проверьте членство в ролях.'; END $$;
+\endif
 
 -- Advisory lock сериализует потоки, но сам по себе не мешает DDL.
 CREATE OR REPLACE FUNCTION etl.lock_relation(p_relation regclass, p_target boolean)

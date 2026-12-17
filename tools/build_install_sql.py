@@ -114,6 +114,15 @@ PSQL_MISSING_LISTS = r"""\else
 \endif
 """
 
+RUNNER_CHECK = "pg_catalog.has_function_privilege(:'etl_runner', 'etl.validate_relations(etl.table_config)', 'EXECUTE')"
+RUNNER_ERROR = ("RAISE EXCEPTION 'У исполнителя осталось EXECUTE на etl.validate_relations(etl.table_config). "
+                "Проверьте членство в ролях.';")
+PSQL_RUNNER = rf"""SELECT {RUNNER_CHECK} AS runner_access \gset
+\if :runner_access
+    DO $$ BEGIN {RUNNER_ERROR} END $$;
+\endif
+"""
+
 
 def _split_psql(source: str, block: str) -> tuple[str, str]:
     # Убираем с командой только прилегающие комментарии о поведении psql.
@@ -161,7 +170,10 @@ def _section(name: str, source: str) -> list[str]:
         insert, suffix = _split_psql(complete, PSQL_MISSING_LISTS)
         for key in ("read_servers", "write_servers", "filter_schemas"):
             insert = insert.replace(f":'{key}'::jsonb", f"v_{key}")
-        source = prefix + insert.strip() + "\n" + suffix
+        before, after = _split_psql(suffix, PSQL_RUNNER)
+        check = RUNNER_CHECK.replace(":'etl_runner'", "v_etl_runner")
+        guard = f"IF {check} THEN\n    {RUNNER_ERROR}\nEND IF;\n"
+        return [*_statements(prefix + insert.strip() + "\n" + before), guard, *_statements(after)]
     return _statements(source)
 
 

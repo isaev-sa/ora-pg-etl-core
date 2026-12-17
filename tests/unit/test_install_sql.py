@@ -64,6 +64,14 @@ class InstallSQL(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "восстановление роли"):
             installer.build(root)
 
+    def test_runner_check_cannot_be_dropped(self):
+        root = self.source_copy()
+        source = root / "02_load_oracle2pg.sql"
+        original = source.read_text(encoding="utf-8")
+        source.write_text(original.replace("AS runner_access", "AS renamed"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "блок psql"):
+            installer.build(root)
+
     def test_check_never_writes(self):
         with TemporaryDirectory() as directory:
             output = Path(directory) / "install.sql"
