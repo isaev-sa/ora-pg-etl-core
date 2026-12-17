@@ -21,8 +21,8 @@ export PYTHONDONTWRITEBYTECODE=1
 python3 - <<'PYTHON'
 import sys
 
-if not __debug__ or sys.version_info < (3, 11):
-    raise SystemExit("Требуется Python 3.11+ без оптимизации")
+if not __debug__ or sys.version_info < (3, 12):
+    raise SystemExit("Для регрессии требуется Python 3.12+ без оптимизации")
 import psycopg2
 PYTHON
 

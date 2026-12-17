@@ -1,7 +1,7 @@
 # Локальный стенд ETL
 
 В [Compose](docker-compose.yml) входят Oracle, PostgreSQL 17.5 с oracle_fdw и
-Airflow 2.9.3 с Python 3.11 и LocalExecutor. Данные вымышленные. Все пароли
+Airflow 2.9.3 с Python 3.12.4 и LocalExecutor. Данные вымышленные. Все пароли
 тестовые, порты опубликованы только на `127.0.0.1`.
 
 | БД PostgreSQL | Назначение | Пара подключений DEV |
@@ -11,8 +11,9 @@ Airflow 2.9.3 с Python 3.11 и LocalExecutor. Данные вымышленны
 | `airflow` | Метаданные и Variable | Отдельный логин без доступа к ETL |
 
 [Тестовый backend](lab_secrets.py) предоставляет подключения только DEV.
-Вызовы загрузки и очистки используют runner. Для административных операций
-в образе есть выделенный Python `/opt/airflow/admin/bin/python` с pglast.
+Вызовы загрузки и очистки используют runner. Служебные DAG работают в том же
+Python с `psycopg2-binary==2.9.9` и `pglast==7.25`. Роли и подключения проверяются
+отдельно. Только тестовому backend нужен `/opt/airflow` в `PYTHONPATH`.
 SQL смонтирован в PostgreSQL из `../etl/sql` в `/etl`, готовое дерево DAG
 в Airflow из `../etl/airflow_dags` в `/opt/airflow/dags`. Оба каталога доступны
 контейнерам только для чтения.
@@ -39,8 +40,8 @@ pwd
 
 ## Запуск
 
-Нужны Docker Compose V2 с поддержкой `--wait` и Python 3.11 Linux x86_64
-для загрузки [колёс admin](admin/requirements.txt). Из корня подготовленной
+Нужны Docker Compose V2 с поддержкой `--wait` и Python 3.12 на Linux x86_64
+для загрузки [колеса pglast](admin/requirements.txt). Из корня подготовленной
 копии или репозитория задайте новое имя проекта, свободные порты и подсеть.
 Для 19c начните в оболочке без настроек XE.
 
@@ -69,9 +70,13 @@ docker compose pull oracle
 ```
 
 Если готовых образов PostgreSQL и Airflow нет, подготовьте их один раз.
+Используйте новый тег `ora-pg-etl-airflow:2.9.3-py312` для общего Python.
+Сборка без сети проверяет версию Python, хеш колеса, `pip check` и
+неизменность всех ранее установленных пакетов по `pip freeze --all`.
 
 ```bash
-python3.11 -m pip download --require-hashes --only-binary=:all: --no-deps \
+docker pull apache/airflow:2.9.3-python3.12
+python3.12 -m pip download --require-hashes --only-binary=:all: --no-deps \
   --dest admin/dist -r admin/requirements.txt
 docker compose build airflow
 docker compose build postgres
@@ -87,11 +92,14 @@ docker compose up -d --no-build --wait
 docker compose ps
 docker compose exec -T airflow airflow variables get environment
 docker compose exec -T airflow airflow dags list-import-errors
-python3.11 -u ../tests/integration/lab.py "${lab_args[@]}"
+python3.12 -u ../tests/integration/lab.py "${lab_args[@]}"
 ```
 
 [Проверка](../tests/integration/lab.py) сверяет версии, монтирования,
-чтение источников через FDW и доступ к обеим БД из двух окружений Python.
+чтение источников через FDW и доступ к обеим БД для runner и admin.
+Официальный образ соответствует [обязательным версиям](../docs/airflow-dags.md#проверка-перед-переносом).
+Для проверки также всех сторонних пакетов используйте
+[копию окружения из снимка](../tests/README.md#полный-снимок-airflow).
 Сценарии, изменяющие данные, выполняйте по [инструкции тестов](../tests/README.md)
 в выделенном проекте. Результаты XE фиксируйте отдельно от приёмки на 19c.
 

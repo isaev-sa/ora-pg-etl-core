@@ -48,8 +48,8 @@ Airflow запускает каждый поток по собственному
 | PostgreSQL | 17.5 |
 | Oracle | 19c, образ `container-registry.oracle.com/database/enterprise:19.3.0.0` для тестового контура |
 | `oracle_fdw` | сборка из исходников (github.com/laurenz/oracle_fdw), Oracle instantclient 21 basiclite |
-| Airflow | 2.9, LocalExecutor, Python 3.11 |
-| Python | 3.11+ (обвязка: `psycopg2`/`psycopg`, PyYAML; в Airflow — PostgresHook) |
+| Airflow | 2.9.3, LocalExecutor, Postgres Provider 5.11.2 (`PostgresHook`) |
+| Python | 3.12.4, `psycopg2-binary` 2.9.9, PyYAML 6.0.1, croniter 2.0.5, SQLAlchemy 1.4.52, pglast 7.25 |
 | Контур тестирования | Docker Compose (синтаксис совместим с Podman; команды `docker compose` / `podman compose`) |
 | PL/pgSQL | динамический SQL, `format()` с `%I`/`%L` |
 
@@ -487,8 +487,12 @@ etl/
 
 В Git находятся два проекта, crm и billing, с обоими направлениями.
 Содержимое airflow_dags размещается прямо в dags без предварительной сборки.
-Автономный check проверяет все среды и политику. Для операций с БД admin и
-sync используют отдельный Python с зависимостями requirements-db.txt.
+Автономный check проверяет все среды и политику. Admin и sync запускаются в
+отдельном процессе на текущем Python Airflow. Для выделенного окружения можно
+задать абсолютный путь в `ORA_PG_ETL_ADMIN_PYTHON`. В обоих случаях исполнитель
+видит те же DAG, метаданные и подключения, а для операций с БД использует
+зависимости requirements-db.txt. Для [окружения из снимка](req.txt) требуется
+только добавить pglast, сохранив версии всех установленных пакетов.
 
 ## 11. Тестовый контур Docker
 
@@ -501,7 +505,8 @@ sync используют отдельный Python с зависимостям�
 - **postgres** — сборка из `Dockerfile.pg`: stage 1 — `postgres:17.5` + `postgresql-server-dev-17` +
   Oracle instantclient 21 basiclite + сборка `oracle_fdw`; stage 2 — чистый `postgres:17.5` + расширение;
   порт 5432, том `./postgres/init`.
-- **airflow** — `apache/airflow:2.9.x` (Python 3.11), LocalExecutor, `depends_on: postgres`,
+- **airflow** — `apache/airflow:2.9.3-python3.12` (Python 3.12.4), LocalExecutor, `depends_on: postgres`,
+  общий интерпретатор для всех DAG с установленным pglast 7.25,
   volume `../etl/airflow_dags:/opt/airflow/dags:ro`, init (db, user), webserver + scheduler.
   Отдельная БД метаданных Airflow. PostgreSQL монтирует `../etl/sql:/etl:ro`.
   В dwh разместить CRM и Billing, в analytics — платежи Billing.

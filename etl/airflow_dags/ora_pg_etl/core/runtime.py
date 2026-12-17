@@ -3,13 +3,27 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
+import sys
 from uuid import uuid4
 
 from .scripts import access_policy as access, project_config as config
 from .scripts.config import ConfigError
 from .scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, Project, ProjectIntegration
+
+
+def admin_python() -> str:
+    """Возвращает Python Airflow или явно выбранный абсолютный путь для admin и sync.
+
+    Ошибка настройки блокирует разбор служебного DAG. Доступность интерпретатора
+    проверяет ExternalPythonOperator на исполнителе.
+    """
+    path = os.environ.get("ORA_PG_ETL_ADMIN_PYTHON", sys.executable)
+    if not path or not Path(path).is_absolute():
+        raise ConfigError("Для ORA_PG_ETL_ADMIN_PYTHON нужен абсолютный путь")
+    return path
 
 
 def digest(value):

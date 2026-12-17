@@ -36,7 +36,7 @@ ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC;
 CREATE PROCEDURE pg_temp.etl_migrate(p_runner text) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.1.0';
+    v_target_release constant text := '0.2.0';
     v_target_revision constant integer := 1;
     v_release text;
     v_revision integer := 0;

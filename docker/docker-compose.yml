@@ -81,7 +81,7 @@ services:
       retries: 30
 
   airflow:
-    image: ${LAB_AIRFLOW_IMAGE:-ora-pg-etl-airflow:2.9.3}
+    image: ${LAB_AIRFLOW_IMAGE:-ora-pg-etl-airflow:2.9.3-py312}
     build:
       context: ./admin
       network: none
@@ -90,7 +90,8 @@ services:
         condition: service_healthy
     environment:
       <<: *logins
-      PYTHONPATH: /opt/airflow:/opt/airflow/dags
+      # Только для тестового backend lab_secrets. Каталог DAG добавляет сам Airflow.
+      PYTHONPATH: /opt/airflow
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__PARALLELISM: "4"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"

@@ -12,9 +12,9 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from etl.airflow_dags.ora_pg_etl.core import admin, reconcile, runtime
+from etl.airflow_dags.ora_pg_etl.core import admin, reconcile, runtime, sync
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import GroupResult
 
 DAGS = Path(__file__).resolve().parents[2] / "etl/airflow_dags"
@@ -89,6 +89,30 @@ class TestAdmin(unittest.TestCase):
                              [dict(project="billing", status="ok", flows=3)])
             self.connect.assert_not_called()
             db.assert_not_called()
+
+    def test_admin_and_sync_python(self):
+        operator = Mock()
+        modules = {
+            "airflow": SimpleNamespace(DAG=MagicMock()),
+            "airflow.operators.python": SimpleNamespace(ExternalPythonOperator=operator),
+            "airflow.timetables.trigger": SimpleNamespace(CronTriggerTimetable=Mock()),
+            "pendulum": SimpleNamespace(datetime=Mock()),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(os.environ):
+            os.environ.pop("ORA_PG_ETL_ADMIN_PYTHON", None)
+            for build in (admin.build_admin, sync.build_sync):
+                with self.subTest(build=build.__name__):
+                    build(self.root)
+                    self.assertEqual(operator.call_args.kwargs["python"], sys.executable)
+                    self.assertEqual(operator.call_args.kwargs["op_args"], [str(self.root)])
+                    with patch.dict(os.environ, ORA_PG_ETL_ADMIN_PYTHON="/test/python"):
+                        build(self.root)
+                        self.assertEqual(operator.call_args.kwargs["python"], "/test/python")
+                    for invalid in ("", "bin/python"):
+                        with patch.dict(os.environ, ORA_PG_ETL_ADMIN_PYTHON=invalid):
+                            with self.assertRaises(runtime.ConfigError):
+                                build(self.root)
+        self.connect.assert_not_called()
 
     def test_project_errors_at_parse_and_execution(self):
         yaml = self.root / "crm/etl/config/envs/dev.yaml"
@@ -202,15 +226,24 @@ class TestAdmin(unittest.TestCase):
             self.reject(_APPLY | dict(operation="check"))
             lookup.assert_called_once_with("pglast")
             self.assertEqual([r["status"] for r in self.results()], ["failed", "failed"])
-        with patch.object(admin, "version", side_effect=["7.0", "2.9.9"]) as lookup:
-            self.reject(_APPLY)
-            lookup.assert_called_with("psycopg2-binary")
+        for parser, driver in (("6.0", "2.9.9"), ("8.0", "2.9.9"), ("7.25", "2.9.8"),
+                               ("7.25", "3.0.0"), ("7.25", "unknown")):
+            with self.subTest(parser=parser, driver=driver), patch.object(
+                    admin, "version", side_effect=[parser, driver]):
+                self.reject(_APPLY)
+                self.assertIn("psycopg2-binary>=2.9.9,<3", self.log.getvalue())
         with patch.object(admin, "version", return_value="2.9.13") as lookup:
             with self.assertRaises(admin._Rejected) as exc:
                 self.invoke(dict(project="billing", operation="preview", flow_id="billing__payments"))
             lookup.assert_called_once_with("psycopg2-binary")
             self.connect.assert_called_once_with("pg_analytics_dev")
             self.assertNotIn("private", self.log.getvalue() + str(exc.exception))
+
+    def test_supported_driver_versions(self):
+        for driver in ("2.9.9", "2.9.10", "2.9.13"):
+            with self.subTest(driver=driver), patch.object(admin, "version", side_effect=["7.25", driver]):
+                self.assertTrue(callable(admin._database("check").run_groups))
+        self.connect.assert_not_called()
 
     def test_release_is_explicit_and_no_etl(self):
         with patch.object(reconcile, "reconcile_release") as release, patch.object(admin, "_database") as db:

@@ -1,0 +1,147 @@
+{"time": "2026-12-17T12:41:19.425734+00:00", "event": "start", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T12:41:19.683708+00:00", "event": "crm__clients ready", "value": "716b0fc31c78494f8a29342cbdacacfe", "seconds": 0.26}
+{"time": "2026-12-17T12:42:06.266456+00:00", "event": "crm__orders ready", "value": "bcf02743833c4fbcafad1ba187460523", "seconds": 45.84}
+{"time": "2026-12-17T12:42:06.490218+00:00", "event": "parsed crm_load_orders", "value": "load [DEV b7f761e1fe585fd6b2b88dc99c2c358ddd11dca1ba73ab3e069ea23eeb6ffbbc]", "seconds": 0.22}
+{"time": "2026-12-17T12:42:17.342599+00:00", "event": "parsed crm_load_products", "value": "load [DEV 441aef0c87fd6555022f61c69252fdee3629fca9b8900ef1defb37d1203de930]", "seconds": 9.94}
+{"time": "2026-12-17T12:42:17.595008+00:00", "event": "plan", "dag": "crm_load_products", "plan": "{\"expression\": \"*/2 * * * *\", \"timezone\": \"UTC\", \"interval\": 0.0}|1|false"}
+{"time": "2026-12-17T12:42:21.131321+00:00", "event": "parsed crm_load_orders", "value": "load [DEV 533c637c46ca3308568d1cda6bc1a6e36bbdc01235cc626b5ac49127c1ccf235]", "seconds": 0.24}
+{"time": "2026-12-17T12:42:21.377018+00:00", "event": "plan", "dag": "crm_load_orders", "plan": "{\"expression\": \"* * * * *\", \"timezone\": \"Europe/Moscow\", \"interval\": 0.0}|1|false"}
+{"time": "2026-12-17T12:42:28.006131+00:00", "event": "crm_load_orders scheduled", "value": "scheduled__2026-12-17T12:42:00+00:00", "seconds": 3.48}
+{"time": "2026-12-17T12:42:28.244537+00:00", "event": "crm_load_products scheduled", "value": "scheduled__2026-12-17T12:42:00+00:00", "seconds": 0.24}
+{"time": "2026-12-17T12:42:39.008032+00:00", "event": "crm_load_orders manual__r11_1c0a7e9e40864c52a04c5199b04bb765", "value": "success", "seconds": 3.49}
+{"time": "2026-12-17T12:42:39.951963+00:00", "event": "loads", "records": ["1|crm__products|ok|2|0|0|0", "2|crm__orders|ok|2|0|0|0", "3|crm__orders|ok|0|0|0|0"], "xmin": "1438"}
+{"time": "2026-12-17T12:44:07.321502+00:00", "event": "crm__orders ready", "value": "846cf7d724ea4c5797efac407b992d16", "seconds": 80.2}
+{"time": "2026-12-17T12:44:14.926925+00:00", "event": "crm_load_orders manual__r11_9bd6956c34854bc5a4b0562a68785c27", "value": "failed", "seconds": 3.51}
+{"time": "2026-12-17T12:45:07.874515+00:00", "event": "crm__orders ready", "value": "0aeb6eb1dd2c4d2bb1c17a3250a82a3e", "seconds": 52.44}
+{"time": "2026-12-17T12:46:07.196600+00:00", "event": "crm__orders disabled", "value": "765f2b02d4714938b5e266dc6f8deb83", "seconds": 58.79}
+{"time": "2026-12-17T12:47:06.339529+00:00", "event": "crm__orders ready", "value": "4aa80115f543494584ebfe3973b4e01c", "seconds": 58.59}
+{"time": "2026-12-17T12:48:05.890962+00:00", "event": "crm__orders removed", "value": "4aa80115f543494584ebfe3973b4e01c", "seconds": 58.83}
+{"time": "2026-12-17T12:48:06.614564+00:00", "event": "removed", "state": "{\"id\":\"crm__orders\",\"last_watermark\":\"2026-02-04T00:00:00\",\"last_load_id\":null,\"last_run_id\":3,\"updated_at\":\"2026-12-17T12:42:36.038403+00:00\"}"}
+{"time": "2026-12-17T12:48:06.842775+00:00", "event": "done", "suite": "flows", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T12:48:09.685715+00:00", "event": "writer", "lock": true}
+{"time": "2026-12-17T12:48:20.224968+00:00", "event": "ora_pg_etl_admin manual__r11_7ace094739de42659d0eb05e4a10d4c8", "value": "success", "seconds": 6.75}
+{"time": "2026-12-17T12:48:20.225046+00:00", "event": "admin", "operation": "validate"}
+{"time": "2026-12-17T12:48:30.653602+00:00", "event": "ora_pg_etl_admin manual__r11_1a1dae8fb4e248a9a53ab7e7fe591e70", "value": "success", "seconds": 6.79}
+{"time": "2026-12-17T12:48:30.653688+00:00", "event": "admin", "operation": "preview"}
+{"time": "2026-12-17T12:48:41.165316+00:00", "event": "ora_pg_etl_admin manual__r11_1f30a4dc64d9425dad408717b0fd6eef", "value": "success", "seconds": 6.72}
+{"time": "2026-12-17T12:48:41.165402+00:00", "event": "admin", "operation": "apply"}
+{"time": "2026-12-17T12:48:51.473098+00:00", "event": "ora_pg_etl_admin manual__r11_230b54afb1a74c5592266f635ba630af", "value": "success", "seconds": 6.78}
+{"time": "2026-12-17T12:48:51.473165+00:00", "event": "admin", "operation": "check"}
+{"time": "2026-12-17T12:49:01.961804+00:00", "event": "ora_pg_etl_admin manual__r11_c97f3622896c489ebf78f945d1616d96", "value": "success", "seconds": 6.88}
+{"time": "2026-12-17T12:49:01.961918+00:00", "event": "admin", "operation": "generate_ddl"}
+{"time": "2026-12-17T12:49:16.450839+00:00", "event": "crm_load_export_results manual__r11_f3b119d8ddbd4ce789efac540b20aadd", "value": "success", "seconds": 3.63}
+{"time": "2026-12-17T12:49:29.051034+00:00", "event": "crm_load_clients manual__r11_f985e9d1bc0e41d396bf9eb463d524e7", "value": "success", "seconds": 3.56}
+{"time": "2026-12-17T12:49:37.162785+00:00", "event": "ora_pg_etl_retention manual__r11_19384196a4b44ed08acb60de27b5d2bc", "value": "success", "seconds": 3.56}
+{"time": "2026-12-17T12:49:46.575868+00:00", "event": "writer idle", "value": true, "seconds": 0.32}
+{"time": "2026-12-17T12:49:57.837708+00:00", "event": "ora_pg_etl_admin manual__r11_1d5e5488de7d4e1bb2d2765ba36be5fc", "value": "failed", "seconds": 6.86}
+{"time": "2026-12-17T12:50:10.488123+00:00", "event": "ora_pg_etl_admin manual__r11_82796419762e4e9bb2962eccad0ada7d", "value": "success", "seconds": 6.9}
+{"time": "2026-12-17T12:50:15.116751+00:00", "event": "drift blocked and repaired"}
+{"time": "2026-12-17T12:50:18.611522+00:00", "event": "unknown", "attempt_id": "88485ae304e34a46b854cf960cfb28d3"}
+{"time": "2026-12-17T12:50:30.246118+00:00", "event": "crm_load_products manual__r11_ceb0235db5994439af0b4621183de1e2", "value": "failed", "seconds": 3.49}
+{"time": "2026-12-17T12:50:44.342421+00:00", "event": "ora_pg_etl_admin manual__r11_40f46abe9e444fb2866c29500ec35654", "value": "success", "seconds": 6.75}
+{"time": "2026-12-17T12:50:55.221953+00:00", "event": "ora_pg_etl_admin manual__r11_bf56b9cd40a44d9fafb43d382f3d358f", "value": "success", "seconds": 6.74}
+{"time": "2026-12-17T12:50:55.654666+00:00", "event": "reconciled", "records": ["1|crm__products|ok|2|0|0|0", "2|crm__orders|ok|2|0|0|0", "3|crm__orders|ok|0|0|0|0", "4|crm__export_results|ok|2|0|0|0", "5|crm__export_results|ok|0|0|0|0", "6|crm__clients|ok|2|0|0|0", "7|crm__clients|ok|0|0|0|0", "8|crm__products|ok|0|0|0|0", "9|crm__products|unknown||||"]}
+{"time": "2026-12-17T12:50:55.852110+00:00", "event": "done", "suite": "admin", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T12:50:58.554477+00:00", "event": "payments", "attempt_id": "2a2f5d315cee49baa391a1dfbc1c1618"}
+{"time": "2026-12-17T12:52:04.630621+00:00", "event": "billing__payments blocked", "value": "8747d373f3da475ba6b6fc9b05e4a935", "seconds": 65.14}
+{"time": "2026-12-17T12:52:04.869342+00:00", "event": "parsed ora_pg_etl_admin", "value": "admin [DEV 725643f6c5b3f1eef864e9f748e071ded448360e58c9f0a70e6a1de6c93128d9]", "seconds": 0.24}
+{"time": "2026-12-17T12:52:11.919987+00:00", "event": "ora_pg_etl_admin manual__r11_15c6478e239d4a289b967a5964ff29cb", "value": "failed", "seconds": 3.52}
+{"time": "2026-12-17T12:52:12.386054+00:00", "event": "wrong database rejected", "operation": "reconcile_status"}
+{"time": "2026-12-17T12:52:22.617176+00:00", "event": "ora_pg_etl_admin manual__r11_885e8e54303341dc8e131fae4fcc0ce1", "value": "failed", "seconds": 6.74}
+{"time": "2026-12-17T12:52:23.084963+00:00", "event": "wrong database rejected", "operation": "reconcile_release"}
+{"time": "2026-12-17T12:52:33.442873+00:00", "event": "parsed ora_pg_etl_admin", "value": "admin [DEV d7d4fe94b33959e6e0c9f2bccfe0bd210f8c0740a8039b46097072d318a770e6]", "seconds": 9.95}
+{"time": "2026-12-17T12:52:43.695990+00:00", "event": "ora_pg_etl_admin manual__r11_3a2c3d62568c49deb20ea9e0ef1f9d98", "value": "success", "seconds": 6.75}
+{"time": "2026-12-17T12:52:54.433101+00:00", "event": "ora_pg_etl_admin manual__r11_2575a4e367ce48c4918f179186e202c2", "value": "success", "seconds": 6.72}
+{"time": "2026-12-17T12:53:04.801720+00:00", "event": "billing__payments ready", "value": "a073d333ba65416aba554daabe54ace8", "seconds": 9.99}
+{"time": "2026-12-17T12:53:05.065353+00:00", "event": "reconciled original database", "database": "analytics", "records": ["1|billing__payments|ok|2|0|0|0", "2|billing__payments|unknown||||"]}
+{"time": "2026-12-17T12:53:05.294422+00:00", "event": "done", "suite": "reconcile", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T12:53:09.217398+00:00", "event": "sync idle", "value": true, "seconds": 0.26}
+{"time": "2026-12-17T12:53:11.817658+00:00", "event": "crm_labels", "ora_pg_etl_admin": "admin [DEV 793c385f167ec4fddd72f2eaa878170b36c8f1c01be33d7b6bc8d7d254d2a118]", "crm_load_clients": "load [DEV e31bf2e015459dd45afbf9dd1a6df34ef2fe77959c1b25e9921ca325f579082e]", "crm_load_export_results": "load [DEV fdaf9f18524adbe86a49eaa4022430d9df470f4893f47e630103b39e77f2b8f4]", "crm_load_products": "load [DEV 441aef0c87fd6555022f61c69252fdee3629fca9b8900ef1defb37d1203de930]"}
+{"time": "2026-12-17T12:53:34.948904+00:00", "event": "parsed ora_pg_etl_admin", "value": "admin [DEV 793c385f167ec4fddd72f2eaa878170b36c8f1c01be33d7b6bc8d7d254d2a118]", "seconds": 22.99}
+{"time": "2026-12-17T12:53:35.187959+00:00", "event": "parsed crm_load_export_results", "value": "load [DEV fdaf9f18524adbe86a49eaa4022430d9df470f4893f47e630103b39e77f2b8f4]", "seconds": 0.24}
+{"time": "2026-12-17T12:53:35.428315+00:00", "event": "crm__export_results ready", "value": "82b5e89a0b734d0ba2b08aafa122751a", "seconds": 0.24}
+{"time": "2026-12-17T12:53:39.170390+00:00", "event": "export idle", "value": "2026-12-18 00:00:00+00", "seconds": 0.24}
+{"time": "2026-12-17T12:53:46.106914+00:00", "event": "crm_load_export_results manual__r11_1ecc079e525c4683be57f0750674f350", "value": "success", "seconds": 3.48}
+{"time": "2026-12-17T12:53:55.684845+00:00", "event": "crm_load_export_results manual__r11_b5c11c2932494b9589f90ce7c51de17f", "value": "failed", "seconds": 3.54}
+{"time": "2026-12-17T12:53:57.539382+00:00", "event": "split commit", "dag_run": "manual__r11_b5c11c2932494b9589f90ce7c51de17f", "attempt_id": "ef8d3028b69b4844845a8602a0b3b242", "oracle": [[31, "split_481efd28", "2026-01-07 00:00:00.000000"], [32, "elm", "2026-01-08 00:00:00.000000"]], "previous": [[31, "ash", "2026-01-07 00:00:00.000000"], [32, "elm", "2026-01-08 00:00:00.000000"]], "state": {"id": "crm__export_results", "last_watermark": null, "last_load_id": null, "last_run_id": 10, "updated_at": "2026-12-17T12:53:43.202478+00:00"}, "unknown": 12, "counters": [null, null, null, null]}
+{"time": "2026-12-17T12:54:05.286903+00:00", "event": "crm_load_export_results manual__r11_9a76037e16d04b1f89cd1497ba40e29b", "value": "failed", "seconds": 3.54}
+{"time": "2026-12-17T12:54:20.776327+00:00", "event": "ora_pg_etl_admin manual__r11_25f95723b134472ab1e786814951a78c", "value": "success", "seconds": 6.86}
+{"time": "2026-12-17T12:54:32.048421+00:00", "event": "ora_pg_etl_admin manual__r11_5023da18bbcb4b648a8e7ef4a7e50f8c", "value": "success", "seconds": 6.72}
+{"time": "2026-12-17T12:54:44.022825+00:00", "event": "crm_load_export_results manual__r11_03de68d5e0d849a58d7f933214d5c901", "value": "success", "seconds": 3.5}
+{"time": "2026-12-17T12:54:45.056898+00:00", "event": "export recovered", "blocked": "manual__r11_9a76037e16d04b1f89cd1497ba40e29b", "retry": "manual__r11_03de68d5e0d849a58d7f933214d5c901", "run_id": 13, "counters": [0, 0, 0, 0]}
+{"time": "2026-12-17T12:54:51.778921+00:00", "event": "crm_labels", "ora_pg_etl_admin": "admin [DEV c56c9c37bdf0166666fded36d21dfcb037f2ea62be3fe88352fd9d6ebe197abb]", "crm_load_clients": "load [DEV e31bf2e015459dd45afbf9dd1a6df34ef2fe77959c1b25e9921ca325f579082e]", "crm_load_export_results": "load [DEV 1c90d0a634d4a869a13636cc09e9798b7e9d0a5d10ebe866df13c83334d46d58]", "crm_load_products": "load [DEV 441aef0c87fd6555022f61c69252fdee3629fca9b8900ef1defb37d1203de930]", "crm_load_ddl_diff": "load [DEV 79f4c4f9be23160088f6fc6d89e766bc868ac464fcff6a978de25e738a63df93]", "crm_load_ddl_gen": "load [DEV faf668a00bc387ef12fbcefe336c25c203b3a4a87afe0fa79b53930c722e4b32]", "crm_load_ddl_full": "load [DEV 06a62b084033dbb6a5239c19b689a42853a955f2e83713b5fba1e3437b9a1b34]"}
+{"time": "2026-12-17T12:55:08.513109+00:00", "event": "parsed ora_pg_etl_admin", "value": "admin [DEV c56c9c37bdf0166666fded36d21dfcb037f2ea62be3fe88352fd9d6ebe197abb]", "seconds": 16.59}
+{"time": "2026-12-17T12:55:19.337195+00:00", "event": "ora_pg_etl_admin manual__r11_ced4e333d44c443f9d46ec4525760fb5", "value": "success", "seconds": 6.75}
+{"time": "2026-12-17T12:55:20.100753+00:00", "event": "DDL verified", "profile": "History-diff", "columns": [["label", "text", false], ["id", "integer", false], ["load_id", "bigint", true], ["loaded_at", "timestamp with time zone", true], ["row_hash", "text", true]], "keys": []}
+{"time": "2026-12-17T12:55:30.780526+00:00", "event": "ora_pg_etl_admin manual__r11_8af7304f2d664e67a8346d5a73a30f3a", "value": "success", "seconds": 6.72}
+{"time": "2026-12-17T12:55:31.486942+00:00", "event": "DDL verified", "profile": "History-generation", "columns": [["id", "integer", false], ["label", "text", false], ["updated_at", "timestamp without time zone", false], ["load_id", "bigint", true], ["loaded_at", "timestamp with time zone", true]], "keys": []}
+{"time": "2026-12-17T12:55:42.472652+00:00", "event": "ora_pg_etl_admin manual__r11_d61f01a08c4b40688d886c8ca6eba1cf", "value": "success", "seconds": 6.81}
+{"time": "2026-12-17T12:55:43.208389+00:00", "event": "DDL verified", "profile": "State-full", "columns": [["id", "integer", true], ["label", "text", false], ["updated_at", "timestamp without time zone", false]], "keys": ["id"]}
+{"time": "2026-12-17T12:55:46.050442+00:00", "event": "crm_labels", "ora_pg_etl_admin": "admin [DEV ebe707d8adbf82e56e12618fe3814592d7bd9b376219e35c29fb771e48286b93]", "crm_load_clients": "load [DEV e31bf2e015459dd45afbf9dd1a6df34ef2fe77959c1b25e9921ca325f579082e]", "crm_load_export_results": "load [DEV 1c90d0a634d4a869a13636cc09e9798b7e9d0a5d10ebe866df13c83334d46d58]", "crm_load_products": "load [DEV 441aef0c87fd6555022f61c69252fdee3629fca9b8900ef1defb37d1203de930]", "crm_load_fault_in": "load [DEV 56133c20411b5dee54262b15c9eccb2d267d4ed9458ecade4b97751fbaaa8b5e]", "crm_load_fault_out": "load [DEV 5e2915c872cb579b6fa148ff0fa420b6a198d16cf27f4f105e60195ca2265bdb]"}
+{"time": "2026-12-17T12:56:12.525421+00:00", "event": "parsed ora_pg_etl_admin", "value": "admin [DEV ebe707d8adbf82e56e12618fe3814592d7bd9b376219e35c29fb771e48286b93]", "seconds": 26.32}
+{"time": "2026-12-17T12:56:12.763466+00:00", "event": "parsed crm_load_fault_in", "value": "load [DEV 56133c20411b5dee54262b15c9eccb2d267d4ed9458ecade4b97751fbaaa8b5e]", "seconds": 0.24}
+{"time": "2026-12-17T12:56:13.010059+00:00", "event": "parsed crm_load_fault_out", "value": "load [DEV 5e2915c872cb579b6fa148ff0fa420b6a198d16cf27f4f105e60195ca2265bdb]", "seconds": 0.25}
+{"time": "2026-12-17T12:56:16.185699+00:00", "event": "registration", "status": "unknown", "actions": ["apply"], "generation": "835915c301614bb695d1805b703155eb"}
+{"time": "2026-12-17T12:56:19.786412+00:00", "event": "verify_registration", "status": "unknown", "actions": ["check"], "generation": "835915c301614bb695d1805b703155eb"}
+{"time": "2026-12-17T12:56:30.299741+00:00", "event": "ora_pg_etl_admin manual__r11_98dfc4a6785a4065be44ec3d4d6bb668", "value": "success", "seconds": 6.75}
+{"time": "2026-12-17T12:56:30.724043+00:00", "event": "crm__fault_in ready", "value": "bee136fc4ba3489a80e8b95952d975e1", "seconds": 0.23}
+{"time": "2026-12-17T12:56:31.177676+00:00", "event": "registration recovered", "flow": "crm__fault_in", "xmin": "3773", "generation": "bee136fc4ba3489a80e8b95952d975e1", "paused": true}
+{"time": "2026-12-17T12:56:42.077227+00:00", "event": "ora_pg_etl_admin manual__r11_bc4c86dd3bc14c8193a4e2a77722764b", "value": "success", "seconds": 6.8}
+{"time": "2026-12-17T12:56:42.558256+00:00", "event": "crm__fault_out ready", "value": "1a7e0646e7984d4da262c8fe9d9055a1", "seconds": 0.25}
+{"time": "2026-12-17T12:56:45.229464+00:00", "event": "crm_labels", "ora_pg_etl_admin": "admin [DEV ebe707d8adbf82e56e12618fe3814592d7bd9b376219e35c29fb771e48286b93]", "crm_load_clients": "load [DEV e31bf2e015459dd45afbf9dd1a6df34ef2fe77959c1b25e9921ca325f579082e]", "crm_load_export_results": "load [DEV 1c90d0a634d4a869a13636cc09e9798b7e9d0a5d10ebe866df13c83334d46d58]", "crm_load_products": "load [DEV 441aef0c87fd6555022f61c69252fdee3629fca9b8900ef1defb37d1203de930]", "crm_load_fault_in": "load [DEV 8534bdde3e233adba135f3436a61b60447852d1c29f6a61a6b90f097f1f36f04]", "crm_load_fault_out": "load [DEV 534d20d07cf8d1a862effc5ba5433fad05d1e1150f125dfae8aa579976eb7994]"}
+{"time": "2026-12-17T12:56:45.700513+00:00", "event": "parsed crm_load_fault_in", "value": "load [DEV 8534bdde3e233adba135f3436a61b60447852d1c29f6a61a6b90f097f1f36f04]", "seconds": 0.24}
+{"time": "2026-12-17T12:56:46.172917+00:00", "event": "parsed crm_load_fault_out", "value": "load [DEV 534d20d07cf8d1a862effc5ba5433fad05d1e1150f125dfae8aa579976eb7994]", "seconds": 0.24}
+{"time": "2026-12-17T12:56:53.174795+00:00", "event": "crm_load_fault_in scheduled", "value": "scheduled__2026-12-17T00:00:00+00:00", "seconds": 0.25}
+{"time": "2026-12-17T12:56:56.676401+00:00", "event": "crm_load_fault_out scheduled", "value": "scheduled__2026-12-17T00:00:00+00:00", "seconds": 3.5}
+{"time": "2026-12-17T13:07:06.721431+00:00", "event": "crm_load_fault_in manual__r11_957e29ee884942d8aedd3c7e3ca0735c", "value": "failed", "seconds": 597.6}
+{"time": "2026-12-17T13:07:08.054606+00:00", "event": "rollback verified", "flow": "crm__fault_in", "dag_run": "manual__r11_957e29ee884942d8aedd3c7e3ca0735c", "errors": [17, 21, 25], "constraint": "fault_in_check", "state": {"id": "crm__fault_in", "last_watermark": null, "last_load_id": null, "last_run_id": 14, "updated_at": "2026-12-17T12:56:49.809919+00:00"}, "target": [[51, "pen", "2026-02-01 00:00:00.000000"], [52, "paper", "2026-02-02 00:00:00.000000"]]}
+{"time": "2026-12-17T13:07:11.579413+00:00", "event": "crm_load_fault_out manual__r11_df0569a38e9d41149cbc36aaa2a7ff43", "value": "failed", "seconds": 3.52}
+{"time": "2026-12-17T13:07:12.776256+00:00", "event": "rollback verified", "flow": "crm__fault_out", "dag_run": "manual__r11_df0569a38e9d41149cbc36aaa2a7ff43", "errors": [19, 23, 27], "constraint": "FAULT_OUT_CHECK", "state": {"id": "crm__fault_out", "last_watermark": null, "last_load_id": null, "last_run_id": 15, "updated_at": "2026-12-17T12:56:53.457175+00:00"}, "target": [[31, "split_481efd28", "2026-01-07 00:00:00.000000"], [32, "elm", "2026-01-08 00:00:00.000000"]]}
+{"time": "2026-12-17T13:07:22.526556+00:00", "event": "crm_labels", "ora_pg_etl_admin": "admin [DEV d7d4fe94b33959e6e0c9f2bccfe0bd210f8c0740a8039b46097072d318a770e6]", "crm_load_clients": "load [DEV e31bf2e015459dd45afbf9dd1a6df34ef2fe77959c1b25e9921ca325f579082e]", "crm_load_export_results": "load [DEV 1c90d0a634d4a869a13636cc09e9798b7e9d0a5d10ebe866df13c83334d46d58]", "crm_load_products": "load [DEV 441aef0c87fd6555022f61c69252fdee3629fca9b8900ef1defb37d1203de930]"}
+{"time": "2026-12-17T13:07:29.264814+00:00", "event": "parsed ora_pg_etl_admin", "value": "admin [DEV d7d4fe94b33959e6e0c9f2bccfe0bd210f8c0740a8039b46097072d318a770e6]", "seconds": 6.74}
+{"time": "2026-12-17T13:07:35.876259+00:00", "event": "crm__fault_in removed", "value": "bee136fc4ba3489a80e8b95952d975e1", "seconds": 3.47}
+{"time": "2026-12-17T13:07:36.134118+00:00", "event": "crm__fault_out removed", "value": "1a7e0646e7984d4da262c8fe9d9055a1", "seconds": 0.26}
+{"time": "2026-12-17T13:07:36.363444+00:00", "event": "done", "suite": "faults", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T13:08:06.205685+00:00", "event": "crm__clients blocked", "value": "ae4e4f51158048489e8f856f18719feb", "seconds": 29.45}
+{"time": "2026-12-17T13:08:06.438936+00:00", "event": "billing__clients ready", "value": "352a046836774b51a3e171bd8408f247", "seconds": 0.23}
+{"time": "2026-12-17T13:08:07.137287+00:00", "event": "CRM import error", "value": "/opt/airflow/dags/crm/etl/dag_crm_etl.py", "seconds": 0.22}
+{"time": "2026-12-17T13:09:05.772528+00:00", "event": "crm__clients ready", "value": "eaae0fb95cfe4580b419fda1f1c2c378", "seconds": 58.32}
+{"time": "2026-12-17T13:09:05.996317+00:00", "event": "CRM restored", "value": true, "seconds": 0.22}
+{"time": "2026-12-17T13:09:06.181935+00:00", "event": "done", "suite": "isolation", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T13:09:06.404881+00:00", "event": "crm__export_results ready", "value": "184d15153f834804a0b51aceae984590", "seconds": 0.22}
+{"time": "2026-12-17T13:10:05.524545+00:00", "event": "crm__export_results ready", "value": "c9df8fcd52bf4fb7a710d24426cc7692", "seconds": 58.39}
+{"time": "2026-12-17T13:10:05.748345+00:00", "event": "crm__import_results ready", "value": "906169f9c86e4c23a5c37a4fd7b16e0b", "seconds": 0.22}
+{"time": "2026-12-17T13:10:07.954326+00:00", "event": "crm_labels", "ora_pg_etl_admin": "admin [DEV 017cdf00ecab03911d4ae3639275bb84f39433de37fed6e41ff22b69ba3a76d7]", "crm_load_clients": "load [DEV f924b80a7d6f80c40579e6b140578db2464d41cead6453aea9f74cfda03afedf]", "crm_load_export_results": "load [DEV cc29d3a771a28e193b1f894fd7f85bc330412593b158ae9dca78a8bad7747da0]", "crm_load_products": "load [DEV 69564398ec0013f766ee0c827183a6f9873b8d955b8ff803f36c8a631b518c1e]", "crm_load_import_results": "load [DEV 8c4f338b72e00cf90065c7cec50cf1a2edbd944f01e9a71a0c20cf5104a590da]"}
+{"time": "2026-12-17T13:10:31.032488+00:00", "event": "parsed crm_load_export_results", "value": "load [DEV cc29d3a771a28e193b1f894fd7f85bc330412593b158ae9dca78a8bad7747da0]", "seconds": 22.91}
+{"time": "2026-12-17T13:10:40.596860+00:00", "event": "crm_load_export_results manual__r11_5d09dbe2d3dc41cab1ef5a1eea8ce9ac", "value": "success", "seconds": 3.49}
+{"time": "2026-12-17T13:10:43.731052+00:00", "event": "parsed crm_load_import_results", "value": "load [DEV 8c4f338b72e00cf90065c7cec50cf1a2edbd944f01e9a71a0c20cf5104a590da]", "seconds": 0.22}
+{"time": "2026-12-17T13:10:53.586271+00:00", "event": "crm_load_import_results manual__r11_05bb3680fb4d4e43aef8d1b330aa3ec1", "value": "success", "seconds": 3.48}
+{"time": "2026-12-17T13:10:56.954123+00:00", "event": "shared server verified", "records": ["1|crm__products|ok|2|0|0|0", "2|crm__orders|ok|2|0|0|0", "3|crm__orders|ok|0|0|0|0", "4|crm__export_results|ok|2|0|0|0", "5|crm__export_results|ok|0|0|0|0", "6|crm__clients|ok|2|0|0|0", "7|crm__clients|ok|0|0|0|0", "8|crm__products|ok|0|0|0|0", "9|crm__products|unknown||||", "10|crm__export_results|ok|0|0|0|0", "12|crm__export_results|unknown||||", "13|crm__export_results|ok|0|0|0|0", "14|crm__fault_in|ok|2|0|0|0", "15|crm__fault_out|ok|2|0|2|0", "17|crm__fault_in|error|0|0|0|0", "19|crm__fault_out|error|0|0|0|0", "21|crm__fault_in|error|0|0|0|0", "23|crm__fault_out|error|0|0|0|0", "25|crm__fault_in|error|0|0|0|0", "27|crm__fault_out|error|0|0|0|0", "28|crm__export_results|ok|0|1|0|0", "29|crm__import_results|ok|2|0|0|0", "30|crm__import_results|ok|0|0|0|0"]}
+{"time": "2026-12-17T13:10:57.146181+00:00", "event": "done", "suite": "shared", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T13:11:00.317550+00:00", "event": "sync idle", "value": true, "seconds": 0.25}
+{"time": "2026-12-17T13:11:03.453190+00:00", "event": "busy", "states": ["busy", "committed"]}
+{"time": "2026-12-17T13:11:09.877337+00:00", "event": "measure", "cycle_sec": 3.3261, "etl_connections": 8, "etl_execute": 5146, "metadata_execute": 1048, "status": ["committed", "committed"]}
+{"time": "2026-12-17T13:11:12.925587+00:00", "event": "parse", "bag_sec": 0.7878, "dag_count": 103, "crm_sec": 0.0736, "billing_sec": 0.0741, "yaml_per_project": 2, "etl_connections": 0}
+{"time": "2026-12-17T13:11:15.409161+00:00", "event": "measure", "cycle_sec": 0.5301, "etl_connections": 0, "etl_execute": 0, "metadata_execute": 25, "status": ["ok", "ok"]}
+{"time": "2026-12-17T13:11:18.164408+00:00", "event": "parse", "bag_sec": 0.7641, "dag_count": 103, "crm_sec": 0.0732, "billing_sec": 0.0735, "yaml_per_project": 2, "etl_connections": 0}
+{"time": "2026-12-17T13:11:20.537611+00:00", "event": "measure", "cycle_sec": 0.4785, "etl_connections": 0, "etl_execute": 0, "metadata_execute": 25, "status": ["ok", "ok"]}
+{"time": "2026-12-17T13:11:23.344357+00:00", "event": "parse", "bag_sec": 0.7648, "dag_count": 103, "crm_sec": 0.083, "billing_sec": 0.0726, "yaml_per_project": 2, "etl_connections": 0}
+{"time": "2026-12-17T13:11:25.833089+00:00", "event": "measure", "cycle_sec": 0.4859, "etl_connections": 0, "etl_execute": 0, "metadata_execute": 25, "status": ["ok", "ok"]}
+{"time": "2026-12-17T13:11:28.791786+00:00", "event": "measure", "cycle_sec": 0.9065, "etl_connections": 4, "etl_execute": 74, "metadata_execute": 42, "status": ["ok", "committed"]}
+{"time": "2026-12-17T13:11:35.737785+00:00", "event": "100 paused", "value": true, "seconds": 6.71}
+{"time": "2026-12-17T13:11:35.737850+00:00", "event": "bench verified", "rows": 100, "changed": 1}
+{"time": "2026-12-17T13:11:35.950109+00:00", "event": "done", "suite": "bench", "container": "ec03f0d0e62d75050661e6b4c24598b3dea9cd009f7837416ae0768546f1f4d1 2026-12-17T12:40:23.480758095Z"}
+{"time": "2026-12-17T12:55:50.427638+00:00", "event": "start", "container": "aef9e32810b7c049bd017d693ed7d73c03216d5aa3bba7a615b6bce78a229831 2026-12-17T12:54:31.104247968Z"}
+{"time": "2026-12-17T12:55:50.671733+00:00", "event": "crm__clients ready", "value": "d2b1f590134a4b26bee155638996dcb2", "seconds": 0.24}
+{"time": "2026-12-17T12:59:57.411318+00:00", "event": "neighbor parsed", "value": true, "seconds": 233.96}
+{"time": "2026-12-17T13:00:08.482789+00:00", "event": "reporting_sample manual__r11_cbe5d28471f7496f91ddf0365165ac1c", "value": "success", "seconds": 3.52}
+{"time": "2026-12-17T13:00:18.926338+00:00", "event": "ora_pg_etl_sync manual__r11_40fcc84938a34fd69812d9c80049844d", "value": "success", "seconds": 6.82}
+{"time": "2026-12-17T13:00:19.673741+00:00", "event": "neighbor unchanged", "service": "ora_pg_etl_sync", "paused": false}
+{"time": "2026-12-17T13:00:30.093733+00:00", "event": "ora_pg_etl_admin manual__r11_5bc96a3afecf44909a703473cb69956e", "value": "success", "seconds": 6.78}
+{"time": "2026-12-17T13:00:30.797326+00:00", "event": "neighbor unchanged", "service": "ora_pg_etl_admin", "paused": false}
+{"time": "2026-12-17T13:00:44.433899+00:00", "event": "ora_pg_etl_sync manual__r11_b8021866053b447e9ea9241ee687b7a6", "value": "success", "seconds": 6.75}
+{"time": "2026-12-17T13:00:45.180893+00:00", "event": "neighbor unchanged", "service": "ora_pg_etl_sync", "paused": true}
+{"time": "2026-12-17T13:00:55.919503+00:00", "event": "ora_pg_etl_admin manual__r11_e22658be1f1d460083b62180e6cae6e2", "value": "success", "seconds": 6.71}
+{"time": "2026-12-17T13:00:56.623659+00:00", "event": "neighbor unchanged", "service": "ora_pg_etl_admin", "paused": true}
+{"time": "2026-12-17T13:01:07.106026+00:00", "event": "reporting_sample manual__r11_cf4bf3d114ac48b6b56455365e9f56f0", "value": "success", "seconds": 3.51}
+{"time": "2026-12-17T13:01:11.004719+00:00", "event": "done", "suite": "neighbors", "container": "aef9e32810b7c049bd017d693ed7d73c03216d5aa3bba7a615b6bce78a229831 2026-12-17T12:54:31.104247968Z"}

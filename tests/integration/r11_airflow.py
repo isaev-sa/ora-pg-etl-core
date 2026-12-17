@@ -127,6 +127,51 @@ def scheduled(dag):
         "AND state='success' ORDER BY id DESC LIMIT 1"))
 
 
+def neighbors():
+    """Запускает соседний DAG до и после sync и check, сверяет паузу и метаданные."""
+    name = "reporting_sample"
+    path = DAGS / "reporting_sample.py"
+    assert not path.exists()
+    assert meta("SELECT count(*) FROM dag WHERE dag_id='reporting_sample'") == "0"
+    assert meta("SELECT count(*) FROM variable WHERE key='reporting_sample'") == "0"
+    assert meta("SELECT count(*) FROM connection WHERE conn_id='reporting_sample'") == "0"
+    execute("airflow", "airflow", "variables", "set", name, "reports")
+    execute("airflow", "airflow", "connections", "add", name, "--conn-type", "generic",
+            "--conn-host", "reports.invalid")
+    metadata = """
+        SELECT 'variable', key, xmin FROM variable WHERE key IN ('environment','reporting_sample')
+        UNION ALL SELECT 'connection', conn_id, xmin FROM connection WHERE conn_id='reporting_sample'
+        ORDER BY 1, 2
+    """
+    before = meta(metadata)
+    assert len(before.splitlines()) == 3
+    state = "SELECT is_paused FROM dag WHERE dag_id='reporting_sample' AND is_active"
+
+    def check_services(paused):
+        for service, conf in ((SYNC, {}), (ADMIN, dict(operation="check", project="crm"))):
+            trigger(service, conf)
+            assert meta(state) == ("t" if paused else "f"), (service, paused)
+            assert meta(metadata) == before
+            assert meta("SELECT count(*) FROM import_error") == "0"
+            log("neighbor unchanged", service=service, paused=paused)
+
+    with path.open("x", encoding="utf-8") as target:
+        target.write(Path(__file__).with_name("neighbor_dag.py").read_text(encoding="utf-8"))
+    try:
+        # Новый файл обнаруживается при очередном обходе каталога DAG (до пяти минут).
+        wait("neighbor parsed", lambda: meta(state) == "t", timeout=420)
+        pause(name, False)
+        trigger(name)
+        check_services(paused=False)
+        pause(name)
+        check_services(paused=True)
+        pause(name, False)
+        trigger(name)
+        pause(name)
+    finally:
+        path.unlink()
+
+
 def flow_suite():
     """Проверяет добавление, два cron, ручной запуск, ожидание БД и смену допуска."""
     base = yaml.safe_load(CRM.read_text(encoding="utf-8"))
@@ -204,9 +249,7 @@ def flow_suite():
 def probe(mode):
     """Выполняет контрольную пробу без добавления файлов в каталог DAG."""
     source = Path(__file__).with_name("r11_probe.py").read_text(encoding="utf-8")
-    admin_modes = ("measure", "busy", "registration", "verify_registration")
-    binary = "/opt/airflow/admin/bin/python" if mode in admin_modes else "python"
-    output = execute("airflow", binary, "-", mode, sql=source)
+    output = execute("airflow", "python", "-", mode, sql=source)
     line, = [row for row in output.splitlines() if row.startswith("RESULT ")]
     result = json.loads(line[7:])
     log(mode, **result)
@@ -454,8 +497,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xe", action="store_true")
-    suites = dict(flows=flow_suite, admin=admin_suite, reconcile=reconcile_scope, faults=fault_suite,
-                  isolation=isolation, shared=shared_server, bench=benchmark)
+    suites = dict(neighbors=neighbors, flows=flow_suite, admin=admin_suite, reconcile=reconcile_scope,
+                  faults=fault_suite, isolation=isolation, shared=shared_server, bench=benchmark)
     parser.add_argument("--suite", choices=("all", *suites), default="all")
     args = parser.parse_args()
     if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):

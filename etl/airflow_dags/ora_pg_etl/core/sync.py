@@ -4,7 +4,6 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 
 from . import runtime
@@ -239,6 +238,10 @@ def _run(root, run_id):
 
 
 def _external(root, run_id):
+    import sys
+
+    # ExternalPythonOperator переносит только эту функцию в отдельный процесс.
+    sys.path.append(root)
     from ora_pg_etl.core.sync import _run
     _run(root, run_id)
 
@@ -261,7 +264,7 @@ def build_sync(dags_root):
     ) as dag:
         ExternalPythonOperator(
             task_id="sync", task_display_name=snapshot.binding.task_display_name("sync"),
-            python=os.environ.get("ORA_PG_ETL_ADMIN_PYTHON", "/opt/airflow/admin/bin/python"),
+            python=runtime.admin_python(),
             python_callable=_external, op_args=[str(root)], retries=0,
             do_xcom_push=False, show_return_value_in_logs=False,
         )
