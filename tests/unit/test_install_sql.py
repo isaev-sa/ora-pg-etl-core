@@ -1,0 +1,79 @@
+"""Проверяет поставку автономного SQL без запуска PostgreSQL."""
+
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import re
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from tools import build_install_sql as installer
+
+
+class InstallSQL(unittest.TestCase):
+    def source_copy(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for name in installer.SOURCES:
+            shutil.copyfile(installer.SQL / name, root / name)
+        return root
+
+    def test_current_file(self):
+        self.assertTrue(
+            installer.OUTPUT.read_bytes() == installer.build().encode("utf-8"),
+            "Пересоберите etl/sql/install.sql командой python tools/build_install_sql.py",
+        )
+
+    def test_unchanged_definitions(self):
+        # Вложенные строки, комментарии и COMMIT должны остаться частью исходных тел.
+        source = "\n".join((installer.SQL / name).read_text(encoding="utf-8")
+                           for name in installer.SOURCES)
+        script = installer.OUTPUT.read_text(encoding="utf-8")
+        definitions = re.compile(r"CREATE OR REPLACE (?:FUNCTION|PROCEDURE) .*?\$\$;", re.S)
+        expected = definitions.findall(source)
+        self.assertTrue(expected)
+        self.assertEqual(definitions.findall(script), expected)
+
+    def test_new_sql_around_psql_commands(self):
+        root = self.source_copy()
+        schema = root / "01_schema.sql"
+        original = schema.read_text(encoding="utf-8")
+        command = "SET LOCAL lock_timeout = '5s';\n"
+        schema.write_text(command + original, encoding="utf-8")
+        result = installer.build(root)
+        self.assertLess(result.index(command), result.index("CREATE ROLE"))
+
+        # При изменении самого блока нельзя молча потерять новую команду.
+        schema.write_text(original.replace("SELECT format(", command + "SELECT format("),
+                          encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "блок psql"):
+            installer.build(root)
+
+    def test_role_commands_with_comments(self):
+        root = self.source_copy()
+        source = root / "03_load_pg2oracle.sql"
+        original = source.read_text(encoding="utf-8")
+        source.write_text("-- Владелец\n" + original.replace("RESET ROLE;", "/* Возврат */ RESET ROLE;"),
+                          encoding="utf-8")
+        result = installer.build(root)
+        self.assertEqual(result.count("SET LOCAL ROLE %I"), 4)
+        self.assertEqual(result.count("set_config('role', v_original_role, true)"), 4)
+        source.write_text(original.replace("RESET ROLE;", ""), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "восстановление роли"):
+            installer.build(root)
+
+    def test_check_never_writes(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "install.sql"
+            with (patch.object(installer, "OUTPUT", output),
+                  patch.object(sys, "argv", ["build_install_sql.py", "--check"]),
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(installer.main(), 1)
+                self.assertFalse(output.exists())
+                output.write_bytes(b"old")
+                self.assertEqual(installer.main(), 1)
+                self.assertEqual(output.read_bytes(), b"old")
+                output.write_bytes(installer.build().encode("utf-8"))
+                self.assertEqual(installer.main(), 0)
