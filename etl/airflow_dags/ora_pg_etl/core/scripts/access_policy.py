@@ -9,6 +9,9 @@ import re
 from .config import _RELATION, _qualified
 
 
+ROLE_MODES = ("split", "single")
+
+
 class PolicyError(ValueError):
     """Отказ без включения значений из файла или ответа сервера."""
 
@@ -66,6 +69,8 @@ class Binding:
 
 @dataclass(frozen=True)
 class Rule:
+    """Правило после проверки. В single обе операции используют один ID и отпечаток."""
+
     project: str
     env: str
     postgres: str
@@ -82,6 +87,7 @@ class Rule:
     # Система и PDB задаются доверенной командой. Даже при прежних именах
     # сервера и таблицы их смена должна отменять прежнее подтверждение.
     destinations: tuple[tuple[str, str, str], ...]
+    role_mode: str = "split"
 
     @property
     def identity(self):
@@ -134,6 +140,23 @@ def load_policy(path: str | Path) -> tuple[Rule, ...]:
     return parse_policy(content)
 
 
+def _normalize_logins(row):
+    _require(isinstance(row, dict), "состав полей")
+    mode = row.setdefault("role_mode", "split")
+    _require(mode in ROLE_MODES, "неизвестный role_mode")
+    common = "project env postgres installation database role_mode conn_id sources targets reads writes"
+    if mode == "single":
+        # На входе запрещаем даже пустые поля split. Внутри пакета проверка
+        # каждого сеанса по его назначению остаётся общей для двух режимов.
+        _fields(row, common + " login_sha256")
+        digest = row.pop("login_sha256")
+        row.update(admin_conn_id=row["conn_id"], runner_sha256=digest, admin_sha256=digest)
+        return (("single", row["conn_id"], digest),)
+    _fields(row, common + " admin_conn_id runner_sha256 admin_sha256")
+    return (("runner", row["conn_id"], row["runner_sha256"]),
+            ("admin", row["admin_conn_id"], row["admin_sha256"]))
+
+
 def parse_policy(content: bytes) -> tuple[Rule, ...]:
     """Проверяет снимок политики в UTF-8, возвращает правила или вызывает PolicyError."""
     try:
@@ -142,20 +165,19 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
         raise PolicyError("Ошибка чтения политики доступа") from None
     _require(isinstance(rows, list) and rows, "список разрешений")
     rules, sessions, physical, objects, servers, databases = {}, {}, {}, {}, {}, {}
-    roles = {}
+    roles, single_connections = {}, {}
     for row in rows:
-        _fields(row, "project env postgres installation database conn_id admin_conn_id "
-                     "runner_sha256 admin_sha256 sources targets reads writes")
+        logins = _normalize_logins(row)
         key = tuple(_token(row[k]) for k in ("project", "env", "postgres"))
         _require(key not in rules and row["env"] in ("DEV", "STAGE", "PROD"), "маршрут")
         db = _token(row["installation"]), _string(row["database"])
-        _unique(databases, db, row["env"], "среда БД")
-        for kind, prefix in (("runner", ""), ("admin", "admin_")):
-            digest = row[kind + "_sha256"]
+        _unique(databases, db, (row["env"], row["role_mode"]), "среда БД или role_mode")
+        for kind, conn_id, digest in logins:
             _require(isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest), "SHA-256 роли")
             _unique(roles, (db, digest), kind, "разделение ролей")
-            _unique(sessions, _token(row[prefix + "conn_id"]),
-                    (db, kind, digest), "назначение Connection")
+            _unique(sessions, _token(conn_id), (db, kind, digest), "назначение Connection")
+            if kind == "single":
+                _unique(single_connections, db, conn_id, "разные Connection для БД в single")
         values = dict(row, sources=_schemas(row["sources"]), targets=_schemas(row["targets"]))
         destinations = set()
         for mode in ("reads", "writes"):
@@ -184,13 +206,22 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
     return tuple(rules.values())
 
 
+def connection_rule(policy, *, project, env, postgres, conn_id, admin_conn_id, role_mode) -> Rule:
+    """Возвращает согласованное правило логической БД или вызывает PolicyError."""
+    rule = next((r for r in policy if (r.project, r.env, r.postgres) == (project, env, postgres)), None)
+    _require(rule is not None, "проект, среда или БД")
+    _require(rule.role_mode == role_mode, "расхождение role_mode в YAML и политике")
+    _require((rule.conn_id, rule.admin_conn_id) == (conn_id, admin_conn_id), "подключения к БД")
+    return rule
+
+
 def authorize(policy, *, project, env, postgres, conn_id, admin_conn_id, flow_id,
-              direction, source, target, retention=False) -> Grant:
+              direction, source, target, retention=False, role_mode="split") -> Grant:
     """Разрешает эффективное направление и объекты до подключения или вызывает PolicyError."""
-    rule = next((r for r in policy if (r.project, r.env, r.postgres, r.conn_id, r.admin_conn_id)
-                 == (project, env, postgres, conn_id, admin_conn_id)), None)
-    _require(rule and isinstance(flow_id, str) and flow_id.startswith(project + "__")
-             and len(flow_id) > len(project) + 2, "проект, поток или пара подключений")
+    rule = connection_rule(policy, project=project, env=env, postgres=postgres,
+                           conn_id=conn_id, admin_conn_id=admin_conn_id, role_mode=role_mode)
+    _require(isinstance(flow_id, str) and flow_id.startswith(project + "__")
+             and len(flow_id) > len(project) + 2, "проект или поток")
     src, dst = relation(source), relation(target)
     _require(src[0] in rule.sources and dst[0] in rule.targets, "схема вне проекта")
     _require(direction == "oracle2pg" and rule.reads or

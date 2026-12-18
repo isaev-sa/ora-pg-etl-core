@@ -76,6 +76,31 @@ class Cycles(unittest.TestCase):
         self.assertEqual([c[3] for c in self.calls], [{old.flow_id}]*2)
         self.assertNotEqual(self.memory[old.flow_id].generation, old.generation)
 
+    def test_role_mode_change_only_replaces_affected_generations(self):
+        original = self.snapshot
+        billing, crm = original.projects
+        key = "billing__payments"
+        # Имя БД и подключение исполнителя прежние. Меняются режим и
+        # административное подключение только у analytics.
+        flows = tuple(replace(f, role_mode="single", admin_conn_id=f.planning.postgres_conn_id)
+                      if f.table.id == key else f for f in billing.flows)
+        policy = tuple(replace(r, role_mode="single", admin_conn_id=r.conn_id, admin_sha256=r.runner_sha256)
+                       if r.env == "DEV" and r.postgres == "analytics" else r for r in original.policy)
+        single = replace(original, projects=(replace(billing, flows=flows), crm), policy=policy)
+        self.cycle()
+        for snapshot in (single, original):
+            previous = self.memory.copy()
+            self.snapshot = snapshot
+            self.assertTrue(all(r.ok for r in self.cycle()))
+            self.assertEqual([c[0] for c in self.calls], ["apply", "check"])
+            self.assertEqual(self.paused, {key})
+            self.assertEqual({k for k in previous if previous[k] != self.memory[k]}, {key})
+            self.assertEqual(self.memory[key].phase, "ready")
+            self.assertNotEqual(self.memory[key].generation, previous[key].generation)
+            self.assertNotEqual(self.memory[key].registration, previous[key].registration)
+            self.cycle()
+            self.assertFalse(self.calls or self.paused)
+
     def test_partial_failure_check_first(self):
         self.status["check", "analytics"] = "failed"
         self.assertFalse(all(r.ok for r in self.cycle()))

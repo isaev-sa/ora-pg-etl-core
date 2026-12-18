@@ -64,7 +64,7 @@ class TestAdmin(unittest.TestCase):
 
     def test_untrusted_conf(self):
         for key in ("sql", "path", "role", "operator", "env", "environment", "conn_id",
-                    "admin_conn_id", "python", "attempt_id", "confirmed"):
+                    "admin_conn_id", "role_mode", "python", "attempt_id", "confirmed"):
             with self.subTest(key=key):
                 self.reject(_APPLY | {key: "private"})
         for options in (

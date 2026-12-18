@@ -35,24 +35,31 @@ def _verify(cur, rule, *, admin):
 
     cur.execute("SET LOCAL search_path = pg_catalog, pg_temp")
     cur.execute(SESSION_SQL)
-    verify_session(rule, cur.fetchone(), admin=admin)
+    facts = cur.fetchone()
+    verify_session(rule, facts, admin=admin)
+    return facts[2]
 
 
-def _open_pair(connect, rule):
+def _open_registration(connect, rule):
+    if rule.role_mode == "single":
+        return connect(rule.conn_id), None
+    if rule.role_mode != "split":
+        raise DatabaseError("Неизвестный режим подключения")
     # Не запрашиваем административное подключение при подмене runner.
     with closing(connect(rule.conn_id)) as runner:
         runner.set_session(readonly=True, autocommit=False)
         with runner.cursor() as cur:
-            _verify(cur, rule, admin=False)
+            login = _verify(cur, rule, admin=False)
         runner.rollback()
-    return connect(rule.admin_conn_id)
+    return connect(rule.admin_conn_id), login
 
 
 @contextmanager
 def transaction(*, connect, rule, readonly=True):
-    """Выдаёт курсор владельца и закрывает оба сеанса после выхода.
+    """Выдаёт курсор владельца после проверки сеансов, режима БД и прав.
 
     Требует правило политики и фабрику свежих подключений по ID.
+    В split предварительно проверяет отдельный сеанс исполнителя.
     DatabaseError различает занятость, подтверждённый откат и потерю
     ответа на COMMIT.
     """
@@ -60,12 +67,12 @@ def transaction(*, connect, rule, readonly=True):
         raise DatabaseError("Для проекта нужны фабрика подключений и правило доступа")
     conn = None
     try:
-        conn = _open_pair(connect, rule)
+        conn, runner_login = _open_registration(connect, rule)
         conn.set_session(isolation_level="READ COMMITTED", readonly=readonly, autocommit=False)
         try:
             with conn.cursor() as cur:
-                _verify(cur, rule, admin=True)
-                assume_owner(cur)
+                login = _verify(cur, rule, admin=True)
+                assume_owner(cur, rule.role_mode, login, runner_login)
                 # Старое ядро с отключённой проверкой привязки нельзя
                 # регистрировать даже при совпадении объектов и подключений.
                 cur.execute("SELECT project_mode FROM etl.oracle_policy")
@@ -91,7 +98,7 @@ def transaction(*, connect, rule, readonly=True):
         code = exc.pgcode or "соединение"
         raise DatabaseError(f"PostgreSQL ({code}). Проверьте подключение, права и состояние БД.") from None
     except Exception:
-        raise DatabaseError("Проверьте доступ и идентичность пары подключений.") from None
+        raise DatabaseError("Проверьте доступ, идентичность БД и логины подключений.") from None
     finally:
         if conn is not None:
             # Ошибка закрытия уже подтверждённую фиксацию не отменяет.
@@ -99,25 +106,111 @@ def transaction(*, connect, rule, readonly=True):
                 conn.close()
 
 
-def assume_owner(cur):
-    """Переходит в роль общего владельца объектов ядра или вызывает DatabaseError."""
+def assume_owner(cur, role_mode, login, runner_login):
+    """Проверяет установку от владельца. Переходит в его роль только в split.
+
+    При расхождении владельцев, ролей или прав вызывает DatabaseError до
+    регистрации. Имена логинов поступают из проверенных сеансов.
+    """
+    # Администратору достаточно SET на владельца. Поиск через regprocedure
+    # до перехода потребовал бы ещё прямого USAGE на схему.
     cur.execute("""
         SET LOCAL search_path = pg_catalog, pg_temp;
         SET LOCAL row_security = off;
         SET LOCAL IntervalStyle = postgres;
         SET LOCAL TimeZone = 'UTC';
         SET LOCAL lock_timeout = '3s';
-        SELECT r.rolname FROM pg_proc p
-        JOIN pg_roles r ON r.oid = p.proowner
-        JOIN pg_namespace n ON n.oid = p.pronamespace AND n.nspowner = p.proowner
-        JOIN pg_class c ON c.relnamespace = n.oid AND c.relowner = p.proowner
-        WHERE p.oid = 'etl.load(text,text,text,text)'::regprocedure AND p.prosecdef
-          AND c.relname = 'table_config' AND c.relkind = 'r'
+        SELECT r.rolname, pg_has_role(session_user, r.oid, 'SET')
+        FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+        JOIN pg_proc p ON p.pronamespace = n.oid AND p.proowner = n.nspowner
+        WHERE n.nspname = 'etl' AND p.proname = 'load' AND p.prokind = 'p' AND p.prosecdef
+          AND p.pronargs = 4 AND 'text'::regtype = ALL(p.proargtypes)
+          AND 4 = (SELECT count(*) FROM pg_class c
+                   WHERE c.relnamespace = n.oid AND c.relowner = n.nspowner AND c.relkind = 'r'
+                     AND c.relname IN ('table_config', 'oracle_policy', 'core_version', 'schema_migrations'))
     """)
-    owner = cur.fetchone()
-    if not owner:
-        raise DatabaseError("Не найден общий владелец etl, etl.load и etl.table_config")
-    cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner[0])))
+    row = cur.fetchone()
+    if not row:
+        raise DatabaseError("Не найден общий владелец схемы etl, etl.load и таблиц ядра")
+    owner, can_set = row
+    if role_mode == "single":
+        if owner != login:
+            raise DatabaseError("В single логин должен быть владельцем ядра")
+    elif role_mode == "split" and can_set is True:
+        cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
+    else:
+        raise DatabaseError("В split администратору требуется право SET на владельца ядра")
+
+    cur.execute("""
+        SELECT role_mode, owner_role, runner_role, current_user, singleton AND schema_revision >= 3
+        FROM etl.core_version
+    """)
+    versions = cur.fetchall()
+    if len(versions) != 1 or versions[0][4] is not True:
+        raise DatabaseError("Требуется одна запись версии ядра с режимом установки")
+    mode, saved_owner, runner, current, _ = versions[0]
+    if (mode != role_mode or saved_owner != owner or current != owner
+            or (owner == runner) != (mode == "single")):
+        raise DatabaseError("Режим или роли etl.core_version расходятся с политикой и владельцем")
+    _check_runner(cur, login if mode == "single" else runner_login, runner, mode)
+
+
+def _check_runner(cur, login, runner, mode):
+    # Владелец тоже может отозвать у себя USAGE и EXECUTE. В split проверяем
+    # и роль, и логин. ADMIN позволяет выдать себе роль, в том числе через
+    # наследуемую группу. Для SET требуется собственное право перехода.
+    cur.execute("""
+        WITH RECURSIVE principals AS (
+            SELECT l.oid AS login_oid, r.oid AS runner_oid
+            FROM pg_roles l, pg_roles r
+            WHERE l.rolname::text = %s AND r.rolname::text = %s
+        ), actors(oid) AS (
+            SELECT login_oid FROM principals UNION SELECT runner_oid FROM principals
+        ), reachable(oid) AS (
+            SELECT oid FROM actors WHERE %s = 'split'
+            UNION
+            SELECT m.roleid FROM pg_auth_members m JOIN reachable r
+                ON (m.member = r.oid AND m.set_option)
+                OR (m.admin_option AND pg_has_role(r.oid, m.member, 'USAGE'))
+        ), api(routine) AS (
+            VALUES ('etl.load(text,text,text,text)'::regprocedure),
+                   ('etl.retention(text)'::regprocedure),
+                   ('etl.retention_batch(text,timestamptz,text)'::regprocedure),
+                   ('etl.log_load_error(text,timestamptz,text,text,text,text)'::regprocedure)
+        )
+        SELECT pg_has_role(i.login_oid, i.runner_oid, 'USAGE')
+           AND NOT EXISTS (
+               SELECT FROM actors a
+               WHERE has_schema_privilege(a.oid, n.oid, 'USAGE') IS NOT TRUE
+                  OR EXISTS (SELECT FROM api WHERE has_function_privilege(a.oid, routine, 'EXECUTE') IS NOT TRUE)
+           )
+           AND NOT EXISTS (
+               SELECT FROM pg_roles a JOIN reachable USING (oid)
+               WHERE a.rolsuper
+                   OR pg_has_role(a.oid, n.nspowner, 'USAGE')
+                   OR EXISTS (SELECT FROM pg_roles powerful
+                              WHERE powerful.rolname IN ('pg_read_all_data', 'pg_write_all_data', 'pg_maintain',
+                                      'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
+                                AND pg_has_role(a.oid, powerful.oid, 'USAGE'))
+                   OR has_schema_privilege(a.oid, n.oid, 'CREATE,USAGE WITH GRANT OPTION')
+                   OR EXISTS (SELECT FROM pg_type t WHERE t.typnamespace = n.oid
+                              AND has_type_privilege(a.oid, t.oid, 'USAGE'))
+                   OR EXISTS (
+                        SELECT FROM pg_class c WHERE c.relnamespace = n.oid AND CASE
+                            WHEN c.relkind = 'S' THEN has_sequence_privilege(a.oid, c.oid, 'SELECT,UPDATE,USAGE')
+                            WHEN c.relkind IN ('r','v','m','f','p') THEN
+                                has_any_column_privilege(a.oid, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+                                OR has_table_privilege(a.oid, c.oid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+                        END)
+                   OR EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace = n.oid
+                              AND has_function_privilege(a.oid, p.oid, 'EXECUTE')
+                              AND (p.oid NOT IN (SELECT routine FROM api)
+                                OR has_function_privilege(a.oid, p.oid, 'EXECUTE WITH GRANT OPTION')))
+           )
+        FROM principals i, pg_namespace n WHERE n.nspname = 'etl'
+    """, (login, runner, mode))
+    if cur.fetchone() != (True,):
+        raise DatabaseError("Проверьте права роли исполнителя и её логина")
 
 
 @dataclass

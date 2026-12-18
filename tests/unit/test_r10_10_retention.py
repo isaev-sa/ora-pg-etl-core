@@ -106,8 +106,11 @@ class RetentionTest(unittest.TestCase):
         return [t.python_callable for t in dag.tasks[1:]]
 
     def runner(self, env="DEV", db="dwh", route="crm", locked=True):
-        facts = (f"r10-{env.lower()}-{db}", db, "r10_" + route, "r10_" + route)
-        self.cursor.fetchone.side_effect = [facts, (locked,)]
+        login = "airflow_fdw" if (env, route) == ("STAGE", "analytics") else "r10_" + route
+        facts = (f"r10-{env.lower()}-{db}", db, login, login)
+        self.cursor.fetchone.side_effect = [facts, (True,), (locked,)]
+        if (env, route) == ("STAGE", "analytics"):
+            self.cursor.fetchall.return_value = [("single", login, login, True)]
 
     def test_routes_and_order_across_databases(self):
         def configure(rows):
@@ -126,9 +129,26 @@ class RetentionTest(unittest.TestCase):
                 ("billing__clients", "billing__payments", "crm__clients"), strict=True,
             ):
                 self.hook.reset_mock()
+                if (env, route) == ("STAGE", "analytics"):
+                    self.cursor.fetchone.side_effect = [("r10-stage-analytics", db, "r10_analytics", "r10_analytics")]
+                    with self.assertRaises(self.factory.PolicyError):
+                        action(run_id="run")
+                    self.cursor.execute.assert_called_once_with(self.runtime.access.SESSION_SQL)
+                    self.hook.reset_mock()
+                    self.runner(env, db, route)
+                    self.cursor.fetchall.return_value = [("split", "airflow_fdw", "runner", True)]
+                    with self.assertRaises(self.factory.PolicyError):
+                        action(run_id="run")
+                    self.cursor.execute.assert_called_with(self.runtime._SINGLE_SQL)
+                    self.hook.reset_mock()
                 self.runner(env, db, route)
                 action(run_id="run")
                 self.hook.assert_called_once_with(postgres_conn_id=f"pg_{route}_{env.lower()}")
+                mode = "single" if (env, route) == ("STAGE", "analytics") else "split"
+                self.cursor.execute.assert_any_call(self.runtime._EXECUTOR_SQL, (mode,))
+                self.assertEqual(call(self.runtime._SINGLE_SQL) in self.cursor.execute.call_args_list,
+                                 mode == "single")
+                self.conn.set_session.assert_called_once_with(isolation_level="READ COMMITTED", autocommit=True)
                 self.cursor.execute.assert_called_with("CALL etl.retention(%s)", (flow,))
 
     def test_no_rules(self):
@@ -295,7 +315,7 @@ class RetentionTest(unittest.TestCase):
         for error in (None, failure):
             self.hook.reset_mock()
             self.runner()
-            self.cursor.execute.side_effect = [None, None, error]
+            self.cursor.execute.side_effect = [None, None, None, error]
             if error:
                 with self.assertRaisesRegex(RuntimeError, "23503") as raised:
                     clean(run_id="run")
@@ -307,6 +327,8 @@ class RetentionTest(unittest.TestCase):
                 call().get_conn().set_session(isolation_level="READ COMMITTED", autocommit=True),
                 call().get_conn().cursor(),
                 call().get_conn().cursor().execute(self.runtime.access.SESSION_SQL),
+                call().get_conn().cursor().fetchone(),
+                call().get_conn().cursor().execute(self.runtime._EXECUTOR_SQL, ("split",)),
                 call().get_conn().cursor().fetchone(),
                 call().get_conn().cursor().execute(
                     "SELECT pg_catalog.pg_try_advisory_lock_shared(pg_catalog.hashtextextended(%s, 0))",

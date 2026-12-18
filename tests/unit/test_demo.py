@@ -29,13 +29,15 @@ class Demo(unittest.TestCase):
         for entry in flows:
             self.assertTrue(entry.table.enabled)
             self.assertTrue(asdict(entry.table).keys().isdisjoint(
-                {"postgres", "admin_conn_id", "project", "env", "dag_id", *asdict(entry.planning)}))
+                {"postgres", "role_mode", "admin_conn_id", "project", "env", "dag_id", *asdict(entry.planning)}))
             self.assertEqual(entry.retention_task_id, "clean_" + entry.table.id)
             analytics = entry.table.id == "billing__payments"
             connection = "analytics" if analytics else entry.project
             self.assertEqual(entry.postgres, "analytics" if analytics else "dwh")
             self.assertEqual(entry.planning.postgres_conn_id, f"pg_{connection}_{entry.env.lower()}")
-            self.assertEqual(entry.admin_conn_id, entry.planning.postgres_conn_id + "_admin")
+            single = analytics and entry.env == "STAGE"
+            self.assertEqual(entry.role_mode, "single" if single else "split")
+            self.assertEqual(entry.admin_conn_id, entry.planning.postgres_conn_id + ("" if single else "_admin"))
         for env, schedule, interval, batch in (("DEV", "0 9 * * *", "3 days", 1000),
                                                 ("STAGE", "0 */3 * * *", "7 days", 10000),
                                                 ("PROD", "*/15 * * * *", "365 days", 50000)):

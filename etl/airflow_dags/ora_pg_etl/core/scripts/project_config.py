@@ -15,13 +15,12 @@ from .config import ConfigError, Planning, TableConfig
 ENVIRONMENTS = ("DEV", "STAGE", "PROD")
 SERVICE_DAGS = frozenset({"ora_pg_etl_admin", "ora_pg_etl_retention", "ora_pg_etl_sync"})
 _FIELDS = (config._FIELDS.keys() - {"postgres_conn_id"}) | {"postgres"}
-_PAIR = ("conn_id", "admin_conn_id")
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
 class ProjectIntegration:
-    """Поток в одной среде. В ядро передаётся только table, в задачу — runner из planning."""
+    """Поток в одной среде. В single для регистрации используется тот же ID из planning."""
 
     project: str
     env: str
@@ -30,6 +29,7 @@ class ProjectIntegration:
     postgres: str
     admin_conn_id: str
     dag_id: str
+    role_mode: str = "split"
 
     @property
     def retention_task_id(self) -> str:
@@ -108,8 +108,33 @@ def _rows(node: Node | None, location: str, project: str, *, base: bool) -> dict
     return result
 
 
-def _connections(node: Node, merged: dict[str, dict], path: Path) -> dict[str, tuple[str, str]]:
-    # Проверяем и неиспользуемые пары. Для занятой БД указываем потоки,
+def _connection(settings: Node, where: str) -> tuple[str, str, str]:
+    fields = _mapping(settings, where, ("conn_id", "admin_conn_id", "role_mode"))
+    mode = fields.get("role_mode")
+    if mode is not None and (not config._string(mode) or mode.value not in access.ROLE_MODES):
+        raise ConfigError(f"{where}: role_mode: требуется split или single")
+
+    def connection_id(key):
+        value = fields.get(key)
+        if not config._string(value) or not config._CONNECTION_ID.fullmatch(value.value):
+            raise ConfigError(f"{where}: {key}: требуется идентификатор подключения")
+        return value.value
+
+    runner = connection_id("conn_id")
+    if mode is not None and mode.value == "single":
+        if "admin_conn_id" in fields:
+            raise ConfigError(f"{where}: admin_conn_id запрещён в single")
+        return runner, runner, "single"
+    admin = connection_id("admin_conn_id")
+    if runner == admin:
+        raise ConfigError(f"{where}: в split нужны разные conn_id и admin_conn_id")
+    return runner, admin, "split"
+
+
+def _connections(
+    node: Node, merged: dict[str, dict], path: Path, *, project: str, env: str, policy,
+) -> dict[str, tuple[str, str, str]]:
+    # Проверяем и неиспользуемые подключения. Для занятой БД указываем потоки,
     # которым помешала бы загрузиться ошибка в общей настройке.
     users = defaultdict(list)
     for flow_id, values in merged.items():
@@ -120,20 +145,22 @@ def _connections(node: Node, merged: dict[str, dict], path: Path) -> dict[str, t
             raise ConfigError(f"{path}: поток {', '.join(ids)}: postgres: неизвестная БД")
 
     result = {}
-    for name, pair in databases.items():
+    for name, settings in databases.items():
         where = f"{path}: postgres.{name}"
         if name in users:
             where += f": поток {', '.join(users[name])}"
-        fields = _mapping(pair, where, _PAIR)
-        for key in _PAIR:
-            value = fields.get(key)
-            if not config._string(value) or not config._CONNECTION_ID.fullmatch(value.value):
-                raise ConfigError(f"{where}: {key}: требуется идентификатор подключения")
-        result[name] = fields["conn_id"].value, fields["admin_conn_id"].value
+        runner, admin, role_mode = _connection(settings, where)
+        if policy is not None:
+            try:
+                access.connection_rule(policy, project=project, env=env, postgres=name,
+                                       conn_id=runner, admin_conn_id=admin, role_mode=role_mode)
+            except access.PolicyError as exc:
+                raise ConfigError(f"{where}: {exc}") from None
+        result[name] = runner, admin, role_mode
     return result
 
 
-def _load(project: str, env: str, directory: Path) -> tuple[ProjectIntegration, ...]:
+def _load(project: str, env: str, directory: Path, policy) -> tuple[ProjectIntegration, ...]:
     base_path, env_path = _paths(project, env, directory)
     base = _rows(config._compose(base_path), str(base_path), project, base=True)
     document = _mapping(config._compose(env_path), str(env_path), ("postgres", "integrations"))
@@ -145,14 +172,14 @@ def _load(project: str, env: str, directory: Path) -> tuple[ProjectIntegration, 
         if flow_id not in base:
             raise ConfigError(f"{env_path}: поток {flow_id!r}: неизвестный id")
     merged = {key: values | overrides.get(key, {}) for key, values in base.items()}
-    connections = _connections(document["postgres"], merged, env_path)
+    connections = _connections(document["postgres"], merged, env_path, project=project, env=env, policy=policy)
 
     result = []
     errors = []
     for flow_id, values in merged.items():
         where = f"{base_path} + {env_path}: поток {flow_id!r}"
         name = values.pop("postgres")
-        runner, admin = connections[name]
+        runner, admin, role_mode = connections[name]
         values["postgres_conn_id"] = runner
         flow = config._integration(values, where, errors)
         if flow is None:
@@ -160,7 +187,7 @@ def _load(project: str, env: str, directory: Path) -> tuple[ProjectIntegration, 
         # У названий проекта и потока могут быть свои __ и _load_.
         short_id = flow_id.removeprefix(f"{project}__")
         dag_id = f"{project}_load_{short_id}"
-        entry = ProjectIntegration(project, env, flow.table, flow.planning, name, admin, dag_id)
+        entry = ProjectIntegration(project, env, flow.table, flow.planning, name, admin, dag_id, role_mode)
         if len(f"DAG:{dag_id}") > 250:
             errors.append(f"{where}: id: разрешение DAG:<dag_id> длиннее 250 символов")
         if len(entry.retention_task_id) > 250:
@@ -175,11 +202,12 @@ def _label(value: str) -> str:
     return repr(value) if isinstance(value, str) and _NAME.fullmatch(value) else "<недопустимое имя>"
 
 
-def load_project(project: str, env: str, config_dir: str | Path) -> tuple[ProjectIntegration, ...]:
+def load_project(project: str, env: str, config_dir: str | Path, *, policy=None) -> tuple[ProjectIntegration, ...]:
     """Читает <project>/etl/config и файл указанной среды в порядке базы.
 
     Включает отключённые потоки. При ошибках пути, YAML, имён или настроек
-    вызывает ConfigError без частичного результата. Права проверяются отдельно.
+    вызывает ConfigError без частичного результата. При передаче политики
+    сверяет все подключения, включая БД без потоков. Права потоков проверяет grant_for.
     """
     context = f"проект {_label(project)}, среда {_label(env)}"
     try:
@@ -187,7 +215,7 @@ def load_project(project: str, env: str, config_dir: str | Path) -> tuple[Projec
     except (TypeError, ValueError, OSError):
         raise ConfigError(f"{context}: config_dir: требуется путь") from None
     try:
-        return _load(project, env, directory)
+        return _load(project, env, directory, policy)
     except ConfigError as exc:
         raise ConfigError(f"{context}: {exc}") from None
 
@@ -230,11 +258,11 @@ class Project:
 
 
 def grant_for(policy, flow: ProjectIntegration, direction=None) -> access.Grant:
-    """Проверяет пару, объекты и эффективное направление до получения Connection."""
+    """Проверяет режим, подключения, объекты и направление до получения Connection."""
     table = flow.table
     return access.authorize(
         policy, project=flow.project, env=flow.env, postgres=flow.postgres,
-        conn_id=flow.planning.postgres_conn_id, admin_conn_id=flow.admin_conn_id,
+        conn_id=flow.planning.postgres_conn_id, admin_conn_id=flow.admin_conn_id, role_mode=flow.role_mode,
         flow_id=table.id, direction=table.direction if direction is None else direction,
         source=table.source, target=table.target, retention=table.retention_col is not None,
     )
@@ -282,7 +310,7 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
     targets = defaultdict(list)
     for name in sorted(names):
         try:
-            rows = load_project(name, env, root / name / "etl/config")
+            rows = load_project(name, env, root / name / "etl/config", policy=policy)
         except ConfigError as exc:
             issues[name].append(str(exc))
             continue
