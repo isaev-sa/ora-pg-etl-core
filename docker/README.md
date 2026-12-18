@@ -4,7 +4,7 @@
 Airflow 2.9.3 с Python 3.12.4 и LocalExecutor. Данные вымышленные. Все пароли
 тестовые, порты опубликованы только на `127.0.0.1`.
 
-| БД PostgreSQL | Назначение | Пара подключений DEV |
+| БД PostgreSQL | Назначение | Подключения DEV при штатном init |
 |---|---|---|
 | `dwh` | CRM и Billing в обоих направлениях, отдельные схемы для SQL-тестов | `pg_crm_dev`, `pg_billing_dev` и их варианты с суффиксом `_admin` |
 | `analytics` | Платежи Billing из Oracle | `pg_analytics_dev` и `pg_analytics_dev_admin` |
@@ -102,6 +102,90 @@ python3.12 -u ../tests/integration/lab.py "${lab_args[@]}"
 [копию окружения из снимка](../tests/README.md#полный-снимок-airflow).
 Сценарии, изменяющие данные, выполняйте по [инструкции тестов](../tests/README.md)
 в выделенном проекте. Результаты XE фиксируйте отдельно от приёмки на 19c.
+
+## Подготовка БД для проверки режимов установки
+
+Перед созданием копии [подготовьте окружение для проверок](../tests/README.md#быстрая-проверка)
+в корне репозитория. Оставьте его активным в оболочке с командами ниже.
+Проверьте зависимости на хосте командой
+`python -c 'import psycopg2, yaml, croniter, pglast'`.
+
+Обычный запуск выше оставляет обе БД в `split`. Для проверки установки
+обычным пользователем используйте [дополнительный файл Compose](r12.yml)
+на **новой одноразовой копии**. Он разделяет подготовку БД и запуск ядра.
+В `dwh` схема `etl` сначала отсутствует. В `analytics` её заранее получает
+`etl_owner` без права `CREATE` на БД.
+
+| `R12_MODE` | Назначение `dwh` |
+|---|---|
+| `single` | Логин `airflow_fdw` с четырьмя готовыми mappings |
+| `split` | Вход `r10_crm_admin` с правом перейти в `etl_owner`, отдельный runner |
+| `upgrade` | Заполненная 0.3.0 в `split`, mappings для обоих владельцев, снимок и `pg_dump` |
+
+Для `upgrade` заранее выгрузите файл из тега. Выполните команду из Git-репозитория
+после создания [копии](#копия-для-демонстрации) с переменной `R11_DISPOSABLE`.
+
+```bash
+git show v0.3.0:etl/sql/install.sql > "${R11_DISPOSABLE:?}/0.3.0.sql"
+```
+
+Пример подготовки для XE. Используйте отдельные каталоги, тома, свободные
+порты, подсеть и новое имя проекта с префиксом `r12` для каждой проверки.
+Для 19c начните в чистой оболочке без настроек XE, пропустите подключение
+`xe.env.example` и оставьте `lab_args=()`.
+
+```bash
+cd "${R11_DISPOSABLE:?}/docker"
+export COMPOSE_PROJECT_NAME=r12single PG_PORT=15451 ORA_PORT=11551 AF_PORT=18051
+export LAB_SUBNET=10.241.151.0/24
+export COMPOSE_FILE=docker-compose.yml:r12.yml R12_MODE=single
+set -a
+. ./xe.env.example
+set +a
+lab_args=(--xe)
+seed_args=()
+if [[ "$R12_MODE" = upgrade ]]; then seed_args=(--seed ../0.3.0.sql); fi
+docker compose config -q
+docker compose up -d --no-build --wait postgres
+python -u ../tests/integration/r12_lab.py "${lab_args[@]}" \
+  --report ../test-results/r12/prepare "${seed_args[@]}"
+```
+
+[Подготовка](../tests/integration/r12_lab.py) проверяет версии и монтирования,
+входит под обычными логинами, обращается к Oracle и сравнивает снимки
+до и после повторного init. В режиме `upgrade` она также проверяет исходный
+файл по SHA-256 и заполняет тестовые потоки. До установки ядра и настройки
+подключений оставьте scheduler остановленным. Храните архив с тестовыми
+настройками только в закрытом каталоге прогона.
+
+Для `single` и `split` продолжите в том же каталоге и с теми же переменными.
+
+```bash
+python -u ../tests/integration/r12_checkpoint.py "${lab_args[@]}" \
+  --snapshot ../test-results/r12/prepare/snapshot.json
+```
+
+[Проверка первого запуска](../tests/integration/r12_checkpoint.py) изменяет
+только одноразовую копию. В `single` оба проекта для `dwh` получают
+`pg_dwh_dev`. В `analytics` сохраняется пара подключений. Сценарий дважды
+применяет установщик в каждой БД, запускает scheduler, дожидается регистрации
+и проверяет оба проекта. Затем снимает паузу с `crm_load_clients`, сверяет
+две строки в `crm.clients`, журнал и метку времени, возвращает паузу.
+
+Для `upgrade` на отдельной копии после подготовки выполните
+
+```bash
+python -u ../tests/integration/r12_transition.py "${lab_args[@]}" \
+  --snapshot ../test-results/r12/prepare/snapshot.json \
+  --report ../test-results/r12/transition
+```
+
+[Проверка переходов](../tests/integration/r12_transition.py) обновляет
+заполненную `dwh` до 0.4.0 в `split`, переключает в `single` и возвращает
+в `split`. В обоих направлениях она проверяет откат при ошибке DDL и
+продолжение загрузки с прежней позиции. Сценарий изменяет тестовые данные
+Oracle и роли кластера PostgreSQL. Запускайте его только в одноразовом
+проекте, у которого ещё не запущен scheduler.
 
 ## Серверы для SQL-тестов
 
