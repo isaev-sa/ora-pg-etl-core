@@ -3,32 +3,35 @@
 -- Исходники для разработки — 01…04 и migrations/. Пересборка — python tools/build_install_sql.py
 DO $etl_install$
 DECLARE
-    -- При обновлении укажите прежние имена групповых ролей.
-    v_etl_owner text := 'etl_owner';
-    v_etl_runner text := 'etl_runner';
+    -- В single задайте true и дважды точное имя текущего логина.
+    -- Прежние выпуски сначала обновите в split с исходными ролями.
+    v_single_user_mode boolean := false;
+    v_etl_owner pg_catalog.text := 'etl_owner';
+    v_etl_runner pg_catalog.text := 'etl_runner';
+    -- Только для отдельного перехода после резервного копирования и сверки.
+    -- После попытки верните false в своей копии.
+    v_allow_role_change boolean := false;
     -- Замените все три NULL на JSON-массивы. Пустой массив '[]' отключает категорию.
-    v_read_servers jsonb := NULL;    -- например '["crm_read","billing_read"]'
-    v_write_servers jsonb := NULL;   -- например '["crm_write"]'
-    v_filter_schemas jsonb := NULL;  -- например '["filter_crm"]'
+    v_read_servers pg_catalog.jsonb := NULL;    -- например '["crm_read","billing_read"]'
+    v_write_servers pg_catalog.jsonb := NULL;   -- например '["crm_write"]'
+    v_filter_schemas pg_catalog.jsonb := NULL;  -- например '["filter_crm"]'
     -- Разрешайте замену действующих списков только после сверки с политикой Airflow.
     v_allow_policy_change boolean := false;
 
     -- Конец параметров. Не оставляем клиенту роль владельца и изменённый путь поиска.
-    v_original_role text := pg_catalog.current_setting('role');
-    v_original_path text := pg_catalog.current_setting('search_path');
-    v_role text;
+    v_original_role pg_catalog.text := pg_catalog.current_setting('role');
+    v_original_path pg_catalog.text := pg_catalog.current_setting('search_path');
+    v_original_quote pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
 BEGIN
+    SET LOCAL quote_all_identifiers = off;
     SET LOCAL search_path = pg_catalog, pg_temp;
     IF v_read_servers IS NULL OR v_write_servers IS NULL OR v_filter_schemas IS NULL THEN
         RAISE EXCEPTION 'Заполните v_read_servers, v_write_servers и v_filter_schemas в начале файла';
     END IF;
-    IF v_etl_owner = v_etl_runner THEN
-        RAISE EXCEPTION 'Владелец ядра и исполнитель должны быть разными ролями';
-    END IF;
     RAISE NOTICE 'Установка ETL в БД %, владелец %, исполнитель %',
         current_database(), v_etl_owner, v_etl_runner;
 
--- 01_schema.sql SHA-256 dd5459f08795fb3ca1eade3f35b2c1f077c0527931513d318589ad7a1581c11f
+-- 01_schema.sql SHA-256 2dc37376dca444ae873faf357561cecf92771e5d1eacf6c46edfc061abf26348
     RAISE NOTICE '01_schema.sql';
 
 -- Блокировка охватывает и первую установку, когда таблиц для LOCK ещё нет.
@@ -36,34 +39,94 @@ BEGIN
 DO $install_lock$
 BEGIN
     IF NOT pg_catalog.pg_try_advisory_xact_lock(4543564::bigint) THEN
-        RAISE EXCEPTION 'В БД % уже выполняется установка ядра ETL', current_database();
+        RAISE EXCEPTION 'В БД % уже выполняется установка ядра ETL', pg_catalog.current_database();
     END IF;
 END;
 $install_lock$;
 
+DECLARE
+    v_role pg_catalog.text;
+    v_owner pg_catalog.oid;
+    v_schema pg_catalog.oid;
+    v_schema_owner pg_catalog.oid;
+BEGIN
+    IF v_single_user_mode IS NULL OR v_allow_role_change IS NULL THEN
+        RAISE EXCEPTION 'Укажите true или false для single_user_mode и allow_role_change';
+    END IF;
     FOREACH v_role IN ARRAY ARRAY[v_etl_owner, v_etl_runner] LOOP
         IF v_role IS NULL OR v_role !~ '[^[:space:]]'
            OR octet_length(v_role) > current_setting('max_identifier_length')::int THEN
             RAISE EXCEPTION 'Пустое или слишком длинное имя роли ETL';
         END IF;
-        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = v_role) THEN
-            EXECUTE format('CREATE ROLE %I NOLOGIN', v_role);
-        END IF;
     END LOOP;
-    IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'etl'
-               AND pg_get_userbyid(nspowner)::text <> v_etl_owner) THEN
-        RAISE EXCEPTION 'Схема etl принадлежит другому владельцу. Проверьте v_etl_owner';
+    IF v_single_user_mode THEN
+        IF v_etl_owner <> v_etl_runner OR v_etl_owner <> session_user::text
+           OR v_etl_owner <> current_user::text THEN
+            RAISE EXCEPTION 'Для single нужны одинаковые session_user, current_user, etl_owner и etl_runner';
+        END IF;
+    ELSIF v_etl_owner = v_etl_runner THEN
+        RAISE EXCEPTION 'В режиме split владелец ядра и исполнитель должны быть разными ролями';
     END IF;
 
-EXECUTE format('CREATE SCHEMA IF NOT EXISTS etl AUTHORIZATION %I', v_etl_owner);
-
-EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
-
-REVOKE ALL ON SCHEMA etl FROM PUBLIC;
-
-EXECUTE format('GRANT USAGE ON SCHEMA etl TO %I', v_etl_runner);
-
-ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON ROUTINES FROM PUBLIC;
+    IF NOT has_database_privilege(session_user, current_database(), 'CONNECT') THEN
+        RAISE EXCEPTION 'Логину % требуется CONNECT на БД %', session_user, current_database();
+    END IF;
+    SELECT oid, nspowner INTO v_schema, v_schema_owner FROM pg_namespace WHERE nspname = 'etl';
+    IF v_schema IS NOT NULL AND pg_get_userbyid(v_schema_owner)::text <> v_etl_owner
+       AND NOT v_allow_role_change THEN
+        RAISE EXCEPTION 'Схема etl принадлежит другому владельцу. Для передачи требуется allow_role_change=true';
+    END IF;
+    IF NOT v_single_user_mode THEN
+        -- Создание групповых ролей требуется только при административной установке.
+        FOREACH v_role IN ARRAY ARRAY[v_etl_owner, v_etl_runner] LOOP
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = v_role) THEN
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreaterole)) THEN
+                    RAISE EXCEPTION 'Роль % не найдена. Создайте её заранее или используйте логин с CREATEROLE', v_role;
+                END IF;
+                EXECUTE format('CREATE ROLE %I NOLOGIN', v_role);
+            END IF;
+        END LOOP;
+    END IF;
+    SELECT oid INTO STRICT v_owner FROM pg_roles WHERE rolname = v_etl_owner;
+    IF NOT pg_has_role(session_user, v_owner, 'SET') THEN
+        RAISE EXCEPTION 'Логину % требуется право SET ROLE %', session_user, v_etl_owner;
+    END IF;
+    IF NOT has_database_privilege(v_owner, current_database(), 'TEMPORARY') THEN
+        RAISE EXCEPTION 'Владельцу % требуется TEMPORARY на БД %', v_etl_owner, current_database();
+    END IF;
+    IF v_schema_owner <> v_owner THEN
+        IF NOT pg_has_role(v_owner, v_schema_owner, 'USAGE') THEN
+            RAISE EXCEPTION 'Роль % должна наследовать права прежнего владельца %',
+                v_etl_owner, pg_get_userbyid(v_schema_owner);
+        END IF;
+        IF NOT has_database_privilege(v_owner, current_database(), 'CREATE') THEN
+            RAISE EXCEPTION 'Для передачи схемы etl роли % требуется CREATE на БД %', v_etl_owner, current_database();
+        END IF;
+        IF NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = v_schema AND relname = 'core_version'
+                       AND relkind = 'r' AND relowner = v_schema_owner) THEN
+            RAISE EXCEPTION 'Передача схемы etl разрешена только после обновления до ревизии 3 с прежними ролями';
+        END IF;
+    END IF;
+    -- Администратор может подготовить схему для NOLOGIN без CREATE на БД.
+    -- Затем все четыре раздела выполняются от владельца до возврата роли в 04.
+    IF current_user::text <> v_etl_owner THEN
+        IF v_schema IS NULL AND has_database_privilege(current_user, current_database(), 'CREATE')
+           AND pg_has_role(current_user, v_owner, 'SET') THEN
+            EXECUTE format('CREATE SCHEMA etl AUTHORIZATION %I', v_etl_owner);
+            v_schema := 'etl'::regnamespace;
+        END IF;
+        EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
+    END IF;
+    IF v_schema IS NULL THEN
+        IF NOT has_database_privilege(v_owner, current_database(), 'CREATE') THEN
+            RAISE EXCEPTION 'Для создания схемы etl требуется CREATE на БД %', current_database();
+        END IF;
+        CREATE SCHEMA etl;
+    ELSIF NOT has_schema_privilege(v_owner, v_schema, 'USAGE')
+       OR NOT has_schema_privilege(v_owner, v_schema, 'CREATE') THEN
+        RAISE EXCEPTION 'Владельцу % требуются USAGE и CREATE на схему etl', v_etl_owner;
+    END IF;
+END;
 
 CREATE FUNCTION pg_temp.etl_migration_001() RETURNS void LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $migration$
@@ -173,13 +236,398 @@ BEGIN
 END;
 $migration$;
 
+CREATE FUNCTION pg_temp.etl_migration_003() RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $migration$
+-- Режим установки и имена ролей владельца и исполнителя ядра
+BEGIN
+    ALTER TABLE etl.core_version
+        ADD COLUMN role_mode text,
+        ADD COLUMN owner_role text,
+        ADD COLUMN runner_role text;
+
+    -- У прежних выпусков был только split. При первой установке запись
+    -- создаст установщик после проверки целевой структуры.
+    UPDATE etl.core_version
+    SET role_mode = 'split', owner_role = current_user,
+        runner_role = (SELECT r.runner_role FROM pg_temp.etl_install_roles r);
+
+    ALTER TABLE etl.core_version
+        ALTER COLUMN role_mode SET NOT NULL,
+        ALTER COLUMN owner_role SET NOT NULL,
+        ALTER COLUMN runner_role SET NOT NULL,
+        ADD CONSTRAINT core_version_roles CHECK (
+            (role_mode = 'split' AND owner_role <> runner_role)
+            OR (role_mode = 'single' AND owner_role = runner_role)
+        );
+END;
+$migration$;
+
+-- Во время передачи has_*_privilege видит также временные права прежнего
+-- владельца. Проверяем выдачи, которые останутся после снятия членства.
+-- Читаем только локальные каталоги, без соединения с Oracle.
+CREATE PROCEDURE pg_temp.etl_check_target_access(p_previous oid) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $access$
+DECLARE
+    v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+    v_login oid := (SELECT oid FROM pg_roles WHERE rolname = session_user);
+    v_bypass_rls boolean := (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE oid = v_owner);
+    v_roles oid[];
+    v_login_roles oid[];
+    v_rights text[];
+    v_missing text;
+    v_server record;
+    v_rel record;
+    v_attr record;
+BEGIN
+    -- В split CONNECT нужен логину администратора, а TEMP и CREATE — владельцу.
+    -- Учитываем независимые пути наследования, PUBLIC и роль владельца БД.
+    WITH RECURSIVE inherited(root, roleid) AS (
+        SELECT oid, oid FROM pg_roles WHERE oid IN (v_owner, v_login)
+        UNION
+        SELECT i.root, m.roleid FROM pg_auth_members m JOIN inherited i ON i.roleid = m.member
+        WHERE m.inherit_option AND m.roleid <> p_previous
+    ), effective AS (
+        SELECT root, roleid FROM inherited
+        UNION ALL
+        SELECT i.root, 'pg_database_owner'::regrole::oid
+        FROM inherited i JOIN pg_database d ON d.datdba = i.roleid WHERE d.datname = current_database()
+    )
+    SELECT array_agg(roleid) FILTER (WHERE root = v_owner) || 0::oid,
+           array_agg(roleid) FILTER (WHERE root = v_login) || 0::oid
+    INTO v_roles, v_login_roles FROM effective;
+    IF NOT (SELECT rolsuper FROM pg_roles WHERE oid = v_login) AND NOT EXISTS (
+        SELECT FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+        WHERE d.datname = current_database() AND a.grantee = ANY(v_login_roles) AND a.privilege_type = 'CONNECT'
+    ) THEN
+        RAISE EXCEPTION 'Логину % нужен CONNECT на БД % без прав прежнего владельца', session_user, current_database();
+    END IF;
+    IF NOT (SELECT rolsuper FROM pg_roles WHERE oid = v_owner) THEN
+        v_rights := ARRAY(
+            SELECT a.privilege_type FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+            WHERE d.datname = current_database() AND a.grantee = ANY(v_roles)
+        );
+        IF NOT v_rights @> ARRAY['CREATE','TEMPORARY'] THEN
+            RAISE EXCEPTION 'Роли % нужны CREATE и TEMPORARY на БД % без прав прежнего владельца',
+                current_user, current_database();
+        END IF;
+    END IF;
+
+    -- У обычного представления доступ к источнику остаётся у его владельца.
+    -- Для прямого чтения, записи и security_invoker нужен собственный mapping.
+    FOR v_server IN
+        WITH foreign_relations(rel, attnum) AS (
+            SELECT source::oid, 0 FROM etl.table_config
+            UNION SELECT target::oid, 0 FROM etl.table_config
+            UNION
+            SELECT d.refobjid, d.refobjsubid FROM etl.table_config f JOIN pg_class c ON c.oid = f.source
+            JOIN pg_rewrite r ON r.ev_class = c.oid AND r.rulename = '_RETURN'
+            JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                            AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> c.oid
+            WHERE c.relkind = 'v' AND (SELECT option_value::boolean FROM pg_options_to_table(c.reloptions)
+                                       WHERE option_name = 'security_invoker')
+        ), required(server, rel, attnum) AS (
+            SELECT t.ftserver, f.rel, f.attnum FROM pg_foreign_table t JOIN foreign_relations f ON f.rel = t.ftrelid
+            UNION
+            -- Сохраняем доступ и к разрешённым серверам прежнего владельца,
+            -- для которых поток ещё не зарегистрирован.
+            SELECT m.srvid, NULL, NULL FROM etl.oracle_policy p JOIN pg_user_mappings m
+              ON m.srvname::text = ANY(p.read_servers || p.write_servers)
+            WHERE m.umuser = p_previous
+        )
+        SELECT s.*, r.rel::regclass, r.attnum, c.relacl, c.relowner
+        FROM required r JOIN pg_foreign_server s ON s.oid = r.server
+        LEFT JOIN pg_class c ON c.oid = r.rel
+    LOOP
+        IF NOT EXISTS (SELECT FROM pg_user_mappings WHERE srvid = v_server.oid AND umuser = v_owner)
+           OR NOT EXISTS (
+               SELECT FROM aclexplode(coalesce(v_server.srvacl, acldefault('S', v_server.srvowner)))
+               WHERE grantee = ANY(v_roles) AND privilege_type = 'USAGE'
+           ) THEN
+            RAISE EXCEPTION 'Владельцу % нужны USAGE и собственный USER MAPPING на сервер %',
+                current_user, v_server.srvname;
+        END IF;
+        -- Как в oracle_access, для блокировки FDW нужен SELECT хотя бы
+        -- одной колонки даже при append_only. Для security_invoker сверяем
+        -- все зависимости представления, включая поля его фильтра.
+        IF v_server.rel IS NOT NULL AND NOT EXISTS (
+            SELECT FROM aclexplode(coalesce(v_server.relacl, acldefault('r', v_server.relowner)))
+            WHERE grantee = ANY(v_roles) AND privilege_type = 'SELECT'
+        ) AND NOT EXISTS (
+            SELECT FROM pg_attribute a, aclexplode(a.attacl) p
+            WHERE a.attrelid = v_server.rel AND a.attnum > 0 AND NOT a.attisdropped
+              AND (v_server.attnum = 0 OR a.attnum = v_server.attnum)
+              AND p.grantee = ANY(v_roles) AND p.privilege_type = 'SELECT'
+        ) THEN
+            RAISE EXCEPTION 'Владельцу % требуется SELECT на % (номер колонки %, 0 — любая)',
+                current_user, v_server.rel, v_server.attnum;
+        END IF;
+    END LOOP;
+
+    IF EXISTS (SELECT FROM etl.table_config) AND (NOT EXISTS (
+        SELECT FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+        WHERE p.oid = to_regprocedure('public.oracle_close_connections()')
+          AND a.grantee = ANY(v_roles) AND a.privilege_type = 'EXECUTE'
+    ) OR NOT EXISTS (
+        SELECT FROM pg_namespace n, aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
+        WHERE n.nspname = 'public' AND a.grantee = ANY(v_roles) AND a.privilege_type = 'USAGE'
+    )) THEN
+        RAISE EXCEPTION 'Владельцу % нужны USAGE на public и EXECUTE на public.oracle_close_connections()', current_user;
+    END IF;
+    FOR v_rel IN
+        SELECT f.*, x.rel, x.is_source, c.relkind, c.relowner, c.relacl, c.relrowsecurity,
+               c.relforcerowsecurity, n.nspowner, n.nspacl
+        FROM etl.table_config f CROSS JOIN LATERAL (VALUES (f.source, true), (f.target, false)) x(rel,is_source)
+        LEFT JOIN pg_class c ON c.oid = x.rel LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+    LOOP
+        IF v_rel.relkind IS NULL OR NOT EXISTS (
+            SELECT FROM aclexplode(coalesce(v_rel.nspacl, acldefault('n', v_rel.nspowner)))
+            WHERE grantee = ANY(v_roles) AND privilege_type = 'USAGE'
+        ) THEN
+            RAISE EXCEPTION 'Поток %: проверьте объект % и USAGE владельца % на его схему',
+                v_rel.id, v_rel.rel, current_user;
+        END IF;
+        v_rights := ARRAY(
+            SELECT privilege_type FROM aclexplode(coalesce(v_rel.relacl, acldefault('r', v_rel.relowner)))
+            WHERE grantee = ANY(v_roles)
+        );
+        -- row_security_active до снятия членства может видеть владельца таблицы.
+        IF v_rel.relrowsecurity AND NOT v_bypass_rls
+           AND (v_rel.relforcerowsecurity OR NOT v_rel.relowner = ANY(v_roles)) THEN
+            RAISE EXCEPTION 'Поток %: к % для владельца % применяется RLS', v_rel.id, v_rel.rel, current_user;
+        END IF;
+        IF v_rel.relkind = 'v' AND NOT 'SELECT' = ANY(v_rights) THEN
+            RAISE EXCEPTION 'Поток %: владельцу % нужен SELECT на представление %', v_rel.id, current_user, v_rel.rel;
+        END IF;
+        IF v_rel.is_source THEN
+            -- Для LOCK TABLE в ACCESS SHARE одних выдач на колонки недостаточно.
+            IF v_rel.relkind = 'r' AND NOT v_rights && ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','MAINTAIN'] THEN
+                RAISE EXCEPTION 'Поток %: владельцу % нужно право блокировки источника %',
+                    v_rel.id, current_user, v_rel.rel;
+            END IF;
+        ELSE
+            IF v_rel.direction = 'oracle2pg' AND NOT v_rights && ARRAY['UPDATE','DELETE','TRUNCATE','MAINTAIN'] THEN
+                RAISE EXCEPTION 'Поток %: владельцу % нужно право блокировки %', v_rel.id, current_user, v_rel.rel;
+            END IF;
+            IF (v_rel.retention_col IS NOT NULL OR v_rel.retention_interval IS NOT NULL)
+               AND NOT v_rights @> ARRAY['SELECT','DELETE'] THEN
+                RAISE EXCEPTION 'Поток %: для очистки владельцу % нужны SELECT и DELETE на таблицу %',
+                    v_rel.id, current_user, v_rel.rel;
+            END IF;
+            IF (v_rel.write_mode = 'replace' OR (v_rel.direction = 'pg2oracle' AND v_rel.write_mode = 'upsert')
+                OR v_rel.delete_check_mode IN ('by_key_full','by_key_period'))
+               AND NOT 'DELETE' = ANY(v_rights) THEN
+                RAISE EXCEPTION 'Поток %: владельцу % нужен DELETE на %', v_rel.id, current_user, v_rel.rel;
+            END IF;
+        END IF;
+        -- Учитываем привилегии на отдельные колонки проекции и служебные поля.
+        FOR v_attr IN
+            SELECT a.attname, a.attnum, a.atthasdef, v_rights || ARRAY(
+                SELECT privilege_type FROM aclexplode(a.attacl) WHERE grantee = ANY(v_roles)
+            ) AS rights,
+            CASE WHEN v_rel.load_cols IS NOT NULL THEN a.attname::text = ANY(v_rel.load_cols)
+                 ELSE a.attname NOT IN ('load_id','loaded_at','row_hash')
+                    AND EXISTS (SELECT FROM pg_attribute b
+                                WHERE b.attrelid = CASE WHEN v_rel.is_source THEN v_rel.target ELSE v_rel.source END
+                                  AND b.attname = a.attname AND b.attnum > 0 AND NOT b.attisdropped)
+            END AS projected
+            FROM pg_attribute a
+            WHERE a.attrelid = v_rel.rel AND a.attnum > 0 AND NOT a.attisdropped
+        LOOP
+            IF v_rel.is_source THEN
+                -- History-diff хеширует все поля источника независимо от load_cols.
+                CONTINUE WHEN NOT v_attr.projected AND v_rel.write_mode <> 'diff_append'
+                    AND (v_rel.load_mode <> 'incremental' OR v_attr.attname IS DISTINCT FROM v_rel.watermark_col);
+            ELSIF NOT v_attr.projected
+                  AND NOT (v_rel.write_mode IN ('diff_append','generation') AND v_attr.attname IN ('load_id','loaded_at'))
+                  AND NOT (v_rel.write_mode = 'diff_append' AND v_attr.attname = 'row_hash') THEN
+                -- Для пропущенной при INSERT колонки serial или DEFAULT nextval
+                -- проверяем права по зависимости, не вызывая саму последовательность.
+                IF v_attr.atthasdef AND EXISTS (
+                    SELECT FROM pg_attrdef def
+                    JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = def.oid
+                                    AND d.refclassid = 'pg_class'::regclass
+                    JOIN pg_class seq ON seq.oid = d.refobjid AND seq.relkind = 'S'
+                    WHERE def.adrelid = v_rel.rel AND def.adnum = v_attr.attnum AND NOT EXISTS (
+                        SELECT FROM aclexplode(coalesce(seq.relacl, acldefault('s', seq.relowner)))
+                        WHERE grantee = ANY(v_roles) AND privilege_type IN ('USAGE','UPDATE')
+                    )
+                ) THEN
+                    RAISE EXCEPTION 'Поток %: владельцу % нужен USAGE или UPDATE последовательности для %.%',
+                        v_rel.id, current_user, v_rel.rel, v_attr.attname;
+                END IF;
+                -- При замене версии в Oracle заново вставляются и непереносимые поля.
+                CONTINUE WHEN v_rel.direction <> 'pg2oracle' OR v_rel.write_mode <> 'upsert';
+            END IF;
+            v_missing := CASE
+                WHEN (v_rel.is_source OR v_rel.write_mode IN ('upsert','replace'))
+                     AND NOT 'SELECT' = ANY(v_attr.rights) THEN 'SELECT'
+                WHEN NOT v_rel.is_source AND NOT 'INSERT' = ANY(v_attr.rights) THEN 'INSERT'
+                WHEN NOT v_rel.is_source AND v_rel.direction = 'oracle2pg' AND v_rel.write_mode = 'upsert'
+                     AND NOT v_attr.attname::text = ANY(v_rel.key_cols)
+                     AND NOT 'UPDATE' = ANY(v_attr.rights) THEN 'UPDATE'
+            END;
+            IF v_missing IS NOT NULL THEN
+                RAISE EXCEPTION 'Поток %: владельцу % требуется % на %.%',
+                    v_rel.id, current_user, v_missing, v_rel.rel, v_attr.attname;
+            END IF;
+        END LOOP;
+    END LOOP;
+END;
+$access$;
+
+-- Передаём только проверенные объекты ревизии 3. Имена со всеми входными
+-- типами исключают подмену подпрограммы одноимённой перегрузкой.
+CREATE PROCEDURE pg_temp.etl_transfer(p_previous oid, p_previous_runner text) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $transfer$
+DECLARE
+    v_schema oid := 'etl'::regnamespace;
+    v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+    v_runner oid := (SELECT oid FROM pg_roles WHERE rolname = p_previous_runner);
+    v_tables name[] := ARRAY['core_version','schema_migrations','table_config','table_state','row_state',
+                             'run_log','oracle_policy','oracle_bindings'];
+    v_views name[] := ARRAY['oracle_sources','oracle_routes','oracle_targets'];
+    v_types name[] := v_tables || v_views || 'load_result'::name;
+    v_functions regprocedure[] := ARRAY[
+        'etl.check_oracle_key_plan(text,integer)', 'etl.check_oracle_values(text,text)',
+        'etl.confirm_oracle_target(text,oid,text,text,text)',
+        'etl.delta_predicate(etl.table_config,timestamp)', 'etl.fdw_names(jsonb)',
+        'etl.load_columns(etl.table_config)', 'etl.lock_relation(regclass,boolean)',
+        'etl.oracle_access(oid,oid,oid,integer)', 'etl.oracle_key(text[])',
+        'etl.oracle_key_batches(text,text,text,text[])', 'etl.projected_attributes(etl.table_config)',
+        'etl.retention_batch(text,timestamptz,text)', 'etl.retention_bound(text,interval,timestamptz)',
+        'etl.retention_column(etl.table_config)', 'etl.retention_profile(etl.table_config)',
+        'etl.retention_target(regclass)', 'etl.validate_delete_check(etl.table_config)',
+        'etl.validate_history_target(etl.table_config)', 'etl.validate_pg2oracle(etl.table_config)',
+        'etl.validate_relations(etl.table_config)', 'etl.validate_relations(etl.table_config,text[])'
+    ]::regprocedure[];
+    v_procedures regprocedure[] := ARRAY[
+        'etl.append_events(etl.table_config,text,bigint,etl.table_state)',
+        'etl.append_history_diff(etl.table_config,text,bigint,etl.table_state)',
+        'etl.append_history_generation(etl.table_config,text,bigint,etl.table_state)',
+        'etl.begin_load(etl.table_config,timestamptz)', 'etl.delete_missing(etl.table_config,bigint,text,text,text,text)',
+        'etl.finish_load(text,bigint,etl.load_result)', 'etl.load(text,text,text,text)',
+        'etl.log_load_error(text,timestamptz,text,text,text,text)',
+        'etl.prepare_upsert(etl.table_config,text,bigint,etl.table_state)',
+        'etl.replace_snapshot(etl.table_config,text,bigint)', 'etl.retention(text)',
+        'etl.stage_checked_delta(etl.table_config,bigint,text,text,text,text)',
+        'etl.stage_delete_candidates(etl.table_config,bigint,timestamptz)',
+        'etl.stage_history(etl.table_config,text,bigint,etl.table_state)',
+        'etl.stage_history_hashes(text,text,text,text,bigint,bigint)',
+        'etl.stage_snapshot(etl.table_config,text,bigint)',
+        'etl.stage_source(etl.table_config,text,bigint,etl.table_state)',
+        'etl.upsert_oracle(etl.table_config,text,bigint,etl.table_state)',
+        'etl.upsert_pg(etl.table_config,text,bigint,etl.table_state)'
+    ]::regprocedure[];
+    v_name name;
+    v_proc regprocedure;
+BEGIN
+    -- Смена возможна только в окне обслуживания. Активный вызов не должен
+    -- продолжить работу с другими правами после ожидания установщика.
+    FOREACH v_name IN ARRAY v_tables LOOP
+        EXECUTE format('LOCK TABLE ONLY etl.%I IN ACCESS EXCLUSIVE MODE NOWAIT', v_name);
+    END LOOP;
+    IF NOT EXISTS (SELECT FROM pg_namespace WHERE oid = v_schema AND nspowner = p_previous)
+       OR EXISTS (SELECT FROM pg_proc WHERE pronamespace = v_schema AND (
+            proowner <> p_previous OR NOT ((prokind = 'f' AND oid = ANY(v_functions))
+                                        OR (prokind = 'p' AND oid = ANY(v_procedures)))))
+       OR EXISTS (SELECT FROM pg_depend WHERE refclassid = 'pg_namespace'::regclass AND refobjid = v_schema
+                  AND classid NOT IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass,
+                                      'pg_default_acl'::regclass)) THEN
+        RAISE EXCEPTION 'Неизвестный объект или неожиданный владелец в схеме etl';
+    END IF;
+
+    -- ALTER TABLE передаёт также первичный индекс и последовательность
+    -- IDENTITY. Запрещаем произвольные индексы и зависимости от чужих таблиц.
+    IF (SELECT count(*) FROM pg_class WHERE relnamespace = v_schema)
+          <> 2 * cardinality(v_tables) + cardinality(v_views) + 2
+       OR EXISTS (
+            SELECT FROM pg_class c WHERE c.relnamespace = v_schema AND (
+                c.relowner <> p_previous OR c.relpersistence <> 'p' OR c.relrowsecurity OR NOT (
+                    (c.relkind = 'r' AND c.relname = ANY(v_tables))
+                    OR (c.relkind = 'v' AND c.relname = ANY(v_views))
+                    OR (c.relkind = 'c' AND c.relname = 'load_result')
+                    OR (c.relkind = 'S' AND c.relname = 'run_log_run_id_seq')
+                    OR (c.relkind = 'i' AND EXISTS (
+                        SELECT FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid
+                        WHERE i.indexrelid = c.oid AND i.indisprimary AND t.relnamespace = v_schema
+                          AND t.relname = ANY(v_tables) AND c.relname::text = t.relname || '_pkey'
+                    ))
+                )
+            )
+       ) OR NOT EXISTS (
+           SELECT FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'etl.run_log_run_id_seq'::regclass
+             AND refclassid = 'pg_class'::regclass AND refobjid = 'etl.run_log'::regclass AND refobjsubid = 1
+             AND deptype = 'i'
+       ) THEN
+        RAISE EXCEPTION 'Проверьте перечень таблиц, индексов, представлений, последовательностей etl и их владельцев';
+    END IF;
+    -- Типы строк и их массивы передаются PostgreSQL автоматически.
+    IF (SELECT count(*) FROM pg_type WHERE typnamespace = v_schema) <> 2 * cardinality(v_types)
+       OR EXISTS (
+           SELECT FROM pg_type t WHERE t.typnamespace = v_schema AND (t.typowner <> p_previous OR NOT EXISTS (
+               SELECT FROM pg_class c JOIN pg_type b ON b.oid = c.reltype AND b.typrelid = c.oid
+               WHERE c.relnamespace = v_schema AND c.relname = ANY(v_types) AND b.typtype = 'c'
+                 AND b.typname = c.relname AND b.typnamespace = v_schema
+                 AND (t.oid = b.oid OR (t.oid = b.typarray AND t.typelem = b.oid AND t.typtype = 'b'
+                                      AND t.typname::text = '_' || b.typname))
+           ))
+       ) OR EXISTS (
+           SELECT FROM pg_class c WHERE c.relnamespace = v_schema AND (
+               EXISTS (SELECT FROM pg_trigger WHERE tgrelid = c.oid AND NOT tgisinternal)
+               OR EXISTS (SELECT FROM pg_policy WHERE polrelid = c.oid)
+               OR EXISTS (SELECT FROM pg_rewrite WHERE ev_class = c.oid AND rulename <> '_RETURN')
+               OR EXISTS (SELECT FROM pg_inherits WHERE inhrelid = c.oid OR inhparent = c.oid)
+           )
+       ) OR EXISTS (
+           -- Первичные ключи, ссылки и CHECK уже проверены по содержимому в etl_migrate.
+           -- На остальных таблицах ограничений сверх первичного ключа нет.
+           WITH expected(rel, kind, n) AS (VALUES
+               ('etl.oracle_policy'::regclass, 'c', 1), ('etl.oracle_bindings'::regclass, 'f', 1),
+               ('etl.core_version'::regclass, 'c', 4), ('etl.schema_migrations'::regclass, 'c', 2)
+           ), actual AS (
+               SELECT conrelid AS rel, contype::text AS kind, count(*) AS n FROM pg_constraint
+               WHERE connamespace = v_schema AND contype <> 'p' GROUP BY conrelid, contype
+           )
+           SELECT FROM expected e FULL JOIN actual a USING (rel, kind) WHERE a.n IS DISTINCT FROM e.n
+       ) THEN
+        RAISE EXCEPTION 'Неизвестный тип, ограничение или зависимый объект в схеме etl';
+    END IF;
+    IF v_runner <> p_previous AND (
+        NOT EXISTS (SELECT FROM pg_namespace n, aclexplode(n.nspacl) a WHERE n.oid = v_schema
+                    AND a.grantee = v_runner AND a.privilege_type = 'USAGE')
+        OR (SELECT count(DISTINCT p.oid) FROM pg_proc p, aclexplode(p.proacl) a
+            WHERE p.oid IN ('etl.load(text,text,text,text)'::regprocedure, 'etl.retention(text)'::regprocedure,
+                            'etl.retention_batch(text,timestamptz,text)'::regprocedure,
+                            'etl.log_load_error(text,timestamptz,text,text,text,text)'::regprocedure)
+              AND a.grantee = v_runner AND a.privilege_type = 'EXECUTE') <> 4
+    ) THEN
+        RAISE EXCEPTION 'Прежние выдачи USAGE и EXECUTE не соответствуют исполнителю %', p_previous_runner;
+    END IF;
+    IF p_previous = v_owner THEN
+        RETURN;
+    END IF;
+    CALL pg_temp.etl_check_target_access(p_previous);
+    ALTER SCHEMA etl OWNER TO CURRENT_USER;
+    FOREACH v_name IN ARRAY v_tables LOOP
+        EXECUTE format('ALTER TABLE etl.%I OWNER TO CURRENT_USER', v_name);
+    END LOOP;
+    ALTER TYPE etl.load_result OWNER TO CURRENT_USER;
+    FOREACH v_name IN ARRAY v_views LOOP
+        EXECUTE format('ALTER VIEW etl.%I OWNER TO CURRENT_USER', v_name);
+    END LOOP;
+    FOREACH v_proc IN ARRAY v_functions || v_procedures LOOP
+        EXECUTE format('ALTER ROUTINE %s OWNER TO CURRENT_USER', v_proc);
+    END LOOP;
+END;
+$transfer$;
+
 -- Нормализуем вывод pg_get_expr и pg_get_constraintdef только на время
 -- проверки. Настройки клиента восстанавливаются при выходе из процедуры.
-CREATE PROCEDURE pg_temp.etl_migrate(p_runner text) LANGUAGE plpgsql
+CREATE PROCEDURE pg_temp.etl_migrate(p_runner text, p_allow_role_change boolean) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.3.0';
-    v_target_revision constant integer := 2;
+    v_target_release constant text := '0.4.0';
+    v_target_revision constant integer := 3;
     v_release text;
     v_revision integer := 0;
     v_step integer;
@@ -190,13 +638,17 @@ DECLARE
     v_applied_release text;
     v_previous_release numeric[] := ARRAY[0, 0, 0];
     v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+    v_runner oid := (SELECT oid FROM pg_roles WHERE rolname = p_runner);
+    v_mode text := CASE WHEN v_owner = v_runner THEN 'single' ELSE 'split' END;
     v_schema oid := 'etl'::regnamespace;
-    v_legacy boolean;
+    v_schema_owner oid := (SELECT nspowner FROM pg_namespace WHERE oid = v_schema);
+    v_previous_mode text;
+    v_previous_owner text;
+    v_previous_runner text;
+    v_change boolean := false;
+    v_legacy boolean := false;
     v_bad_table text;
 BEGIN
-    IF (SELECT nspowner FROM pg_namespace WHERE oid = v_schema) <> v_owner THEN
-        RAISE EXCEPTION 'Схема etl принадлежит другому владельцу';
-    END IF;
     IF to_regclass('etl.core_version') IS NULL AND to_regclass('etl.schema_migrations') IS NULL THEN
         -- Отсутствие версии само по себе не означает, что БД пуста.
         v_legacy := EXISTS (SELECT FROM pg_class WHERE relnamespace = v_schema)
@@ -215,24 +667,10 @@ BEGIN
         ) THEN
             RAISE EXCEPTION 'Неизвестная структура etl без версии. Поддерживаются стенды Р10 и Р11';
         END IF;
-
-        CREATE TABLE etl.core_version (
-            singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-            release_version text NOT NULL CHECK (release_version ~ '^(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$'),
-            schema_revision integer NOT NULL CHECK (schema_revision > 0),
-            installed_at timestamptz NOT NULL DEFAULT clock_timestamp()
-        );
-        CREATE TABLE etl.schema_migrations (
-            revision integer PRIMARY KEY CHECK (revision > 0),
-            description text NOT NULL,
-            release_version text NOT NULL,
-            checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
-            applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
-        );
     ELSE
         IF (SELECT count(*) FROM pg_class WHERE relnamespace = v_schema
             AND relname IN ('core_version','schema_migrations')
-            AND relowner = v_owner AND relkind = 'r') <> 2 THEN
+            AND relowner = v_schema_owner AND relkind = 'r') <> 2 THEN
             RAISE EXCEPTION 'Повреждены таблицы версий ядра ETL';
         END IF;
         SELECT release_version, schema_revision INTO v_release, v_revision
@@ -251,6 +689,62 @@ BEGIN
         IF (SELECT count(*) FROM etl.schema_migrations) <> v_revision THEN
             RAISE EXCEPTION 'История миграций не соответствует ревизии %', v_revision;
         END IF;
+    END IF;
+
+    IF v_legacy OR v_revision BETWEEN 1 AND 2 THEN
+        IF v_mode <> 'split' OR v_schema_owner <> v_owner THEN
+            RAISE EXCEPTION 'Сначала обновите прежнюю установку в split с действующими ролями';
+        END IF;
+        -- До ревизии 3 имена не хранились. Проверяем штатные прямые выдачи
+        -- до GRANT, чтобы не принять логин, который только наследует группу.
+        IF NOT EXISTS (SELECT FROM pg_class WHERE oid = to_regclass('etl.table_config')
+                       AND relkind = 'r' AND relowner = v_owner)
+           OR NOT EXISTS (SELECT FROM pg_namespace n, aclexplode(n.nspacl) a
+                          WHERE n.oid = v_schema AND a.grantee = v_runner AND a.privilege_type = 'USAGE')
+           OR EXISTS (
+               SELECT FROM (VALUES ('etl.load(text,text,text,text)'), ('etl.retention(text)'),
+                   ('etl.retention_batch(text,timestamptz,text)'),
+                   ('etl.log_load_error(text,timestamptz,text,text,text,text)')) AS api(signature)
+               WHERE NOT EXISTS (
+                   SELECT FROM pg_proc p, aclexplode(p.proacl) a
+                   WHERE p.oid = to_regprocedure(api.signature) AND p.proowner = v_owner
+                     AND a.grantee = v_runner AND a.privilege_type = 'EXECUTE'
+               )
+           ) THEN
+            RAISE EXCEPTION 'Для обновления в split проверьте прежнего владельца и права исполнителя %', p_runner
+                USING HINT = 'Ожидаются USAGE на схему etl и EXECUTE на load, retention, retention_batch и log_load_error.';
+        END IF;
+    ELSIF v_revision >= 3 THEN
+        SELECT role_mode, owner_role, runner_role INTO STRICT v_previous_mode, v_previous_owner, v_previous_runner
+        FROM etl.core_version WHERE singleton;
+        v_change := (v_previous_mode, v_previous_owner, v_previous_runner)
+                    IS DISTINCT FROM (v_mode, current_user::text, p_runner);
+        IF v_change AND NOT p_allow_role_change THEN
+            RAISE EXCEPTION 'Режим или роли отличаются от etl.core_version. Требуется allow_role_change=true';
+        END IF;
+        IF v_previous_owner IS DISTINCT FROM pg_get_userbyid(v_schema_owner)::text
+           OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname = v_previous_runner) THEN
+            RAISE EXCEPTION 'Прежние роли в etl.core_version не соответствуют владельцу схемы или исполнителю';
+        END IF;
+        IF v_change AND v_revision <> v_target_revision THEN
+            RAISE EXCEPTION 'Сначала выполните миграции с прежним режимом и ролями';
+        END IF;
+    END IF;
+
+    IF v_revision = 0 THEN
+        CREATE TABLE etl.core_version (
+            singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+            release_version text NOT NULL CHECK (release_version ~ '^(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$'),
+            schema_revision integer NOT NULL CHECK (schema_revision > 0),
+            installed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        );
+        CREATE TABLE etl.schema_migrations (
+            revision integer PRIMARY KEY CHECK (revision > 0),
+            description text NOT NULL,
+            release_version text NOT NULL,
+            checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
+            applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        );
     END IF;
 
     RAISE NOTICE 'БД %, ядро % → %, ревизия % → %', current_database(),
@@ -283,7 +777,15 @@ BEGIN
             v_previous_release := string_to_array(v_applied_release, '.')::numeric[];
         ELSE
             RAISE NOTICE '[%] %', lpad(v_step::text, 3, '0'), v_description;
+            IF v_step = 3 THEN
+                -- Передаём проверенную роль без изменения параметров сеанса
+                -- и общей сигнатуры миграций.
+                CREATE TEMP TABLE etl_install_roles ON COMMIT DROP AS SELECT p_runner AS runner_role;
+            END IF;
             EXECUTE format('SELECT pg_temp.%I()', v_name);
+            IF v_step = 3 THEN
+                DROP TABLE pg_temp.etl_install_roles;
+            END IF;
             INSERT INTO etl.schema_migrations (revision, description, release_version, checksum)
             VALUES (v_step, v_description, v_target_release, v_checksum);
         END IF;
@@ -312,13 +814,14 @@ BEGIN
          'finished_at timestamp with time zone, inserted bigint, updated bigint, deleted bigint, ' ||
          'new_versions bigint, status text, error text', 'run_id'),
         ('core_version', 'singleton boolean NOT NULL DEFAULT true, release_version text NOT NULL, ' ||
-         'schema_revision integer NOT NULL, installed_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()', 'singleton'),
+         'schema_revision integer NOT NULL, installed_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(), ' ||
+         'role_mode text NOT NULL, owner_role text NOT NULL, runner_role text NOT NULL', 'singleton'),
         ('schema_migrations', 'revision integer NOT NULL, description text NOT NULL, release_version text NOT NULL, ' ||
          'checksum text NOT NULL, applied_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()', 'revision')
     )
     SELECT e.rel INTO v_bad_table
     FROM expected e LEFT JOIN pg_class c ON c.relnamespace = 'etl'::regnamespace AND c.relname = e.rel
-    WHERE c.oid IS NULL OR c.relkind <> 'r' OR pg_get_userbyid(c.relowner) <> current_user
+    WHERE c.oid IS NULL OR c.relkind <> 'r' OR c.relowner <> v_schema_owner
        OR (SELECT string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod) ||
                              CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END ||
                              coalesce(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), ''), ', ' ORDER BY a.attnum)
@@ -337,32 +840,38 @@ BEGIN
                    AND confdeltype = 'c' AND convalidated)
        OR NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'etl.run_log'::regclass
                       AND attname = 'run_id' AND attidentity = 'a')
-       -- У переименованного запрета общего сервера может быть любое имя.
-       OR (SELECT count(*) <> 1 OR NOT bool_and(pg_get_expr(conbin, conrelid) = 'singleton' AND convalidated)
-           FROM pg_constraint WHERE conrelid = 'etl.oracle_policy'::regclass AND contype = 'c')
-       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'etl.core_version'::regclass
-                      AND contype = 'c' AND pg_get_expr(conbin, conrelid) = 'singleton' AND convalidated) THEN
+       -- Имена CHECK могут отличаться. Нужны ровно эти проверенные условия.
+       OR EXISTS (
+           WITH expected(rel, expr) AS (VALUES
+               ('etl.oracle_policy'::regclass, 'singleton'),
+               ('etl.core_version'::regclass, 'singleton'),
+               ('etl.core_version'::regclass, '(release_version ~ ''^(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$''::text)'),
+               ('etl.core_version'::regclass, '(schema_revision > 0)'),
+               ('etl.core_version'::regclass, '(((role_mode = ''split''::text) AND (owner_role <> runner_role)) OR ' ||
+                                               '((role_mode = ''single''::text) AND (owner_role = runner_role)))'),
+               ('etl.schema_migrations'::regclass, '(revision > 0)'),
+               ('etl.schema_migrations'::regclass, '(checksum ~ ''^[0-9a-f]{64}$''::text)')
+           ), actual AS (
+               SELECT conrelid AS rel, pg_get_expr(conbin, conrelid) AS expr,
+                      count(*) AS n, bool_and(convalidated AND NOT connoinherit) AS valid
+               FROM pg_constraint WHERE contype = 'c' AND conrelid IN (SELECT rel FROM expected)
+               GROUP BY 1, 2
+           )
+           SELECT FROM expected e FULL JOIN actual a USING (rel, expr)
+           WHERE e.rel IS NULL OR a.n IS DISTINCT FROM 1 OR NOT a.valid
+       ) THEN
         RAISE EXCEPTION 'Несовместимые ограничения таблиц ядра ETL';
     END IF;
 
-    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA etl FROM PUBLIC, %I', p_runner);
-    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA etl FROM PUBLIC, %I', p_runner);
-    -- REVOKE не снимает права через членство, в том числе от ALTER DEFAULT PRIVILEGES.
-    -- Чужие выдачи не меняем, без закрытой истории обновление небезопасно.
-    IF EXISTS (
-        SELECT FROM (VALUES (p_runner), ('public')) AS roles(who)
-        CROSS JOIN (VALUES ('etl.core_version'::regclass), ('etl.schema_migrations'::regclass)) AS tables(rel)
-        WHERE has_table_privilege(who, rel, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
-           OR has_any_column_privilege(who, rel, 'SELECT,INSERT,UPDATE,REFERENCES')
-    ) THEN
-        RAISE EXCEPTION 'У исполнителя или PUBLIC остался доступ к таблицам версий ETL'
-            USING HINT = 'Проверьте членство в ролях, права на колонки и ALTER DEFAULT PRIVILEGES.';
+    IF v_change THEN
+        CALL pg_temp.etl_transfer(v_schema_owner, v_previous_runner);
     END IF;
 
     -- Установщик и все четыре файла psql выполняются в одной транзакции.
     -- Ошибка в следующих разделах откатывает также версию и историю.
-    INSERT INTO etl.core_version AS c (release_version, schema_revision)
-    VALUES (v_target_release, v_target_revision)
+    -- При передаче меняем имена ролей только после проверки прав в 04.
+    INSERT INTO etl.core_version AS c (release_version, schema_revision, role_mode, owner_role, runner_role)
+    VALUES (v_target_release, v_target_revision, v_mode, current_user, p_runner)
     ON CONFLICT (singleton) DO UPDATE SET release_version = excluded.release_version,
         schema_revision = excluded.schema_revision, installed_at = excluded.installed_at
     WHERE (c.release_version, c.schema_revision) IS DISTINCT FROM
@@ -370,16 +879,17 @@ BEGIN
 END;
 $migrate$;
 
-CALL pg_temp.etl_migrate(v_etl_runner);
+CALL pg_temp.etl_migrate(v_etl_runner, v_allow_role_change);
+    v_allow_role_change := false;
 
-DROP PROCEDURE pg_temp.etl_migrate(text);
+DROP PROCEDURE pg_temp.etl_migrate(text, boolean);
 
-PERFORM pg_catalog.set_config('role', v_original_role, true);
+DROP PROCEDURE pg_temp.etl_transfer(oid, text);
 
--- 02_load_oracle2pg.sql SHA-256 5a55220f5f9fc06d0d013fe72197e64ab1c6e9d7fb44f7a8f103dacb95edca83
+DROP PROCEDURE pg_temp.etl_check_target_access(oid);
+
+-- 02_load_oracle2pg.sql SHA-256 0da648d6ddc7fda0330ef34b2138019eb1b988641722efe88618e6195905db38
     RAISE NOTICE '02_load_oracle2pg.sql';
-
-EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
 
 -- Не приводим к name до проверки длины: усечение расширило бы список доверия.
 CREATE OR REPLACE FUNCTION etl.fdw_names(p_names jsonb)
@@ -403,8 +913,6 @@ BEGIN
     RETURN v_names;
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.fdw_names(jsonb) FROM PUBLIC, %I', v_etl_runner);
 
 -- Проверка и замена списков выполняются под одной блокировкой.
 LOCK TABLE etl.oracle_policy IN SHARE ROW EXCLUSIVE MODE;
@@ -435,8 +943,6 @@ RETURNS boolean LANGUAGE sql STABLE STRICT SET search_path = pg_catalog, pg_temp
        AND CASE WHEN p_column = 0 THEN has_any_column_privilege(p_role, p_table, 'SELECT')
                 ELSE has_column_privilege(p_role, p_table, p_column::smallint, 'SELECT') END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.oracle_access(oid,oid,oid,int) FROM PUBLIC, %I', v_etl_runner);
 
 CREATE OR REPLACE VIEW etl.oracle_sources AS
 WITH sources AS (
@@ -472,8 +978,6 @@ LEFT JOIN sources s ON s.oid = d.refobjid
 -- Один объект Oracle. Примесь локальных таблиц и вложенные view запрещены.
 GROUP BY v.oid HAVING count(DISTINCT d.refobjid) = 1
     AND bool_and(etl.oracle_access(s.oid, s.ftserver, v.who, d.refobjsubid) IS TRUE);
-
-EXECUTE format('REVOKE ALL ON etl.oracle_sources FROM PUBLIC, %I', v_etl_runner);
 
 -- При сверке проекта старые версии заменяемых соседей не участвуют.
 -- Совместимость новых версий проверяет утилита на всём наборе.
@@ -520,8 +1024,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config,text[]) FROM PUBLIC, %I', v_etl_runner);
-
 -- При загрузке действуют все зарегистрированные соседи.
 CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -539,13 +1041,6 @@ BEGIN
     END IF;
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config) FROM PUBLIC, %I', v_etl_runner);
-
-IF pg_catalog.has_function_privilege(v_etl_runner, 'etl.validate_relations(etl.table_config)', 'EXECUTE') THEN
-    RAISE EXCEPTION 'У исполнителя осталось EXECUTE на etl.validate_relations(etl.table_config). Проверьте членство в ролях.';
-END IF;
-
 
 -- Advisory lock сериализует потоки, но сам по себе не мешает DDL.
 CREATE OR REPLACE FUNCTION etl.lock_relation(p_relation regclass, p_target boolean)
@@ -644,8 +1139,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.check_oracle_key_plan(text,int) FROM PUBLIC, %I', v_etl_runner);
-
 -- Проверяется при регистрации и повторно под блокировками перед чтением.
 -- Отсутствие прав или неприменимый период не должны означать полную сверку.
 CREATE OR REPLACE FUNCTION etl.validate_delete_check(p_config etl.table_config)
@@ -734,8 +1227,6 @@ BEGIN
     END IF;
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.validate_delete_check(etl.table_config) FROM PUBLIC, %I', v_etl_runner);
 
 -- Переносимые поля в порядке load_cols, по умолчанию в порядке приёмника.
 -- В динамический SQL попадают только имена из каталога, каждое экранировано отдельно.
@@ -844,11 +1335,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.load_columns(etl.table_config),
-    etl.validate_history_target(etl.table_config),
-    etl.projected_attributes(etl.table_config), etl.delta_predicate(etl.table_config,timestamp)
-    FROM PUBLIC, %I', v_etl_runner);
-
 -- Границы относятся к одной попытке, включая ожидание блокировки.
 -- Приводим параметры к типу колонки, сохраняя возможность поиска по индексу.
 CREATE OR REPLACE PROCEDURE etl.stage_delete_candidates(
@@ -903,8 +1389,6 @@ BEGIN
         ) q GROUP BY batch', v_terms, p_candidates, p_keys, p_delta);
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.oracle_key_batches(text,text,text,text[]) FROM PUBLIC, %I', v_etl_runner);
 
 -- Отсутствие в дельте ничего не говорит об удалении. Для PostgreSQL
 -- объединяем оба чтения одним оператором, чтобы при READ COMMITTED они
@@ -998,10 +1482,6 @@ BEGIN
     END IF;
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.stage_delete_candidates(etl.table_config,bigint,timestamptz),
-    etl.stage_checked_delta(etl.table_config,bigint,text,text,text,text),
-    etl.delete_missing(etl.table_config,bigint,text,text,text,text) FROM PUBLIC, %I', v_etl_runner);
 
 -- Проекция снимка может быть шире записи приёмника для хэша истории
 -- или технической метки дельты. Сверка не меняет границу и состав дельты.
@@ -1345,12 +1825,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.stage_snapshot(etl.table_config,text,bigint),
-    etl.stage_history(etl.table_config,text,bigint,etl.table_state),
-    etl.stage_source(etl.table_config,text,bigint,etl.table_state),
-    etl.prepare_upsert(etl.table_config,text,bigint,etl.table_state),
-    etl.upsert_pg(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, %I', v_etl_runner);
-
 DO $$
 BEGIN
     -- Позиционные конструкторы требуют совпадения и порядка, и типов полей.
@@ -1367,8 +1841,6 @@ BEGIN
     END IF;
 END;
 $$;
-
-EXECUTE format('REVOKE USAGE ON TYPE etl.load_result FROM PUBLIC, %I', v_etl_runner);
 
 -- Стабилизируем вывод дат, чисел и двоичных данных только при хэшировании.
 -- Представления источника и триггеры приёмника сохраняют настройки сеанса.
@@ -1441,9 +1913,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.stage_history_hashes(text,text,text,text,bigint,bigint),
-    etl.append_history_diff(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, %I', v_etl_runner);
-
 -- Каждое вхождение строки относится к поколению, в том числе при повторе
 -- снимка. Пустое поколение сохраняет свой номер только в состоянии потока.
 CREATE OR REPLACE PROCEDURE etl.append_history_generation(
@@ -1475,9 +1944,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.append_history_generation(etl.table_config,text,bigint,etl.table_state)
-    FROM PUBLIC, %I', v_etl_runner);
-
 -- События из перекрытия доставляются повторно. Приёмник может не иметь
 -- ключа и прав на чтение, поэтому записываем всю дельту без сопоставления.
 CREATE OR REPLACE PROCEDURE etl.append_events(
@@ -1506,9 +1972,6 @@ BEGIN
     p_result := ROW(v_inserted, 0, 0, 0, v_candidate, NULL);
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.append_events(etl.table_config,text,bigint,etl.table_state)
-    FROM PUBLIC, %I', v_etl_runner);
 
 -- Все ветки получают колонки и состояние только после ожидания общей цели.
 CREATE OR REPLACE PROCEDURE etl.begin_load(
@@ -1710,17 +2173,8 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA etl FROM PUBLIC;
-
-EXECUTE format('GRANT EXECUTE ON PROCEDURE etl.load(text,text,text,text),
-    etl.log_load_error(text,timestamptz,text,text,text,text) TO %I', v_etl_runner);
-
-PERFORM pg_catalog.set_config('role', v_original_role, true);
-
--- 03_load_pg2oracle.sql SHA-256 c579eb43ed06fd4dcbee57fdee91bc7ff2d8a7fe9b1df25916cd9c12c2574fb1
+-- 03_load_pg2oracle.sql SHA-256 ae5fd95624ee50c64522a71d7fefaa2880d35b2673b2077271ff0daae5d41884
     RAISE NOTICE '03_load_pg2oracle.sql';
-
-EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
 
 -- Используем тот же набор истинных значений, что и oracle_fdw 2.7.0.
 CREATE OR REPLACE FUNCTION etl.oracle_key(p_options text[])
@@ -1754,8 +2208,6 @@ WHERE w.fdwname = 'oracle_fdw'
 
 CREATE OR REPLACE VIEW etl.oracle_targets AS SELECT oid FROM etl.oracle_routes;
 
-EXECUTE format('REVOKE ALL ON etl.oracle_routes, etl.oracle_targets FROM PUBLIC, %I', v_etl_runner);
-
 -- После записи конфигурации в той же транзакции администратор передаёт
 -- ожидаемое назначение из доверенной политики. Любое расхождение прерывает её.
 CREATE OR REPLACE FUNCTION etl.confirm_oracle_target(
@@ -1779,9 +2231,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.confirm_oracle_target(text,oid,text,text,text)
-    FROM PUBLIC, %I', v_etl_runner);
-
 -- Локальная проверка до записи. Состав PK в Oracle сверяется при настройке FDW.
 CREATE OR REPLACE FUNCTION etl.validate_pg2oracle(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -1802,9 +2251,6 @@ BEGIN
     END IF;
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.validate_pg2oracle(etl.table_config), etl.oracle_key(text[])
-    FROM PUBLIC, %I', v_etl_runner);
 
 -- Oracle преобразует пустую строку в NULL. Пробелы сохраняют значение.
 CREATE OR REPLACE FUNCTION etl.check_oracle_values(p_id text, p_stage text)
@@ -1827,8 +2273,6 @@ BEGIN
     END LOOP;
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.check_oracle_values(text,text) FROM PUBLIC, %I', v_etl_runner);
 
 -- Возвращаем логические счётчики. Ошибка любой из физических операций
 -- прерывает общую транзакцию до обновления состояния и журнала.
@@ -1900,15 +2344,8 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON PROCEDURE etl.upsert_oracle(etl.table_config,text,bigint,etl.table_state)
-    FROM PUBLIC, %I', v_etl_runner);
-
-PERFORM pg_catalog.set_config('role', v_original_role, true);
-
--- 04_retention.sql SHA-256 8105e7293bdb1e5bb861a369d9d361d4a04869d4fa853cc75c914504618d3749
+-- 04_retention.sql SHA-256 06ef6ba9e83c5845a905cef78eac5201170fd5569605dc290e502c3e0556094a
     RAISE NOTICE '04_retention.sql';
-
-EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);
 
 -- Те же ограничения на оси действуют для отключённых соседей по OID.
 CREATE OR REPLACE FUNCTION etl.retention_profile(p_config etl.table_config)
@@ -1976,10 +2413,6 @@ BEGIN
 END;
 $$;
 
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.retention_profile(etl.table_config), etl.retention_target(regclass),
-    etl.retention_bound(text,interval,timestamptz)
-    FROM PUBLIC, %I', v_etl_runner);
-
 -- Одна проверка для предварительной сверки и каждой порции под блокировкой.
 CREATE OR REPLACE FUNCTION etl.retention_column(p_config etl.table_config)
 RETURNS pg_attribute LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -2015,8 +2448,6 @@ BEGIN
     RETURN v_column;
 END;
 $$;
-
-EXECUTE format('REVOKE EXECUTE ON FUNCTION etl.retention_column(etl.table_config) FROM PUBLIC, %I', v_etl_runner);
 
 -- Одна порция на транзакцию. Возвращает порог UTC, маркер правила для
 -- продолжения и число удалённых строк. Ошибка отменяет всю порцию.
@@ -2140,10 +2571,6 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION etl.retention_batch(text,timestamptz,text) FROM PUBLIC;
-
-EXECUTE format('GRANT EXECUTE ON FUNCTION etl.retention_batch(text,timestamptz,text) TO %I', v_etl_runner);
-
 -- Верхнеуровневый CALL в autocommit. Права на данные нужны только функции
 -- порции. При ошибке уже зафиксированные порции остаются в силе.
 CREATE OR REPLACE PROCEDURE etl.retention(p_id text)
@@ -2175,13 +2602,172 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON PROCEDURE etl.retention(text) FROM PUBLIC;
+-- Права применяем ко всему ядру после последнего CREATE OR REPLACE и до
+-- общего COMMIT. Настройки ALTER DEFAULT PRIVILEGES владельца не меняем.
+CREATE PROCEDURE pg_temp.etl_apply_privileges(p_runner text) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $privileges$
+DECLARE
+    v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+    v_runner oid := (SELECT oid FROM pg_roles WHERE rolname = p_runner);
+    v_schema oid := 'etl'::regnamespace;
+    v_api regprocedure[] := ARRAY[
+        'etl.load(text,text,text,text)', 'etl.retention(text)',
+        'etl.retention_batch(text,timestamptz,text)',
+        'etl.log_load_error(text,timestamptz,text,text,text,text)'
+    ]::regprocedure[];
+    v_versions oid[] := ARRAY['etl.core_version'::regclass, 'etl.schema_migrations'::regclass];
+    v_role record;
+    v_proc regprocedure;
+    v_type name;
+    v_table regclass;
+    v_change boolean;
+    v_retired text;
+BEGIN
+    IF v_runner IS NULL OR NOT EXISTS (SELECT FROM pg_namespace WHERE oid = v_schema AND nspowner = v_owner)
+       OR EXISTS (SELECT FROM pg_class WHERE relnamespace = v_schema AND relowner <> v_owner)
+       OR EXISTS (SELECT FROM pg_proc WHERE pronamespace = v_schema AND proowner <> v_owner)
+       OR EXISTS (SELECT FROM pg_type WHERE typnamespace = v_schema AND typowner <> v_owner) THEN
+        RAISE EXCEPTION 'Проверьте исполнителя % и владение объектами схемы etl ролью %', p_runner, current_user;
+    END IF;
+    SELECT (owner_role, runner_role) IS DISTINCT FROM (current_user::text, p_runner),
+           CASE WHEN role_mode = 'split' AND runner_role NOT IN (p_runner, current_user::text) THEN runner_role END
+    INTO STRICT v_change, v_retired FROM etl.core_version WHERE singleton;
+    -- У прежнего исполнителя отзываем только штатные выдачи. Остальные
+    -- привилегии, в том числе через группы, должны пройти проверку ниже.
+    IF v_retired IS NOT NULL THEN
+        EXECUTE format('REVOKE USAGE ON SCHEMA etl FROM %I', v_retired);
+        FOREACH v_proc IN ARRAY v_api LOOP
+            EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM %I', v_proc, v_retired);
+        END LOOP;
+    END IF;
+    -- У готовой схемы проверенные права владельца могли идти через PUBLIC.
+    -- Сохраняем их при закрытии схемы, в том числе для повторной установки.
+    GRANT USAGE, CREATE ON SCHEMA etl TO CURRENT_USER;
+    REVOKE ALL ON SCHEMA etl FROM PUBLIC;
+    REVOKE ALL ON ALL TABLES IN SCHEMA etl FROM PUBLIC;
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA etl FROM PUBLIC;
+    REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA etl FROM PUBLIC;
 
-EXECUTE format('GRANT EXECUTE ON PROCEDURE etl.retention(text) TO %I', v_etl_runner);
+    IF v_owner <> v_runner THEN
+        -- При назначении нового исполнителя не стираем его прежние права.
+        -- В обычном init по-прежнему устраняем прямые лишние выдачи.
+        IF NOT v_change THEN
+            EXECUTE format('REVOKE CREATE ON SCHEMA etl FROM %I', p_runner);
+            EXECUTE format('REVOKE GRANT OPTION FOR USAGE ON SCHEMA etl FROM %I', p_runner);
+            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA etl FROM %I', p_runner);
+            EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA etl FROM %I', p_runner);
+            EXECUTE format('REVOKE GRANT OPTION FOR EXECUTE ON ALL ROUTINES IN SCHEMA etl FROM %I', p_runner);
+            -- На штатных вызовах не меняем порядок ACL при сторонних выдачах.
+            FOR v_proc IN
+                SELECT p.oid FROM pg_proc p WHERE p.pronamespace = v_schema AND p.oid <> ALL(v_api)
+                  AND EXISTS (SELECT FROM aclexplode(p.proacl) a WHERE a.grantee = v_runner)
+            LOOP
+                EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM %I', v_proc, p_runner);
+            END LOOP;
+        END IF;
+        EXECUTE format('GRANT USAGE ON SCHEMA etl TO %I', p_runner);
+        FOREACH v_proc IN ARRAY v_api LOOP
+            EXECUTE format('GRANT EXECUTE ON ROUTINE %s TO %I', v_proc, p_runner);
+        END LOOP;
+    ELSE
+        GRANT ALL ON ALL TABLES IN SCHEMA etl TO CURRENT_USER;
+        GRANT ALL ON ALL SEQUENCES IN SCHEMA etl TO CURRENT_USER;
+        GRANT EXECUTE ON ALL ROUTINES IN SCHEMA etl TO CURRENT_USER;
+    END IF;
+    -- Отдельный тип load_result и типы строк таблиц и представлений имеют
+    -- собственные права. Массивы используют права соответствующего элемента.
+    FOR v_type IN SELECT typname FROM pg_type WHERE typnamespace = v_schema AND typtype = 'c' LOOP
+        EXECUTE format('REVOKE USAGE ON TYPE etl.%I FROM PUBLIC', v_type);
+        IF v_owner <> v_runner AND NOT v_change THEN
+            EXECUTE format('REVOKE USAGE ON TYPE etl.%I FROM %I', v_type, p_runner);
+        ELSIF v_owner = v_runner THEN
+            EXECUTE format('GRANT USAGE ON TYPE etl.%I TO CURRENT_USER', v_type);
+        END IF;
+    END LOOP;
 
-PERFORM pg_catalog.set_config('role', v_original_role, true);
+    -- Права других ролей не отзываем. При конфликте с защитой истории
+    -- откатываем установку целиком, в том числе выдачи по умолчанию.
+    IF EXISTS (
+        SELECT FROM (
+            SELECT relacl AS acl FROM pg_class WHERE oid = ANY(v_versions)
+            UNION ALL
+            SELECT attacl FROM pg_attribute WHERE attrelid = ANY(v_versions)
+        ) g, aclexplode(g.acl) a
+        WHERE a.grantee <> v_owner AND a.privilege_type <> 'SELECT'
+    ) THEN
+        RAISE EXCEPTION 'Посторонней роли разрешён доступ к таблицам версий ETL с правом изменения'
+            USING HINT = 'Проверьте права на таблицы и колонки и ALTER DEFAULT PRIVILEGES.';
+    END IF;
 
+    -- ADMIN OPTION может прийти через INHERIT без SET. Дальше исполнитель
+    -- сможет выдать себе новую роль и продолжить переходы через SET ROLE.
+    FOR v_role IN
+        WITH RECURSIVE reachable(oid, active) AS (
+            SELECT oid, oid = v_runner FROM pg_roles
+            WHERE (oid = v_runner AND oid <> v_owner) OR rolname = v_retired
+            UNION
+            SELECT m.roleid, r.active FROM pg_auth_members m JOIN reachable r
+              ON (m.member = r.oid AND m.set_option)
+              OR (m.admin_option AND pg_has_role(r.oid, m.member, 'USAGE'))
+        )
+        SELECT oid, rolname, active FROM pg_roles JOIN reachable USING (oid)
+        UNION ALL SELECT 0::oid, 'PUBLIC'::name, false
+    LOOP
+        IF pg_has_role(v_role.oid, v_owner, 'USAGE') OR EXISTS (
+            SELECT FROM pg_roles WHERE rolname IN (
+                'pg_read_all_data', 'pg_write_all_data', 'pg_maintain',
+                'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program'
+            ) AND pg_has_role(v_role.oid, oid, 'USAGE')
+        ) THEN
+            RAISE EXCEPTION 'Роли % доступна роль владельца или привилегированная роль PostgreSQL', v_role.rolname;
+        END IF;
+        IF has_schema_privilege(v_role.oid, v_schema, 'CREATE,USAGE WITH GRANT OPTION')
+           OR (NOT v_role.active AND has_schema_privilege(v_role.oid, v_schema, 'USAGE')) THEN
+            RAISE EXCEPTION 'У роли % остались лишние права на схему etl', v_role.rolname;
+        END IF;
+        SELECT oid INTO v_table FROM pg_class
+        WHERE relnamespace = v_schema AND relkind IN ('r','v','p','f','m') AND (
+            has_table_privilege(v_role.oid, oid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+            OR has_any_column_privilege(v_role.oid, oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+        ) LIMIT 1;
+        IF v_table = ANY(v_versions) THEN
+            RAISE EXCEPTION 'У роли % остался доступ к таблицам версий ETL', v_role.rolname;
+        ELSIF v_table IS NOT NULL THEN
+            RAISE EXCEPTION 'У роли % остался доступ к %', v_role.rolname, v_table;
+        END IF;
+        -- Планировщик может проверить права раньше фильтра по relkind.
+        -- Передаём функции только OID из каталога последовательностей.
+        IF EXISTS (SELECT FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid
+                   WHERE c.relnamespace = v_schema
+                     AND has_sequence_privilege(v_role.oid, s.seqrelid, 'SELECT,UPDATE,USAGE'))
+           OR EXISTS (SELECT FROM pg_type WHERE typnamespace = v_schema
+                      AND has_type_privilege(v_role.oid, oid, 'USAGE')) THEN
+            RAISE EXCEPTION 'У роли % остался доступ к последовательности или типу etl', v_role.rolname;
+        END IF;
+        SELECT oid INTO v_proc FROM pg_proc WHERE pronamespace = v_schema
+          AND has_function_privilege(v_role.oid, oid, 'EXECUTE')
+          AND (NOT v_role.active OR oid <> ALL(v_api)
+               OR has_function_privilege(v_role.oid, oid, 'EXECUTE WITH GRANT OPTION')) LIMIT 1;
+        IF v_proc IS NOT NULL THEN
+            RAISE EXCEPTION 'У роли % осталось EXECUTE на %. Проверьте членство в ролях.', v_role.rolname, v_proc;
+        END IF;
+    END LOOP;
+    IF v_change THEN
+        UPDATE etl.core_version SET role_mode = CASE WHEN v_owner = v_runner THEN 'single' ELSE 'split' END,
+            owner_role = current_user, runner_role = p_runner WHERE singleton;
+    END IF;
+END;
+$privileges$;
+
+CALL pg_temp.etl_apply_privileges(v_etl_runner);
+
+DROP PROCEDURE pg_temp.etl_apply_privileges(text);
+
+    IF pg_catalog.current_setting('role') <> v_original_role THEN
+        PERFORM pg_catalog.set_config('role', v_original_role, true);
+    END IF;
+    PERFORM pg_catalog.set_config('quote_all_identifiers', v_original_quote, true);
     PERFORM pg_catalog.set_config('search_path', v_original_path, true);
-    RAISE NOTICE 'Установка ядра ETL в БД % выполнена', current_database();
+    RAISE NOTICE 'Установка ядра ETL в БД % выполнена', pg_catalog.current_database();
 END;
 $etl_install$;

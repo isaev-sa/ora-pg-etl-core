@@ -107,7 +107,12 @@ def record_key(env, flow_id):
 def candidate(flow, policy):
     """Версия регистрации включает только правило выбранной БД проекта."""
     rule = config.grant_for(policy, flow).rule
-    registration = digest([flow.env, flow.project, asdict(flow.table), asdict(rule)])
+    parameters = asdict(rule)
+    # В 0.3.0 режим split был единственным и не входил в сериализацию.
+    # Явное указание этого же режима не должно отзывать действующие допуски.
+    if rule.role_mode == "split":
+        del parameters["role_mode"]
+    registration = digest([flow.env, flow.project, asdict(flow.table), parameters])
     schedule = digest([flow.planning.schedule, flow.planning.timezone])
     return Record(flow.env, flow.project, flow.table.id, flow.dag_id, digest(rule.identity),
                   registration, schedule, uuid4().hex, "pending")
@@ -231,6 +236,7 @@ def binding(snapshot, flow, record, *, require=False):
     """Связывает задачу с конкретным поколением. Черновик доступен только для разбора."""
     wanted = candidate(flow, snapshot.policy)
     ready = (record is not None and record.phase == "ready" and record.registration == wanted.registration
+             and record.database == wanted.database and record.env == flow.env and record.flow_id == flow.table.id
              and record.dag_id == flow.dag_id and record.project == flow.project and flow.table.enabled)
     if require and not ready:
         raise ConfigError("Нет подтверждения действующей регистрации")
@@ -301,10 +307,53 @@ def check_load(project, flow_id, config_dir, *, run_id) -> Route:
     return Route(flow, config.grant_for(snapshot.policy, flow, run.conf.get("direction")), run)
 
 
+# При передаче схемы прежний логин может остаться тем же. В split
+# исключаем доступ к владельцу через SET, наследование и выдачу ролей.
+_EXECUTOR_SQL = """
+    SELECT CASE %s
+        WHEN 'single' THEN n.nspowner = l.oid
+        WHEN 'split' THEN NOT EXISTS (
+            WITH RECURSIVE reachable(oid) AS (
+                SELECT l.oid
+                UNION
+                SELECT m.roleid FROM pg_catalog.pg_auth_members m JOIN reachable r
+                    ON (m.member = r.oid AND m.set_option)
+                    OR (m.admin_option AND pg_catalog.pg_has_role(r.oid, m.member, 'USAGE'))
+            )
+            SELECT FROM reachable a
+            WHERE pg_catalog.pg_has_role(a.oid, n.nspowner, 'USAGE')
+               OR pg_catalog.has_schema_privilege(a.oid, n.oid, 'CREATE')
+        )
+    END AND pg_catalog.has_schema_privilege(l.oid, n.oid, 'USAGE')
+        AND pg_catalog.has_function_privilege(l.oid, p.oid, 'EXECUTE')
+    FROM pg_catalog.pg_namespace n
+    JOIN pg_catalog.pg_roles l ON l.rolname = current_user
+    JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid AND p.proowner = n.nspowner
+    WHERE n.nspname = 'etl' AND p.proname = 'load' AND p.prokind = 'p' AND p.prosecdef
+      AND p.pronargs = 4 AND 'pg_catalog.text'::pg_catalog.regtype = ALL(p.proargtypes)
+"""
+
+
+_SINGLE_SQL = """
+    SELECT role_mode, owner_role, runner_role, singleton AND schema_revision >= 3
+    FROM etl.core_version
+"""
+
+
 def verify_runner(cursor, grant):
-    """Сверяет БД и роль на каждом соединении, включая сеанс записи ошибки."""
+    """Сверяет БД, логин и роль перед загрузкой, очисткой и отдельной записью ошибки."""
     cursor.execute(access.SESSION_SQL)
-    access.verify_session(grant.rule, cursor.fetchone(), admin=False)
+    facts = cursor.fetchone()
+    access.verify_session(grant.rule, facts, admin=False)
+    cursor.execute(_EXECUTOR_SQL, (grant.rule.role_mode,))
+    if cursor.fetchone() != (True,):
+        raise access.PolicyError("Режим или права исполнителя не совпадают с регистрацией")
+    if grant.rule.role_mode == "single":
+        # После перехода в split владелец может сохраниться. Таблицу версий
+        # читаем только после подтверждения владения в сеансе single.
+        cursor.execute(_SINGLE_SQL)
+        if cursor.fetchall() != [("single", facts[2], facts[2], True)]:
+            raise access.PolicyError("Регистрация single не соответствует версии ядра")
 
 
 def lock_runner(cursor, flow_id):

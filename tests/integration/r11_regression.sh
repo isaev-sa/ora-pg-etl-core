@@ -11,7 +11,23 @@ cd "$root/docker"
 [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]+$ ]]
 export TMPDIR="${R11_REPORT_DIR:-$root/test-results/$COMPOSE_PROJECT_NAME}"
 [[ "$TMPDIR" = /* ]]
-export COMPOSE_FILE="docker-compose.yml:$TMPDIR/wal.yml"
+mode="${R12_MODE:-split}"
+case "$mode/${R12_MATRIX:-0}" in
+    single/1)
+        if [[ "${R11_DISPOSABLE:-}" != "$root" || -e "$root/.git" ]]; then
+            echo "Для single выберите одноразовую копию через R11_DISPOSABLE" >&2
+            exit 2
+        fi
+        export COMPOSE_FILE="docker-compose.yml:r12.yml:$TMPDIR/wal.yml"
+        ;;
+    split/0)
+        export COMPOSE_FILE="docker-compose.yml:$TMPDIR/wal.yml"
+        ;;
+    *)
+        echo "Ожидается split без R12_MATRIX или R12_MODE=single с R12_MATRIX=1" >&2
+        exit 2
+        ;;
+esac
 set -a
 . ./xe.env.example
 set +a
@@ -80,6 +96,43 @@ check_idle() {
     [[ "$(pgquery "SELECT count(*) FROM variable WHERE starts_with(key,'etl_reconcile_')" airflow)" = 0 ]]
 }
 
+check_installation() {
+    # Проверяем и декларацию, и фактическое владение, и вызов от исполнителя.
+    # Один и тот же проект Compose мог использоваться до смены режима.
+    local db target owner runner access expected observed evidence=""
+    for db in dwh analytics; do
+        if [[ "$db" = dwh && "$mode" = single ]]; then
+            target=single owner=airflow_fdw runner=airflow_fdw access=f
+        else
+            target=split owner=etl_owner runner=etl_runner access=t
+        fi
+        expected="$db|0.4.0|3|$target|$owner|$runner|$owner|$owner|$owner|t|$access"
+        observed=$(pgquery "SELECT current_database(), release_version, schema_revision, role_mode,
+            owner_role, runner_role, n.nspowner::regrole, c.relowner::regrole, p.proowner::regrole,
+            has_schema_privilege(runner_role::name,n.oid,'USAGE')
+                AND has_function_privilege(runner_role::name,p.oid,'EXECUTE'),
+            has_function_privilege('etl_runner',p.oid,'EXECUTE')
+            FROM etl.core_version
+            JOIN pg_namespace n ON n.nspname='etl'
+            JOIN pg_class c ON c.oid='etl.table_config'::regclass
+            JOIN pg_proc p ON p.oid='etl.load(text,text,text,text)'::regprocedure;" "$db")
+        echo "Установка $observed"
+        if [[ "$observed" != "$expected" ]]; then
+            echo "Ожидалась установка $expected" >&2
+            exit 1
+        fi
+        evidence+="$observed"$'\n'
+    done
+    if [[ "$1" = resume ]]; then
+        if ! printf '%s' "$evidence" | cmp - "$TMPDIR/installation"; then
+            echo "Проверьте версии, режимы и роли исходной серии перед --resume" >&2
+            exit 1
+        fi
+    else
+        printf '%s' "$evidence" > "$TMPDIR/installation"
+    fi
+}
+
 begin_audit() {
     local service
     python3 -u ../tests/integration/lab.py --xe | tee "$TMPDIR/lab.out"
@@ -143,12 +196,13 @@ regression() {
 }
 
 case "${1:-}" in
-    --resume) shift ;;
-    "") start_lab ;;
+    --resume) phase=resume; shift ;;
+    "") phase=start; start_lab ;;
     *) echo "Ожидается запуск без параметров или --resume [--time-reversal STAND:DB:RUN]" >&2; exit 2 ;;
 esac
 container_ids | cmp - "$TMPDIR/containers"
 [[ "$(wc -l < "$TMPDIR/containers")" = 3 ]]
+check_installation "$phase"
 if [[ ! -e "$TMPDIR/identity" ]]; then
     begin_audit
 else

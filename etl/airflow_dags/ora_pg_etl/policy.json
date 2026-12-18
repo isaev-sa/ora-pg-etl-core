@@ -228,8 +228,8 @@
     "postgres": "analytics",
     "installation": "r10-stage-analytics",
     "database": "analytics",
+    "role_mode": "single",
     "conn_id": "pg_analytics_stage",
-    "admin_conn_id": "pg_analytics_stage_admin",
     "sources": [
       "billing",
       "oracle_billing",
@@ -250,8 +250,7 @@
       }
     ],
     "writes": [],
-    "runner_sha256": "33fa63ccbbb4c2a44862586db97159d72d2e200d77d59f53120c95c05ae431a1",
-    "admin_sha256": "d78caa53ea384db6784599ed53a1aa5d665d81d8feb80c17e815c0b40e7b1a73"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "crm",

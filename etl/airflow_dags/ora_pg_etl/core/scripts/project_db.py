@@ -28,8 +28,8 @@ class GroupResult:
 def read_session(flow: ProjectIntegration, policy, connect):
     """Возвращает фабрику контекста READ ONLY для диагностики конкретного потока.
 
-    Без разрешения возбуждает PolicyError. Каждый вход заново сверяет оба
-    подключения и выдаёт курсор владельца либо возбуждает DatabaseError.
+    Без разрешения возбуждает PolicyError. Каждый вход заново сверяет режим
+    и сеансы, выдаёт курсор владельца либо возбуждает DatabaseError.
     """
     grant = grant_for(policy, flow)
 
@@ -100,7 +100,7 @@ def _execute(operation, postgres, tables, grants, connect):
     except Unknown as exc:
         return GroupResult(postgres, "unknown", (str(exc),))
     except DatabaseError:
-        return GroupResult(postgres, "failed", ("Проверьте пару подключений и объекты БД.",))
+        return GroupResult(postgres, "failed", ("Проверьте подключения, режим, роли и объекты БД.",))
 
 
 def run_groups(operation, flows, policy, connect, *, project, flow_id=None, postgres=None, ids=None):

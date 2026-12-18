@@ -53,6 +53,14 @@ def _status(rows, phase):
     return new
 
 
+def _block_ready(pairs, failed_ids=()):
+    blocked = [(old, replace(old, phase="blocked"))
+               for old, _ in pairs if old and old.phase == "ready"
+               and (not failed_ids or old.flow_id in failed_ids)]
+    if blocked:
+        runtime.transition(blocked)
+
+
 def _fresh(snapshot, rows):
     current = runtime.parse_projects(snapshot.root)
     fresh = {f.table.id: runtime.candidate(f, current.policy) for f in current.flows}
@@ -109,12 +117,7 @@ def _process(snapshot, flows, known, database, connect, operation):
             # После обнаружения расхождения нельзя полагаться на прежнее
             # подтверждение, даже если сам YAML не менялся. При общем отказе
             # сеанса результат недостоверен для всей выбранной группы.
-            runtime.transition([
-                (old, replace(old, phase="blocked"))
-                for old, new in existing + changes
-                if old and old.phase == "ready"
-                and (not checked.failed_ids or old.flow_id in checked.failed_ids)
-            ])
+            _block_ready(existing + changes, checked.failed_ids)
             return checked
         changes = [(old, new) for old, new in changes if old and old.phase in _UNCERTAIN]
         if not changes:
@@ -135,7 +138,16 @@ def _process(snapshot, flows, known, database, connect, operation):
         old and old.phase == "verify" and old.registration == new.registration for old, new in changes)
     if operation != "check":
         if uncertain:
-            perform("check", uncertain)
+            # Сбой сверки unknown не отменяет уже выявленных расхождений.
+            # Сохраняем неопределённый исход, отзываем допуски до выхода.
+            try:
+                checked = perform("check", uncertain)
+            except Exception:
+                _block_ready(changes)
+                raise
+            if not checked.ok and not checked.failed_ids:
+                _block_ready(changes)
+                return checked
         if verifying:
             rows = [old for old, new in changes]
         else:

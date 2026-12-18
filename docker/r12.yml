@@ -1,0 +1,26 @@
+# Дополнительный файл Compose для чистой установки и обновления в тестах Р12.
+# При R12_MATRIX=1 обе СУБД и Airflow стартуют вместе. Иначе ядро устанавливает клиент.
+# Пароль общего логина тестовый, отдельно от паролей раздельных логинов.
+x-r12: &r12
+  R12_MODE: ${R12_MODE:?Выберите single, split или upgrade}
+  R12_MATRIX: ${R12_MATRIX:-0}
+  SINGLE_PASS: TestR12Shared
+
+services:
+  postgres:
+    environment: *r12
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          for db in dwh analytics; do
+            PGPASSWORD="$$POSTGRES_PASSWORD" psql -XqAt -h localhost -U postgres -d "$$db" -c \
+              "select shobj_description(oid,'pg_database') from pg_database where datname=current_database()
+               and exists (select from pg_extension where extname='oracle_fdw')
+               and ('$$R12_MATRIX'='0' or (to_regprocedure('etl.load(text,text,text,text)') is not null
+                    and to_regprocedure('etl.retention(text)') is not null))
+               and to_regclass(case when current_database()='dwh' then 'crm.orders' else 'billing.payments' end) is not null" |
+              grep -Fxq "r10-dev-$$db" || exit 1
+          done
+  airflow:
+    environment: *r12

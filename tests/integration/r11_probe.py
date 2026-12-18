@@ -135,7 +135,9 @@ def busy():
 
 def crm_labels():
     """Возвращает ожидаемые метки задач CRM для текущих подтверждений sync."""
-    RESULT["ora_pg_etl_admin"] = runtime.parse_projects(ROOT).binding.task_display_name("admin")
+    binding = runtime.parse_projects(ROOT).binding
+    for task in ("admin", "sync"):
+        RESULT["ora_pg_etl_" + task] = binding.task_display_name(task)
     for load in runtime.parse_loads("crm", ROOT / "crm/etl/config"):
         RESULT[load.flow.dag_id] = load.binding.task_display_name("load")
 

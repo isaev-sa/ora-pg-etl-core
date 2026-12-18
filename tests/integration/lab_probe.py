@@ -11,6 +11,8 @@ from airflow.models import Variable
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from sqlalchemy import text
 
+from lab_secrets import LabBackend
+
 from ora_pg_etl.core.scripts import access_policy
 
 
@@ -28,6 +30,16 @@ def _check_session(rule, admin):
                    pg_has_role('etl_owner', 'USAGE'), pg_has_role('etl_owner', 'SET'),
                    EXISTS (SELECT FROM pg_foreign_server WHERE has_server_privilege(oid, 'USAGE'))
         """)
+        if rule.role_mode == "single":
+            assert rule.database == "dwh" and rule.conn_id == rule.admin_conn_id == "pg_dwh_dev"
+            assert cursor.fetchone() == (False, True, False, False, True)
+            cursor.execute("""
+                SELECT role_mode, owner_role, runner_role, session_user, current_user
+                FROM etl.core_version
+            """)
+            assert cursor.fetchall() == [("single", "airflow_fdw", "airflow_fdw", "airflow_fdw", "airflow_fdw")]
+            cursor.execute("SELECT * FROM etl.table_config LIMIT 0")
+            return
         assert cursor.fetchone() == (False, False, False, admin, False)
         cursor.execute("""
             SELECT proname FROM pg_proc WHERE pronamespace='etl'::regnamespace
@@ -83,6 +95,15 @@ def main():
                        has_database_privilege('analytics', 'CONNECT')
             """)).one()
             assert tuple(row) == ("airflow", "airflow", False, False)
+        # Проверяем также недоступность второй схемы подключений dwh.
+        backend = LabBackend()
+        modes = {r.role_mode for r in active if r.database == "dwh"}
+        assert modes in ({"single"}, {"split"})
+        assert all(r.role_mode == "split" for r in active if r.database == "analytics")
+        inactive = (["pg_dwh_dev"] if modes == {"split"} else
+                    [f"pg_{alias}_dev{suffix}" for alias in ("crm", "billing", "odd")
+                     for suffix in ("", "_admin")])
+        assert not any(backend.get_conn_value(name) for name in inactive)
         for rule in active:
             _check_session(rule, admin)
     except Exception:

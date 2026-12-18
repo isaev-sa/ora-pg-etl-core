@@ -8,7 +8,7 @@ from lab import initialize, pg, prepare
 # Проверяем эффективные права, в том числе через PUBLIC и членство в ролях.
 # Для четырёх разрешённых вызовов проверяем точные сигнатуры.
 UNEXPECTED = """
-    WITH roles(who) AS (VALUES ('public'::name), (:'runner'), (:'app_owner')),
+    WITH roles(who) AS (VALUES ('public'::name), (:'restricted'), (:'app_owner')),
     schemas AS (
         SELECT oid, nspname FROM pg_namespace
         WHERE nspname IN ('etl', :'src', :'dst', :'filt', :'app')
@@ -105,13 +105,13 @@ def check_detection():
     for grant, expected in [
         ("""CREATE PROCEDURE etl.log_load_error(text,timestamptz,text,text,text)
             LANGUAGE plpgsql AS 'BEGIN END';
-            GRANT EXECUTE ON PROCEDURE etl.log_load_error(text,timestamptz,text,text,text) TO :"runner";""",
-         pg("SELECT :'runner', 'execute', 'etl.log_load_error(text,timestamp with time zone,text,text,text)';")),
+            GRANT EXECUTE ON PROCEDURE etl.log_load_error(text,timestamptz,text,text,text) TO :"restricted";""",
+         pg("SELECT :'restricted', 'execute', 'etl.log_load_error(text,timestamp with time zone,text,text,text)';")),
         ("GRANT EXECUTE ON PROCEDURE etl.log_load_error(text,timestamptz,text,text,text,text) TO PUBLIC;",
          "public|execute|etl.log_load_error(text,timestamp with time zone,text,text,text,text)"),
         ("""CREATE FUNCTION etl.retention_batch(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
-            GRANT EXECUTE ON FUNCTION etl.retention_batch(text) TO :"runner";""",
-         pg("SELECT :'runner', 'execute', 'etl.retention_batch(text)';")),
+            GRANT EXECUTE ON FUNCTION etl.retention_batch(text) TO :"restricted";""",
+         pg("SELECT :'restricted', 'execute', 'etl.retention_batch(text)';")),
         ("GRANT EXECUTE ON PROCEDURE etl.load(text,text,text,text) TO PUBLIC;",
          "public|execute|etl.load(text,text,text,text)"),
         ("GRANT EXECUTE ON PROCEDURE etl.retention(text) TO PUBLIC;",

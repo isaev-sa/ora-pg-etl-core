@@ -96,6 +96,12 @@ class Factory(unittest.TestCase):
         self.assertEqual(set(self.parse("billing")),
                          {"billing_load_clients", "billing_load_export_balances", "billing_load_payments"})
 
+    def test_stage_split_and_single_without_connection(self):
+        self.variable.return_value = "STAGE"
+        self.assertEqual(set(self.parse("billing")),
+                         {"billing_load_clients", "billing_load_export_balances", "billing_load_payments"})
+        self.hook.assert_not_called()
+
     def test_environment_and_entrypoint(self):
         self.variable.return_value = "dev"
         with self.assertRaises(self.factory.runtime.ConfigError):

@@ -220,17 +220,17 @@ def check_permissions():
     forbidden = """
         SELECT 'event_dst' WHERE has_any_column_privilege(
             :'owner',format('%I.event_dst', :'app'),'SELECT,UPDATE,REFERENCES');
-        SELECT role_name, srvname FROM (VALUES (:'runner'),(:'app_owner')) r(role_name)
+        SELECT role_name, srvname FROM (VALUES (:'restricted'),(:'app_owner')) r(role_name)
         CROSS JOIN pg_foreign_server
         WHERE srvname IN (:'rs',:'ws') AND has_server_privilege(role_name,oid,'USAGE');
-        SELECT role_name, relname FROM (VALUES (:'runner'),(:'app_owner')) r(role_name)
+        SELECT role_name, relname FROM (VALUES (:'restricted'),(:'app_owner')) r(role_name)
         CROSS JOIN pg_class
         WHERE relnamespace IN (format('%I', :'src')::regnamespace,format('%I', :'dst')::regnamespace)
           AND (has_any_column_privilege(role_name,oid,'SELECT,INSERT,UPDATE,REFERENCES')
                OR has_table_privilege(role_name,oid,'DELETE,TRUNCATE,MAINTAIN,TRIGGER'));
         SELECT relname FROM pg_class WHERE relnamespace=format('%I', :'app')::regnamespace
-          AND relkind='r' AND (has_any_column_privilege(:'runner',oid,'SELECT,INSERT,UPDATE,REFERENCES')
-               OR has_table_privilege(:'runner',oid,'DELETE,TRUNCATE,MAINTAIN,TRIGGER'));
+          AND relkind='r' AND (has_any_column_privilege(:'restricted',oid,'SELECT,INSERT,UPDATE,REFERENCES')
+               OR has_table_privilege(:'restricted',oid,'DELETE,TRUNCATE,MAINTAIN,TRIGGER'));
     """
     assert not pg(forbidden)
     assert pg('BEGIN; GRANT SELECT (label) ON :"app".event_dst TO :"owner";'

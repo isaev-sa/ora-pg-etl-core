@@ -24,6 +24,9 @@ SCRIPT = (SQL / "install.sql").read_text(encoding="utf-8")
 RELEASE, REVISION = installer.target((SQL / "01_schema.sql").read_text(encoding="utf-8"))
 NEXT_MAJOR = int(RELEASE.split(".")[0]) + 1
 VERSION = "SELECT release_version, schema_revision FROM etl.core_version"
+ROLES = "SELECT role_mode, owner_role, runner_role FROM etl.core_version"
+SPLIT = [("split", "etl_owner", "etl_runner")]
+SINGLE = dict(single_user_mode="true", etl_owner="airflow_fdw", etl_runner="airflow_fdw")
 R11 = "6b2241b2d5a5f1ad37bba2db12a46c96737eea75"
 LISTS = dict(read_servers='["read"]', write_servers='["write"]', filter_schemas='[]')
 
@@ -87,15 +90,29 @@ class Install(unittest.TestCase):
         self.cur.execute(sql)
         return self.cur.fetchall()
 
-    def psql(self, *, quoted=False, **options):
+    def login(self, user):
+        # Настоящий вход нужен для проверок session_user без привилегий postgres.
+        environment = {key: val for key, val in os.environ.items() if not key.startswith("PG")}
+        with patch.dict(os.environ, environment, clear=True):
+            conn = self.enterContext(closing(psycopg2.connect(
+                host=self.cur.connection.info.host, port=5432, user=user, dbname="postgres",
+            )))
+        conn.autocommit = True
+        return self.enterContext(conn.cursor())
+
+    def psql(self, *, user="postgres", quoted=False, before=None, after=None, **options):
         settings = "PGOPTIONS=-c client_min_messages=warning" + (" -c quote_all_identifiers=on" if quoted else "")
         args = ["docker", "exec", "-e", settings, self.container,
                 "psql", "-Xq", "-h", "/socket",
-                "-d", "postgres", "-v", "ON_ERROR_STOP=1", "--single-transaction"]
+                "-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "--single-transaction"]
         for key, value in (LISTS | options).items():
             args.extend(["-v", f"{key}={value}"])
+        if before:
+            args.extend(["-c", before])
         for name in installer.SOURCES:
             args.extend(["-f", f"/etl/{name}"])
+        if after:
+            args.extend(["-c", after])
         subprocess.run(args, check=True, stderr=subprocess.PIPE, text=True, timeout=30)
 
     def snapshot(self, *, versioned=True, definitions=True):
@@ -118,18 +135,59 @@ class Install(unittest.TestCase):
                 "SELECT viewname, definition FROM pg_views WHERE schemaname='etl' ORDER BY viewname",
             )
         if versioned:
-            queries += ("SELECT xmin, * FROM etl.core_version",
-                        "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision")
+            queries += (
+                "SELECT xmin, * FROM etl.core_version",
+                "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision",
+                "SELECT oid, typowner, typacl FROM pg_type WHERE typnamespace='etl'::regnamespace ORDER BY oid",
+                "SELECT attrelid, attnum, attacl FROM pg_attribute JOIN pg_class ON oid=attrelid "
+                "WHERE relnamespace='etl'::regnamespace AND attacl IS NOT NULL ORDER BY 1,2",
+            )
         return [self.rows(query) for query in queries]
+
+    def check_access(self, role, *, owner=False, runner=False):
+        """Сверяет схемные и объектные права, в том числе на колонки и типы массивов."""
+        self.cur.execute("""
+            SELECT has_schema_privilege(%(role)s, 'etl', 'USAGE'),
+                   has_schema_privilege(%(role)s, 'etl', 'CREATE'),
+                   has_schema_privilege(%(role)s, 'etl', 'USAGE WITH GRANT OPTION')
+        """, {"role": role})
+        self.assertEqual(self.cur.fetchone(), (runner or owner, owner, owner))
+        for query in (
+            """SELECT relname FROM pg_class, unnest(ARRAY['INSERT','UPDATE','SELECT','REFERENCES']) AS x(perm)
+               WHERE relnamespace='etl'::regnamespace AND relkind IN ('r','v')
+               AND has_any_column_privilege(%(role)s, oid, perm) <> %(owner)s""",
+            """SELECT relname FROM pg_class, unnest(ARRAY['DELETE','TRIGGER','MAINTAIN','TRUNCATE']) AS x(perm)
+               WHERE relnamespace='etl'::regnamespace AND relkind IN ('r','v')
+               AND has_table_privilege(%(role)s, oid, perm) <> %(owner)s""",
+            """SELECT perm FROM unnest(ARRAY['SELECT','UPDATE','USAGE']) AS x(perm)
+               WHERE has_sequence_privilege(%(role)s, 'etl.run_log_run_id_seq', perm) <> %(owner)s""",
+            """SELECT typname FROM pg_type WHERE typnamespace='etl'::regnamespace
+               AND has_type_privilege(%(role)s, oid, 'USAGE') <> %(owner)s""",
+            """SELECT oid::regprocedure FROM pg_proc WHERE pronamespace='etl'::regnamespace AND (
+                   has_function_privilege(%(role)s, oid, 'EXECUTE WITH GRANT OPTION') <> %(owner)s
+                   OR has_function_privilege(%(role)s, oid, 'EXECUTE') <> (%(owner)s OR (%(runner)s AND oid IN (
+                       'etl.load(text,text,text,text)'::regprocedure, 'etl.retention(text)'::regprocedure,
+                       'etl.retention_batch(text,timestamptz,text)'::regprocedure,
+                       'etl.log_load_error(text,timestamptz,text,text,text,text)'::regprocedure
+                   )))
+               )""",
+        ):
+            self.cur.execute(query, {"role": role, "owner": owner, "runner": runner})
+            self.assertEqual(self.cur.fetchall(), [], role)
 
     def test_driver_and_psql(self):
         self.cur.execute("SET quote_all_identifiers = on")
         self.cur.execute(_configured())
         self.assertEqual(self.rows("SHOW quote_all_identifiers"), [("on",)])
         self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
-        body = (SQL / "migrations/001_initial.sql").read_text(encoding="utf-8").split("$migration$")[1]
-        self.assertEqual(self.rows("SELECT revision, release_version, checksum FROM etl.schema_migrations WHERE revision=1"),
-                         [(1, RELEASE, sha256(body.encode()).hexdigest())])
+        self.assertEqual(self.rows(ROLES), SPLIT)
+        self.check_access("etl_owner", owner=True)
+        self.check_access("etl_runner", runner=True)
+        self.check_access("public")
+        files = sorted((SQL / "migrations").glob("*.sql"))
+        bodies = (file.read_bytes().split(b"$migration$")[1].replace(b"\r\n", b"\n") for file in files)
+        self.assertEqual(self.rows("SELECT revision, release_version, checksum FROM etl.schema_migrations ORDER BY 1"),
+                         [(i, RELEASE, sha256(body).hexdigest()) for i, body in enumerate(bodies, 1)])
         self.assertEqual(self.rows("""
             SELECT relname FROM pg_class WHERE relnamespace='etl'::regnamespace
             AND relname IN ('core_version','schema_migrations') AND
@@ -193,6 +251,7 @@ class Install(unittest.TestCase):
             CREATE ROLE extra_access NOLOGIN;
             CREATE ROLE history_reader NOLOGIN;
             GRANT SELECT ON etl.run_log TO history_reader;
+            GRANT EXECUTE ON PROCEDURE etl.retention(text) TO history_reader;
             INSERT INTO etl.run_log(id, status) VALUES ('crm__test', 'ok');
             INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__test', 1);
         """)
@@ -243,12 +302,91 @@ class Install(unittest.TestCase):
                 self.assertEqual(self.rows("SELECT has_function_privilege('extra_access', "
                                            "'etl.validate_relations(etl.table_config)', 'EXECUTE')"), [(True,)])
 
+    def test_direct_and_inherited_access(self):
+        self.psql()
+        self.cur.execute("""
+            GRANT ALL ON SCHEMA etl TO etl_runner, PUBLIC;
+            GRANT USAGE ON SCHEMA etl TO etl_runner WITH GRANT OPTION;
+            GRANT SELECT(id) ON etl.table_config TO etl_runner, PUBLIC;
+            GRANT ALL ON etl.run_log, etl.run_log_run_id_seq TO etl_runner, PUBLIC;
+            GRANT USAGE ON TYPE etl.load_result, etl.table_config TO etl_runner, PUBLIC;
+            GRANT EXECUTE ON ALL ROUTINES IN SCHEMA etl TO etl_runner, PUBLIC;
+            GRANT EXECUTE ON PROCEDURE etl.retention(text) TO etl_runner WITH GRANT OPTION;
+        """)
+        self.cur.execute(_configured())
+        self.check_access("public")
+        self.check_access("etl_runner", runner=True)
+        self.cur.execute("""
+            CREATE ROLE delegated;
+            CREATE ROLE indirect;
+            GRANT delegated TO etl_runner WITH INHERIT FALSE, SET TRUE;
+            GRANT indirect TO delegated WITH INHERIT TRUE, SET FALSE;
+        """)
+        self.psql()
+        before = self.snapshot()
+        for grant, error in (
+            ("GRANT CREATE ON SCHEMA etl TO indirect", "права на схему"),
+            ("GRANT SELECT(id) ON etl.table_config TO indirect", "доступ к etl.table_config"),
+            ("GRANT SELECT ON etl.core_version TO indirect", "доступ к таблицам версий"),
+            ("GRANT MAINTAIN ON etl.run_log TO indirect", "доступ к etl.run_log"),
+            ("GRANT USAGE ON etl.run_log_run_id_seq TO indirect", "последовательности"),
+            ("GRANT USAGE ON TYPE etl.table_config TO indirect", "типу"),
+            ("GRANT EXECUTE ON FUNCTION etl.oracle_key(text[]) TO indirect", "EXECUTE на etl.oracle_key"),
+            ("GRANT EXECUTE ON PROCEDURE etl.retention(text) TO indirect WITH GRANT OPTION", "EXECUTE на etl.retention"),
+            ("GRANT etl_owner TO indirect WITH INHERIT TRUE, SET FALSE", "роль владельца"),
+            ("GRANT etl_owner TO etl_runner WITH ADMIN TRUE, SET FALSE, INHERIT FALSE", "роль владельца"),
+            ("GRANT pg_read_all_data TO indirect", "привилегированная роль"),
+            ("GRANT pg_execute_server_program TO indirect", "привилегированная роль"),
+        ):
+            with self.subTest(grant=grant):
+                self.cur.execute("BEGIN")
+                self.cur.execute(grant)
+                with self.assertRaisesRegex(psycopg2.Error, error):
+                    self.cur.execute(_configured())
+                self.cur.execute("ROLLBACK")
+                self.assertEqual(self.snapshot(), before)
+
+    def test_inherited_admin_option(self):
+        self.psql()
+        self.cur.execute("""
+            CREATE ROLE delegated;
+            GRANT delegated TO etl_runner WITH INHERIT TRUE, SET FALSE;
+            GRANT etl_owner TO delegated WITH ADMIN TRUE, SET FALSE, INHERIT FALSE;
+            GRANT CREATE ON SCHEMA etl TO etl_runner;
+            UPDATE etl.oracle_policy SET project_mode=false;
+        """)
+        self.assertEqual(self.rows("""
+            SELECT pg_has_role('etl_runner','etl_owner','USAGE'),
+                   pg_has_role('etl_runner','etl_owner','SET'),
+                   pg_has_role('etl_runner','etl_owner','MEMBER WITH ADMIN OPTION')
+        """), [(False, False, True)])
+        before = self.snapshot()
+        policy = "SELECT xmin, * FROM etl.oracle_policy"
+        lists = self.rows(policy)
+        for method in ("driver", "psql"):
+            with self.subTest(method=method):
+                if method == "driver":
+                    with self.assertRaisesRegex(psycopg2.Error, "роль владельца"):
+                        self.cur.execute(_configured())
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError) as caught:
+                        self.psql()
+                    self.assertIn("роль владельца", caught.exception.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.rows(policy), lists)
+
     def test_parameters_and_transaction(self):
         with self.assertRaisesRegex(psycopg2.Error, "Заполните"):
             self.cur.execute(SCRIPT)
         for role in ("etl_owner", None, "  ", "я" * 32):
             with self.subTest(role=role), self.assertRaises(psycopg2.Error):
                 self.cur.execute(_configured(etl_runner=role))
+        for option in ("single_user_mode", "allow_role_change"):
+            with self.subTest(option=option), self.assertRaisesRegex(psycopg2.Error, "true или false"):
+                self.cur.execute(_configured(**{option: None}))
+            with self.subTest(option=option), self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.psql(**{option: "invalid"})
+            self.assertIn("boolean", caught.exception.stderr)
         for value in (None, "null", "{}", "[null]", '[""]', '["a","a"]'):
             with self.subTest(value=value), self.assertRaises(psycopg2.Error):
                 self.cur.execute(_configured(read_servers=value))
@@ -284,6 +422,171 @@ class Install(unittest.TestCase):
         self.cur.execute("COMMIT")
         self.assertEqual(self.rows(session), before)
 
+    def test_split_deployer(self):
+        # Логин не наследует права владельца, TEMPORARY есть только у NOLOGIN.
+        self.cur.execute("""
+            CREATE ROLE deploy LOGIN;
+            REVOKE ALL ON DATABASE postgres FROM PUBLIC;
+            GRANT CONNECT ON DATABASE postgres TO deploy;
+        """)
+        deploy = self.login("deploy")
+        for sql, message in (
+            ("REVOKE CONNECT ON DATABASE postgres FROM deploy", "CONNECT"),
+            ("GRANT CONNECT ON DATABASE postgres TO deploy", "CREATEROLE"),
+            ("CREATE ROLE etl_owner; CREATE ROLE etl_runner", "SET ROLE"),
+            ("GRANT etl_owner TO deploy WITH SET TRUE, INHERIT FALSE", "TEMPORARY"),
+            ("GRANT TEMPORARY ON DATABASE postgres TO etl_owner", "CREATE на БД"),
+        ):
+            self.cur.execute(sql)
+            with self.subTest(sql=sql), self.assertRaisesRegex(psycopg2.Error, message):
+                deploy.execute(_configured())
+            self.assertEqual(self.rows("SELECT to_regnamespace('etl')"), [(None,)])
+
+        self.cur.execute("GRANT CREATE ON DATABASE postgres TO etl_owner")
+        deploy.execute(_configured())
+        self.assertEqual(self.rows(ROLES), SPLIT)
+        self.cur.execute("REVOKE CREATE ON DATABASE postgres FROM etl_owner")
+        before = self.snapshot()
+        self.cur.execute("""
+            CREATE ROLE deploy_context;
+            GRANT deploy_context TO deploy WITH SET TRUE;
+            CREATE DOMAIN public.text AS pg_catalog.text CHECK (false);
+            CREATE DOMAIN public.jsonb AS pg_catalog.jsonb CHECK (false);
+        """)
+        self.psql(user="deploy", quoted=True, before="""
+            SET LOCAL ROLE deploy_context;
+            SET LOCAL search_path = public, pg_catalog;
+        """, after="""
+            DO $$ BEGIN
+                IF current_user <> 'deploy_context' OR current_setting('role') <> 'deploy_context'
+                   OR current_setting('search_path') <> '"public", "pg_catalog"'
+                   OR current_setting('quote_all_identifiers') <> 'on' THEN
+                    RAISE EXCEPTION 'Установщик изменил настройки сеанса';
+                END IF;
+            END $$;
+        """)
+        deploy.execute("SET search_path = public, pg_catalog")
+        deploy.execute(_configured())
+        deploy.execute("SELECT current_user, current_setting('role'), current_setting('search_path')")
+        self.assertEqual(deploy.fetchone(), ("deploy", "none", "public, pg_catalog"))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_split_prepared_schema(self):
+        self.cur.execute("""
+            CREATE ROLE etl_owner LOGIN;
+            CREATE ROLE etl_runner;
+            CREATE SCHEMA etl AUTHORIZATION etl_owner;
+            REVOKE CREATE ON SCHEMA etl FROM etl_owner;
+        """)
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.psql(user="etl_owner")
+        self.assertIn("USAGE и CREATE", caught.exception.stderr)
+        self.cur.execute("GRANT CREATE ON SCHEMA etl TO PUBLIC")
+        self.psql(user="etl_owner")
+        self.check_access("etl_owner", owner=True)
+        self.check_access("public")
+        before = self.snapshot()
+        self.login("etl_owner").execute(_configured())
+        self.psql(user="etl_owner")
+        self.assertEqual(self.rows(ROLES), SPLIT)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_single_preflight(self):
+        self.cur.execute("""
+            CREATE ROLE airflow_fdw LOGIN;
+            REVOKE TEMPORARY ON DATABASE postgres FROM PUBLIC;
+        """)
+        login = self.login("airflow_fdw")
+        with self.assertRaisesRegex(psycopg2.Error, "session_user, current_user"):
+            login.execute(_configured(**(SINGLE | {"etl_runner": "other"})))
+        self.cur.execute("SET ROLE airflow_fdw")
+        with self.assertRaisesRegex(psycopg2.Error, "session_user, current_user"):
+            self.cur.execute(_configured(**SINGLE))
+        self.cur.execute("RESET ROLE")
+        with self.assertRaisesRegex(psycopg2.Error, "TEMPORARY"):
+            login.execute(_configured(**SINGLE))
+        self.cur.execute("GRANT TEMPORARY ON DATABASE postgres TO airflow_fdw")
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.psql(user="airflow_fdw", **SINGLE)
+        self.assertIn("CREATE на БД", caught.exception.stderr)
+        self.assertEqual(self.rows("SELECT to_regnamespace('etl'), to_regrole('other')"), [(None, None)])
+        self.cur.execute("CREATE SCHEMA etl")
+        with self.assertRaisesRegex(psycopg2.Error, "другому владельцу"):
+            login.execute(_configured(**SINGLE))
+
+    def test_single_driver(self):
+        self.single(prepared=False)
+
+    def test_single_psql(self):
+        self.single(prepared=True)
+
+    def single(self, *, prepared):
+        self.cur.execute("""
+            CREATE ROLE airflow_fdw LOGIN NOSUPERUSER NOCREATEROLE;
+            CREATE SCHEMA existing AUTHORIZATION airflow_fdw;
+            ALTER DEFAULT PRIVILEGES FOR ROLE airflow_fdw GRANT ALL ON TABLES TO PUBLIC;
+            ALTER DEFAULT PRIVILEGES FOR ROLE airflow_fdw GRANT ALL ON SEQUENCES TO PUBLIC;
+            CREATE FUNCTION public.check_role() RETURNS event_trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF current_user = 'airflow_fdw' AND current_setting('role') <> 'none' THEN
+                    RAISE EXCEPTION 'Установка в single выполнила SET ROLE';
+                END IF;
+            END $$;
+            CREATE EVENT TRIGGER check_role ON ddl_command_start EXECUTE FUNCTION public.check_role();
+        """)
+        login = self.login("airflow_fdw")
+        defaults = "SELECT oid, xmin, * FROM pg_default_acl ORDER BY oid"
+        initial = self.rows(defaults)
+        if prepared:
+            self.cur.execute("""
+                CREATE SCHEMA etl AUTHORIZATION airflow_fdw;
+                REVOKE USAGE, CREATE ON SCHEMA etl FROM airflow_fdw;
+                GRANT USAGE, CREATE ON SCHEMA etl TO PUBLIC;
+                CREATE ROLE version_writer;
+                ALTER DEFAULT PRIVILEGES FOR ROLE airflow_fdw IN SCHEMA etl GRANT UPDATE ON TABLES TO version_writer;
+            """)
+            with self.assertRaisesRegex(psycopg2.Error, "доступ к таблицам версий"):
+                login.execute(_configured(**SINGLE))
+            self.assertEqual(self.rows("SELECT to_regclass('etl.core_version')"), [(None,)])
+            self.cur.execute("""
+                ALTER DEFAULT PRIVILEGES FOR ROLE airflow_fdw IN SCHEMA etl REVOKE UPDATE ON TABLES FROM version_writer;
+            """)
+            self.psql(user="airflow_fdw", quoted=True, **SINGLE)
+        else:
+            self.cur.execute("GRANT CREATE ON DATABASE postgres TO airflow_fdw")
+            login.execute(_configured(**SINGLE))
+            self.cur.execute("REVOKE CREATE ON DATABASE postgres FROM airflow_fdw")
+        self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
+        self.assertEqual(self.rows(ROLES), [("single", "airflow_fdw", "airflow_fdw")])
+        self.assertEqual(self.rows("SELECT to_regrole('etl_owner'), to_regrole('etl_runner')"), [(None, None)])
+        self.assertEqual(self.rows("""
+            SELECT proname FROM pg_proc WHERE pronamespace='etl'::regnamespace AND (
+                proowner <> 'airflow_fdw'::regrole
+                OR prosecdef <> (proname IN ('load','retention_batch','log_load_error'))
+                OR (proname <> 'retention' AND NOT coalesce('search_path=pg_catalog, pg_temp'=ANY(proconfig), false))
+            )
+        """), [])
+        self.check_access("airflow_fdw", owner=True)
+        self.check_access("public")
+        login.execute("""
+            CALL etl.log_load_error('crm__demo', clock_timestamp(), 'error', 'test');
+            CREATE FUNCTION existing.example() RETURNS int LANGUAGE sql AS 'SELECT 1';
+            CREATE TABLE existing.src(id int);
+        """)
+        self.assertEqual(self.rows("SELECT run_id, id, status FROM etl.run_log"), [(1, "crm__demo", "error")])
+        before = self.snapshot()
+        for run in (lambda: login.execute(_configured(**SINGLE)), lambda: self.psql(user="airflow_fdw", **SINGLE)):
+            run()
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.rows(defaults), initial)
+            self.assertEqual(self.rows("""
+                SELECT has_function_privilege('public','existing.example()','EXECUTE'),
+                       has_table_privilege('public','existing.src','INSERT')
+            """), [(True, True)])
+        with self.assertRaisesRegex(psycopg2.Error, "Списки FDW"):
+            login.execute(_configured(**SINGLE, read_servers="[]", allow_role_change="true"))
+        self.assertEqual(self.snapshot(), before)
+
     def install_r11(self):
         old = subprocess.check_output(["git", "show", f"{R11}:etl/sql/install.sql"], cwd=ROOT, text=True)
         self.cur.execute(_configured(old))
@@ -293,23 +596,388 @@ class Install(unittest.TestCase):
             INSERT INTO etl.row_state VALUES ('crm__history','test',1,2);
         """)
 
+    def prepare_transfer(self):
+        """Обновляет заполненную 0.3.0 с двумя FDW и явными выдачами обоим владельцам."""
+        old = subprocess.check_output(["git", "show", "v0.3.0:etl/sql/install.sql"], cwd=ROOT, text=True)
+        self.cur.execute(_configured(old))
+        self.cur.execute("""
+            CREATE ROLE airflow_fdw LOGIN;
+            CREATE ROLE etl_admin LOGIN;
+            CREATE ROLE reader;
+            GRANT etl_owner TO etl_admin WITH INHERIT FALSE, SET TRUE;
+            GRANT CREATE ON DATABASE postgres TO etl_owner, airflow_fdw;
+            CREATE EXTENSION oracle_fdw;
+            CREATE SERVER "read" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver 'test');
+            CREATE SERVER "write" FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver 'test');
+            -- Пароли тестовые. В этом тесте подключения к Oracle нет.
+            CREATE USER MAPPING FOR etl_owner SERVER "read" OPTIONS (user 'DEMO', password 'test_old');
+            CREATE USER MAPPING FOR etl_owner SERVER "write" OPTIONS (user 'DEMO', password 'test_old');
+            CREATE USER MAPPING FOR airflow_fdw SERVER "read" OPTIONS (user 'DEMO', password 'test_new');
+            CREATE USER MAPPING FOR airflow_fdw SERVER "write" OPTIONS (user 'DEMO', password 'test_new');
+            GRANT USAGE ON FOREIGN SERVER "read","write" TO etl_owner, airflow_fdw;
+            CREATE SCHEMA app;
+            CREATE FOREIGN TABLE app.src(id int, label text)
+                SERVER "read" OPTIONS (schema 'CRM', table 'SRC');
+            CREATE FOREIGN TABLE app.dst(id int OPTIONS (key 'true'), label text)
+                SERVER "write" OPTIONS (schema 'CRM', table 'DST');
+            CREATE TABLE app.items(id int PRIMARY KEY, label text);
+            INSERT INTO app.items VALUES (1,'one');
+            GRANT USAGE ON SCHEMA app TO etl_owner, airflow_fdw;
+            GRANT SELECT ON app.src TO etl_owner, airflow_fdw;
+            GRANT SELECT, INSERT, UPDATE ON app.items TO etl_owner, airflow_fdw;
+            GRANT SELECT, INSERT, DELETE ON app.dst TO etl_owner, airflow_fdw;
+            SET ROLE etl_owner;
+            CREATE SCHEMA unrelated;
+            CREATE TABLE unrelated.items(id int GENERATED ALWAYS AS IDENTITY);
+            INSERT INTO unrelated.items DEFAULT VALUES;
+            GRANT USAGE ON SCHEMA etl TO reader;
+            GRANT SELECT(id) ON etl.run_log TO reader;
+            GRANT SELECT ON etl.run_log_run_id_seq TO reader;
+            GRANT EXECUTE ON FUNCTION etl.oracle_key(text[]) TO reader;
+            GRANT USAGE ON TYPE etl.run_log TO reader;
+            INSERT INTO etl.table_config(id, direction, source, target, profile, load_mode,
+                                         write_mode, delete_check_mode, key_cols)
+            VALUES ('crm__in','oracle2pg','app.src','app.items','State-full','full','upsert','none','{id}'),
+                   ('crm__out','pg2oracle','app.items','app.dst','State-full','full','upsert','none','{id}');
+            SELECT etl.confirm_oracle_target('crm__out','app.dst'::regclass,'write','CRM','DST');
+            INSERT INTO etl.run_log(id,status) VALUES ('crm__in','ok'), ('crm__out','ok');
+            INSERT INTO etl.table_state VALUES ('crm__in','2026-01-01',7,1,now());
+            INSERT INTO etl.row_state VALUES ('crm__history','hash',1,2);
+            RESET ROLE;
+        """)
+        self.psql(user="etl_admin")
+        self.assertEqual(self.rows(ROLES), SPLIT)
+        self.assertEqual(self.rows("SELECT release_version FROM etl.schema_migrations ORDER BY revision"),
+                         [("0.3.0",), ("0.3.0",), (RELEASE,)])
+
+    def transfer_state(self):
+        # Роли сверяем отдельно. Сохраняем и отличаем OID от имён объектов.
+        queries = (
+            "SELECT oid FROM pg_namespace WHERE nspname='etl'",
+            "SELECT oid, relname FROM pg_class WHERE relnamespace='etl'::regnamespace ORDER BY oid",
+            "SELECT oid, typname FROM pg_type WHERE typnamespace='etl'::regnamespace ORDER BY oid",
+            "SELECT oid, xmin, * FROM pg_foreign_server ORDER BY oid",
+            "SELECT oid, xmin, umuser, umserver FROM pg_user_mapping ORDER BY oid",
+            "SELECT xmin, * FROM pg_foreign_table ORDER BY ftrelid",
+            "SELECT oid, relowner, relacl FROM pg_class WHERE relnamespace IN "
+            "('app'::regnamespace,'unrelated'::regnamespace) ORDER BY oid",
+            "SELECT xmin, * FROM app.items",
+            "SELECT last_value,is_called FROM unrelated.items_id_seq",
+            "SELECT xmin, * FROM etl.oracle_policy",
+            "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision",
+            "SELECT release_version, schema_revision, installed_at FROM etl.core_version",
+        )
+        return self.snapshot(versioned=False)[3:] + [self.rows(sql) for sql in queries]
+
+    def check_transfer(self, owner, state):
+        self.assertEqual(self.transfer_state(), state)
+        self.assertEqual(self.rows("""
+            SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='etl'
+            UNION SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relnamespace='etl'::regnamespace
+            UNION SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE pronamespace='etl'::regnamespace
+            UNION SELECT pg_get_userbyid(typowner) FROM pg_type WHERE typnamespace='etl'::regnamespace
+        """), [(owner,)])
+        self.assertEqual(self.rows("""
+            SELECT has_schema_privilege('reader','etl','USAGE'),
+                   has_column_privilege('reader','etl.run_log','id','SELECT'),
+                   has_sequence_privilege('reader','etl.run_log_run_id_seq','SELECT'),
+                   has_function_privilege('reader','etl.oracle_key(text[])','EXECUTE'),
+                   has_type_privilege('reader','etl.run_log','USAGE')
+        """), [(True,) * 5])
+        self.check_access(owner, owner=True)
+        self.check_access("etl_runner", runner=owner == "etl_owner")
+        self.check_access("public")
+
+    def test_transfer_cycle(self):
+        self.prepare_transfer()
+        target = self.login("airflow_fdw")
+        change = _configured(**SINGLE, allow_role_change="true")
+        state = self.transfer_state()
+        before = self.snapshot()
+        with self.assertRaisesRegex(psycopg2.Error, "наслед"):
+            target.execute(change)
+        self.cur.execute("GRANT etl_owner TO airflow_fdw WITH INHERIT TRUE, SET FALSE")
+        with self.assertRaisesRegex(psycopg2.Error, "allow_role_change"):
+            target.execute(_configured(**SINGLE))
+        self.cur.execute("BEGIN; SELECT FROM etl.table_config")
+        try:
+            with self.assertRaises(psycopg2.errors.LockNotAvailable):
+                target.execute(change)
+        finally:
+            self.cur.execute("ROLLBACK")
+        with self.assertRaisesRegex(psycopg2.Error, "Списки FDW"):
+            target.execute(_configured(**SINGLE, allow_role_change="true", read_servers="[]"))
+        self.assertEqual(self.snapshot(), before)
+        self.cur.execute("""
+            CREATE FUNCTION public.stop_transfer() RETURNS event_trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF (SELECT count(DISTINCT relowner) FROM pg_class
+                    WHERE relnamespace='etl'::regnamespace AND relkind='r') = 2 THEN
+                    RAISE EXCEPTION 'Сбой в середине передачи';
+                END IF;
+            END $$;
+            CREATE EVENT TRIGGER stop_transfer ON ddl_command_end WHEN TAG IN ('ALTER TABLE')
+                EXECUTE FUNCTION public.stop_transfer();
+        """)
+        with self.assertRaisesRegex(psycopg2.Error, "Сбой в середине передачи"):
+            target.execute(change)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.transfer_state(), state)
+        self.cur.execute("DROP EVENT TRIGGER stop_transfer")
+        target.execute(change)
+        self.cur.execute("REVOKE etl_owner FROM airflow_fdw")
+        self.assertEqual(self.rows(ROLES), [("single", "airflow_fdw", "airflow_fdw")])
+        self.check_transfer("airflow_fdw", state)
+        installed = self.snapshot()
+        self.psql(user="airflow_fdw", **SINGLE)
+        self.assertEqual(self.snapshot(), installed)
+        self.cur.execute("""
+            GRANT airflow_fdw TO etl_owner WITH INHERIT TRUE, SET FALSE;
+            REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+            GRANT CONNECT ON DATABASE postgres TO airflow_fdw;
+            GRANT etl_owner TO etl_admin WITH INHERIT TRUE, SET TRUE;
+        """)
+        # Сейчас администратор входит только через временную цепочку до airflow_fdw.
+        with self.assertRaisesRegex(psycopg2.Error, "CONNECT.*прежнего владельца"):
+            self.login("etl_admin").execute(_configured(allow_role_change="true"))
+        self.assertEqual(self.snapshot(), installed)
+        self.cur.execute("""
+            GRANT CONNECT ON DATABASE postgres TO etl_admin;
+            GRANT etl_owner TO etl_admin WITH INHERIT FALSE, SET TRUE;
+        """)
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.psql(user="etl_admin")
+        self.assertIn("allow_role_change", caught.exception.stderr)
+        self.assertEqual(self.snapshot(), installed)
+        self.psql(user="etl_admin", allow_role_change="true")
+        self.cur.execute("REVOKE airflow_fdw FROM etl_owner")
+        self.assertEqual(self.rows("SELECT has_database_privilege('etl_owner','postgres','CONNECT')"), [(False,)])
+        self.assertEqual(self.rows(ROLES), SPLIT)
+        self.check_transfer("etl_owner", state)
+        restored = self.snapshot()
+        self.login("etl_admin").execute(_configured())
+        self.assertEqual(self.snapshot(), restored)
+
+    def test_transfer_rejections(self):
+        self.prepare_transfer()
+        self.cur.execute("""
+            GRANT etl_owner TO airflow_fdw WITH INHERIT TRUE, SET FALSE;
+            ALTER FOREIGN TABLE app.src ADD COLUMN changed_at timestamp;
+            ALTER TABLE app.items ADD COLUMN changed_at timestamp;
+            GRANT DELETE ON app.items TO etl_owner;
+            UPDATE etl.oracle_policy SET filter_schemas = ARRAY['app'];
+        """)
+        change = _configured(**SINGLE, allow_role_change="true", filter_schemas='["app"]')
+        before, state = self.snapshot(), self.transfer_state()
+        for command, error in (
+            ("REVOKE CREATE ON DATABASE postgres FROM airflow_fdw", "CREATE"),
+            ("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC; GRANT CONNECT ON DATABASE postgres TO etl_owner",
+             "CONNECT.*прежнего владельца"),
+            ('DROP USER MAPPING FOR airflow_fdw SERVER "write"', "USER MAPPING"),
+            ('REVOKE USAGE ON FOREIGN SERVER "read" FROM airflow_fdw', "USAGE"),
+            ("REVOKE SELECT ON app.src FROM airflow_fdw", "SELECT"),
+            ("REVOKE DELETE ON app.dst FROM airflow_fdw", "DELETE"),
+            ("ALTER TABLE app.items OWNER TO etl_owner; ALTER TABLE app.items ENABLE ROW LEVEL SECURITY", "RLS"),
+            ("""
+                CREATE TABLE app.local_src AS TABLE app.items;
+                GRANT SELECT ON app.local_src TO etl_owner;
+                GRANT SELECT(id,label,changed_at) ON app.local_src TO airflow_fdw;
+                UPDATE etl.table_config SET source='app.local_src' WHERE id='crm__out';
+            """, "право блокировки источника app.local_src"),
+            ("""
+                REVOKE SELECT ON app.src FROM airflow_fdw;
+                GRANT SELECT(id) ON app.src TO airflow_fdw;
+                ALTER TABLE app.items DROP CONSTRAINT items_pkey, ADD COLUMN load_id bigint,
+                    ADD COLUMN loaded_at timestamptz, ADD COLUMN row_hash text;
+                UPDATE etl.table_config SET profile='History-diff', write_mode='diff_append',
+                    delete_check_mode='by_hash', key_cols=NULL, load_cols=ARRAY['id'] WHERE id='crm__in';
+            """, "SELECT на app.src.label"),
+            ("""
+                CREATE VIEW app.filtered AS SELECT id FROM app.src WHERE label IS NOT NULL;
+                ALTER VIEW app.filtered OWNER TO etl_owner;
+                GRANT SELECT(id) ON app.filtered TO airflow_fdw;
+                UPDATE etl.table_config SET source='app.filtered' WHERE id='crm__in';
+            """, "SELECT на представление app.filtered"),
+            ("""
+                CREATE VIEW app.filtered WITH (security_invoker=true) AS SELECT id FROM app.src WHERE label IS NOT NULL;
+                GRANT SELECT ON app.filtered TO etl_owner, airflow_fdw;
+                REVOKE SELECT ON app.src FROM airflow_fdw;
+                GRANT SELECT(id) ON app.src TO airflow_fdw;
+                UPDATE etl.table_config SET source='app.filtered' WHERE id='crm__in';
+            """, "SELECT на app.src .*колонки 2"),
+            ("""
+                REVOKE SELECT ON app.dst FROM airflow_fdw;
+                UPDATE etl.table_config SET profile='Event-append', write_mode='append_only',
+                    load_mode='incremental', watermark_col='changed_at', key_cols=NULL WHERE id='crm__out';
+            """, "SELECT на app.dst"),
+            ("""
+                ALTER TABLE app.items ADD COLUMN serial_id serial;
+                GRANT USAGE ON SEQUENCE app.items_serial_id_seq TO etl_owner;
+            """, "USAGE или UPDATE последовательности для app.items.serial_id"),
+            ("""
+                CREATE SEQUENCE app.extra_seq;
+                ALTER TABLE app.items ADD COLUMN extra bigint DEFAULT nextval('app.extra_seq');
+                GRANT UPDATE ON SEQUENCE app.extra_seq TO etl_owner;
+                GRANT SELECT ON SEQUENCE app.extra_seq TO airflow_fdw;
+            """, "USAGE или UPDATE последовательности для app.items.extra"),
+            ("""
+                GRANT DELETE ON app.items TO airflow_fdw;
+                REVOKE SELECT ON app.items FROM airflow_fdw;
+                GRANT SELECT(id,label,changed_at) ON app.items TO airflow_fdw;
+                UPDATE etl.table_config SET retention_col='changed_at', retention_interval='1 day' WHERE id='crm__in';
+            """, "SELECT и DELETE на таблицу app.items"),
+            ("UPDATE etl.table_config SET retention_col='changed_at', retention_interval='1 day' WHERE id='crm__in'",
+             "SELECT и DELETE на таблицу app.items"),
+            ("ALTER TABLE etl.schema_migrations DROP CONSTRAINT schema_migrations_checksum_check, "
+             "ADD CONSTRAINT schema_migrations_checksum_check CHECK (true)", "Несовместимые ограничения"),
+            ("ALTER TABLE etl.core_version DROP CONSTRAINT core_version_release_version_check, "
+             "ADD CONSTRAINT core_version_release_version_check CHECK (true)", "Несовместимые ограничения"),
+            ("ALTER TABLE etl.schema_migrations DROP CONSTRAINT schema_migrations_revision_check, "
+             "ADD CONSTRAINT schema_migrations_revision_check CHECK (revision > 0) NOT VALID",
+             "Несовместимые ограничения"),
+            ("ALTER TABLE etl.core_version DROP CONSTRAINT core_version_schema_revision_check, "
+             "ADD CONSTRAINT core_version_schema_revision_check CHECK (schema_revision > 0) NOT VALID",
+             "Несовместимые ограничения"),
+            ("CREATE TABLE etl.surprise(id int)", "перечень"),
+            ("CREATE INDEX surprise ON etl.table_config(profile)", "перечень"),
+            ("ALTER TABLE etl.run_log ADD CHECK (run_id>0)", "ограничение"),
+            ("CREATE TYPE etl.surprise AS ENUM ('x')", "Неизвестный тип"),
+            ('CREATE COLLATION etl.surprise FROM "C"', "Неизвестный объект"),
+            ("CREATE FUNCTION etl.oracle_key(int) RETURNS int LANGUAGE sql AS 'SELECT 1'", "Неизвестный объект"),
+            ("ALTER FUNCTION etl.oracle_key(text[]) OWNER TO postgres", "неожиданный владелец"),
+            ("ALTER TABLE etl.row_state OWNER TO postgres", "Несовместимая структура"),
+            ("GRANT SELECT ON etl.run_log TO etl_runner", "доступ к etl.run_log"),
+            ("UPDATE etl.core_version SET owner_role='reader'", "Прежние роли"),
+            ("UPDATE etl.core_version SET runner_role='reader'", "Прежние выдачи"),
+        ):
+            with self.subTest(command=command):
+                self.cur.execute("BEGIN")
+                try:
+                    self.cur.execute(command)
+                    self.cur.execute("SET LOCAL SESSION AUTHORIZATION airflow_fdw")
+                    with self.assertRaisesRegex(psycopg2.Error, error):
+                        self.cur.execute(change)
+                finally:
+                    self.cur.execute("ROLLBACK")
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.transfer_state(), state)
+
+    def test_transfer_permanent_access(self):
+        """Членство в прикладной роли сохраняет права на поля и последовательности после отзыва временной выдачи."""
+        self.prepare_transfer()
+        self.cur.execute("""
+            CREATE ROLE app_access;
+            GRANT app_access, etl_owner TO airflow_fdw WITH INHERIT TRUE, SET FALSE;
+            REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+            GRANT CONNECT ON DATABASE postgres TO app_access;
+            REVOKE SELECT ON app.src, app.dst FROM airflow_fdw;
+            GRANT SELECT(id,label) ON app.src TO app_access;
+            GRANT SELECT(label) ON app.dst TO app_access;
+            ALTER FOREIGN TABLE app.src ADD COLUMN unused int;
+            CREATE VIEW app.filtered WITH (security_invoker=true) AS SELECT id FROM app.src WHERE label IS NOT NULL;
+            GRANT SELECT ON app.filtered TO etl_owner, app_access;
+            UPDATE etl.oracle_policy SET filter_schemas=ARRAY['app'];
+            UPDATE etl.table_config SET source='app.filtered' WHERE id='crm__in';
+            CREATE SEQUENCE app.extra_seq;
+            ALTER TABLE app.items ADD COLUMN serial_id serial, ADD COLUMN extra bigint DEFAULT nextval('app.extra_seq'),
+                ADD COLUMN changed_at timestamp;
+            GRANT UPDATE ON SEQUENCE app.extra_seq TO etl_owner, app_access;
+            GRANT USAGE ON SEQUENCE app.items_serial_id_seq TO etl_owner, app_access;
+            UPDATE etl.table_config SET profile='Event-append', write_mode='append_only',
+                load_mode='incremental', watermark_col='changed_at', key_cols=NULL WHERE id='crm__out';
+        """)
+        before = self.transfer_state()
+        seq = ("SELECT last_value, is_called FROM app.extra_seq UNION ALL "
+               "SELECT last_value, is_called FROM app.items_serial_id_seq")
+        initial = self.rows(seq)
+        self.login("airflow_fdw").execute(_configured(**SINGLE, allow_role_change="true", filter_schemas='["app"]'))
+        self.cur.execute("REVOKE etl_owner FROM airflow_fdw")
+        self.check_transfer("airflow_fdw", before)
+        self.assertEqual(self.rows(seq), initial)
+        target = self.login("airflow_fdw")
+        target.execute("""
+            SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid='app.filtered'::regclass),
+                   EXISTS (SELECT FROM etl.oracle_targets WHERE oid='app.dst'::regclass),
+                   has_sequence_privilege('app.extra_seq','UPDATE'),
+                   has_sequence_privilege('app.items_serial_id_seq','USAGE')
+        """)
+        self.assertEqual(target.fetchone(), (True,) * 4)
+
+    def test_change_runner(self):
+        self.psql()
+        self.cur.execute("CREATE ROLE new_runner; GRANT SELECT ON etl.run_log TO new_runner")
+        change = _configured(etl_runner="new_runner", allow_role_change="true")
+        before = self.snapshot()
+        with self.assertRaisesRegex(psycopg2.Error, "allow_role_change"):
+            self.cur.execute(_configured(etl_runner="new_runner"))
+        with self.assertRaisesRegex(psycopg2.Error, "доступ к etl.run_log"):
+            self.cur.execute(change)
+        self.assertEqual(self.snapshot(), before)
+        self.cur.execute("REVOKE SELECT ON etl.run_log FROM new_runner")
+        self.cur.execute(change)
+        self.assertEqual(self.rows(ROLES), [("split", "etl_owner", "new_runner")])
+        self.check_access("new_runner", runner=True)
+        self.check_access("etl_runner")
+
     def test_upgrade_from_first_release(self):
         self.upgrade("0.1.0")
 
-    def test_upgrade_from_previous_release(self):
+    def test_upgrade_from_second_release(self):
         self.upgrade("0.2.0")
 
-    def upgrade(self, version):
+    def test_upgrade_from_previous_release(self):
+        self.upgrade("0.3.0", revision=2)
+
+    def test_preserve_original_roles(self):
+        old = subprocess.check_output(["git", "show", "v0.3.0:etl/sql/install.sql"], cwd=ROOT, text=True)
+        self.cur.execute(_configured(old))
+        self.cur.execute("""
+            ALTER ROLE etl_owner LOGIN;
+            CREATE ROLE app_login LOGIN;
+            GRANT etl_runner TO app_login WITH INHERIT TRUE;
+            INSERT INTO etl.run_log(id, status) VALUES ('crm__before', 'ok');
+        """)
+        before = self.snapshot()
+        with self.assertRaisesRegex(psycopg2.Error, "прежнюю установку в split"):
+            self.login("etl_owner").execute(_configured(single_user_mode="true", etl_runner="etl_owner",
+                                                       allow_role_change="true"))
+        self.assertEqual(self.snapshot(), before)
+        with self.assertRaisesRegex(psycopg2.Error, "права исполнителя"):
+            self.cur.execute(_configured(etl_runner="app_login", allow_role_change="true"))
+        self.assertEqual(self.snapshot(), before)
+        for sql in (
+            "REVOKE USAGE ON SCHEMA etl FROM etl_runner",
+            "REVOKE EXECUTE ON PROCEDURE etl.retention(text) FROM etl_runner",
+            "ALTER PROCEDURE etl.load(text,text,text,text) OWNER TO postgres",
+            "ALTER TABLE etl.table_config OWNER TO postgres",
+        ):
+            with self.subTest(sql=sql):
+                self.cur.execute("BEGIN")
+                self.cur.execute(sql)
+                with self.assertRaisesRegex(psycopg2.Error, "прежнего владельца и права исполнителя"):
+                    self.cur.execute(_configured())
+                self.cur.execute("ROLLBACK")
+                self.assertEqual(self.snapshot(), before)
+
+        self.psql()
+        self.assertEqual(self.rows(ROLES), SPLIT)
+        installed = self.snapshot()
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.psql(etl_runner="app_login")
+        self.assertIn("etl.core_version", caught.exception.stderr)
+        self.assertEqual(self.snapshot(), installed)
+
+    def upgrade(self, version, revision=1):
         old = subprocess.check_output(["git", "show", f"v{version}:etl/sql/install.sql"], cwd=ROOT, text=True)
         self.cur.execute(_configured(old))
-        self.assertEqual(self.rows(VERSION), [(version, 1)])
+        self.assertEqual(self.rows(VERSION), [(version, revision)])
         self.cur.execute("""
             INSERT INTO etl.run_log(id, status) VALUES ('crm__old','ok');
             INSERT INTO etl.table_state(id, last_run_id) VALUES ('crm__old',1);
         """)
         history = "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision"
         original = self.rows(history)
-        self.assertEqual(len(original), 1)
+        self.assertEqual(len(original), revision)
         self.cur.execute("""
             INSERT INTO etl.table_config(id, source, target, profile, load_mode, write_mode, delete_check_mode)
             VALUES ('crm__old', 'etl.table_state', 'etl.run_log', 'State-full', 'full', 'upsert', 'none');
@@ -317,12 +985,15 @@ class Install(unittest.TestCase):
         before = self.snapshot(versioned=False, definitions=False)
         self.cur.execute(_configured())
         self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
-        self.assertEqual(self.rows(history)[:1], original)
-        self.assertEqual(self.rows("SELECT revision, release_version FROM etl.schema_migrations WHERE revision=2"),
-                         [(2, RELEASE)])
+        self.assertEqual(self.rows(ROLES), SPLIT)
+        self.assertEqual(self.rows(history)[:revision], original)
+        self.assertEqual(self.rows(f"SELECT revision, release_version FROM etl.schema_migrations "
+                                   f"WHERE revision > {revision} ORDER BY 1"),
+                         [(i, RELEASE) for i in range(revision + 1, REVISION + 1)])
         after = self.snapshot(versioned=False, definitions=False)
-        self.assertEqual(after[4], [(*before[4][0], None, None, "rolling")])
-        after[4] = before[4]
+        if revision == 1:
+            self.assertEqual(after[4], [(*before[4][0], None, None, "rolling")])
+            after[4] = before[4]
         self.assertTrue(set(before[2]).issubset(after[2]))  # OID и права прежних подпрограмм
         after[2] = before[2]
         self.assertEqual(after, before)
@@ -347,6 +1018,7 @@ class Install(unittest.TestCase):
         after[2] = before[2]
         self.assertEqual(before, after)
         self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
+        self.assertEqual(self.rows(ROLES), SPLIT)
         snapshot = self.snapshot()
         self.cur.execute(_configured())
         self.assertEqual(self.snapshot(), snapshot)
@@ -380,10 +1052,13 @@ class Install(unittest.TestCase):
                 self.psql()
                 self.cur.execute("GRANT UPDATE(checksum) ON etl.schema_migrations TO extra_version_access")
         self.cur.execute("REVOKE extra_version_access FROM etl_runner")
-        self.cur.execute(_configured())
+        with self.assertRaisesRegex(psycopg2.Error, "доступ к таблицам версий"):
+            self.cur.execute(_configured())
         self.assertEqual(self.rows("""
             SELECT has_column_privilege('extra_version_access','etl.schema_migrations','checksum','UPDATE')
         """), [(True,)])
+        self.cur.execute("REVOKE UPDATE(checksum) ON etl.schema_migrations FROM extra_version_access")
+        self.cur.execute(_configured())
 
     def test_unknown_schema_and_history(self):
         self.cur.execute("CREATE ROLE etl_owner; CREATE SCHEMA etl AUTHORIZATION etl_owner; CREATE TABLE etl.other(id int)")
@@ -398,6 +1073,8 @@ class Install(unittest.TestCase):
             (f"UPDATE etl.core_version SET release_version='{NEXT_MAJOR}.0.0'", "Понижение версии"),
             ("DELETE FROM etl.schema_migrations", "История миграций"),
             ("DELETE FROM etl.core_version", "Повреждена запись"),
+            ("UPDATE etl.core_version SET runner_role='other'", "etl.core_version"),
+            ("ALTER TABLE etl.core_version DROP CONSTRAINT core_version_roles", "Несовместимые ограничения"),
             (f"UPDATE etl.schema_migrations SET release_version='{NEXT_MAJOR}.0.0'", "Версия выпуска в истории"),
             ("UPDATE etl.schema_migrations SET checksum=repeat('0',64)", "контрольную сумму"),
             ("DROP TABLE etl.core_version", "Повреждены таблицы"),

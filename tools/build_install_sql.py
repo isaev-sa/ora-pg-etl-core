@@ -13,7 +13,8 @@ SQL = Path(__file__).resolve().parents[1] / "etl" / "sql"
 SOURCES = ("01_schema.sql", "02_load_oracle2pg.sql", "03_load_pg2oracle.sql", "04_retention.sql")
 OUTPUT = SQL / "install.sql"
 SET_OWNER = "EXECUTE format('SET LOCAL ROLE %I', v_etl_owner);"
-RESTORE_ROLE = "PERFORM pg_catalog.set_config('role', v_original_role, true);"
+MIGRATE = "CALL pg_temp.etl_migrate(v_etl_runner, v_allow_role_change);"
+APPLY_PRIVILEGES = "CALL pg_temp.etl_apply_privileges(v_etl_runner);"
 
 HEADER = """\
 -- Установка и обновление ядра ETL в одной БД PostgreSQL 17.5.
@@ -21,46 +22,33 @@ HEADER = """\
 -- Исходники для разработки — 01…04 и migrations/. Пересборка — python tools/build_install_sql.py
 DO $etl_install$
 DECLARE
-    -- При обновлении укажите прежние имена групповых ролей.
-    v_etl_owner text := 'etl_owner';
-    v_etl_runner text := 'etl_runner';
+    -- В single задайте true и дважды точное имя текущего логина.
+    -- Прежние выпуски сначала обновите в split с исходными ролями.
+    v_single_user_mode boolean := false;
+    v_etl_owner pg_catalog.text := 'etl_owner';
+    v_etl_runner pg_catalog.text := 'etl_runner';
+    -- Только для отдельного перехода после резервного копирования и сверки.
+    -- После попытки верните false в своей копии.
+    v_allow_role_change boolean := false;
     -- Замените все три NULL на JSON-массивы. Пустой массив '[]' отключает категорию.
-    v_read_servers jsonb := NULL;    -- например '["crm_read","billing_read"]'
-    v_write_servers jsonb := NULL;   -- например '["crm_write"]'
-    v_filter_schemas jsonb := NULL;  -- например '["filter_crm"]'
+    v_read_servers pg_catalog.jsonb := NULL;    -- например '["crm_read","billing_read"]'
+    v_write_servers pg_catalog.jsonb := NULL;   -- например '["crm_write"]'
+    v_filter_schemas pg_catalog.jsonb := NULL;  -- например '["filter_crm"]'
     -- Разрешайте замену действующих списков только после сверки с политикой Airflow.
     v_allow_policy_change boolean := false;
 
     -- Конец параметров. Не оставляем клиенту роль владельца и изменённый путь поиска.
-    v_original_role text := pg_catalog.current_setting('role');
-    v_original_path text := pg_catalog.current_setting('search_path');
-    v_role text;
+    v_original_role pg_catalog.text := pg_catalog.current_setting('role');
+    v_original_path pg_catalog.text := pg_catalog.current_setting('search_path');
+    v_original_quote pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
 BEGIN
+    SET LOCAL quote_all_identifiers = off;
     SET LOCAL search_path = pg_catalog, pg_temp;
     IF v_read_servers IS NULL OR v_write_servers IS NULL OR v_filter_schemas IS NULL THEN
         RAISE EXCEPTION 'Заполните v_read_servers, v_write_servers и v_filter_schemas в начале файла';
     END IF;
-    IF v_etl_owner = v_etl_runner THEN
-        RAISE EXCEPTION 'Владелец ядра и исполнитель должны быть разными ролями';
-    END IF;
     RAISE NOTICE 'Установка ETL в БД %, владелец %, исполнитель %',
         current_database(), v_etl_owner, v_etl_runner;
-"""
-
-ROLE_SETUP = """\
-    FOREACH v_role IN ARRAY ARRAY[v_etl_owner, v_etl_runner] LOOP
-        IF v_role IS NULL OR v_role !~ '[^[:space:]]'
-           OR octet_length(v_role) > current_setting('max_identifier_length')::int THEN
-            RAISE EXCEPTION 'Пустое или слишком длинное имя роли ETL';
-        END IF;
-        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = v_role) THEN
-            EXECUTE format('CREATE ROLE %I NOLOGIN', v_role);
-        END IF;
-    END LOOP;
-    IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'etl'
-               AND pg_get_userbyid(nspowner)::text <> v_etl_owner) THEN
-        RAISE EXCEPTION 'Схема etl принадлежит другому владельцу. Проверьте v_etl_owner';
-    END IF;
 """
 
 POLICY_GUARD = """\
@@ -78,8 +66,12 @@ END IF;
 """
 
 FOOTER = """\
+    IF pg_catalog.current_setting('role') <> v_original_role THEN
+        PERFORM pg_catalog.set_config('role', v_original_role, true);
+    END IF;
+    PERFORM pg_catalog.set_config('quote_all_identifiers', v_original_quote, true);
     PERFORM pg_catalog.set_config('search_path', v_original_path, true);
-    RAISE NOTICE 'Установка ядра ETL в БД % выполнена', current_database();
+    RAISE NOTICE 'Установка ядра ETL в БД % выполнена', pg_catalog.current_database();
 END;
 $etl_install$;
 """
@@ -87,7 +79,11 @@ $etl_install$;
 
 # Заменяем только известные команды psql. Изменение их логики требует
 # проверить эквивалентный код в DO перед выпуском нового install.sql.
-PSQL_ROLES = r"""\if :{?etl_owner}
+PSQL_ROLES = r"""\if :{?single_user_mode}
+\else
+  \set single_user_mode false
+\endif
+\if :{?etl_owner}
 \else
   \set etl_owner etl_owner
 \endif
@@ -95,10 +91,25 @@ PSQL_ROLES = r"""\if :{?etl_owner}
 \else
   \set etl_runner etl_runner
 \endif
+\if :{?allow_role_change}
+\else
+  \set allow_role_change false
+\endif
+"""
 
-SELECT format('CREATE ROLE %I NOLOGIN', role_name)
-FROM (VALUES (:'etl_owner'), (:'etl_runner')) AS roles(role_name)
-WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = role_name)
+PSQL_PREPARE = r"""SELECT pg_catalog.current_setting('search_path') AS etl_original_path,
+       pg_catalog.current_setting('quote_all_identifiers') AS etl_original_quote,
+       pg_catalog.current_setting('role') AS etl_original_role \gset
+-- Одинаковая запись search_path в pg_proc.proconfig при любых настройках клиента.
+SET LOCAL quote_all_identifiers = off;
+SET LOCAL search_path = pg_catalog, pg_temp;
+SELECT format('DO %L', format(
+    'DECLARE v_single_user_mode boolean := %L; v_etl_owner text := %L;
+             v_etl_runner text := %L; v_allow_role_change boolean := %L; BEGIN %s END;',
+    :'single_user_mode', :'etl_owner', :'etl_runner', :'allow_role_change', $prepare$
+"""
+
+PSQL_PREPARED = r"""$prepare$))
 \gexec
 """
 
@@ -114,13 +125,10 @@ PSQL_MISSING_LISTS = r"""\else
 \endif
 """
 
-RUNNER_CHECK = "pg_catalog.has_function_privilege(:'etl_runner', 'etl.validate_relations(etl.table_config)', 'EXECUTE')"
-RUNNER_ERROR = ("RAISE EXCEPTION 'У исполнителя осталось EXECUTE на etl.validate_relations(etl.table_config). "
-                "Проверьте членство в ролях.';")
-PSQL_RUNNER = rf"""SELECT {RUNNER_CHECK} AS runner_access \gset
-\if :runner_access
-    DO $$ BEGIN {RUNNER_ERROR} END $$;
-\endif
+PSQL_RESTORE = r"""SELECT CASE WHEN pg_catalog.current_setting('role') <> :'etl_original_role'
+            THEN pg_catalog.set_config('role', :'etl_original_role', true) END AS etl_original_role,
+       pg_catalog.set_config('quote_all_identifiers', :'etl_original_quote', true) AS etl_original_quote,
+       pg_catalog.set_config('search_path', :'etl_original_path', true) AS etl_original_path \gset
 """
 
 
@@ -133,27 +141,20 @@ def _split_psql(source: str, block: str) -> tuple[str, str]:
 
 
 def _statement(query: str) -> str:
-    # split оставляет комментарии при следующей команде. Они не должны
-    # превращать SET LOCAL ROLE в смену роли на весь сеанс клиента.
+    # split оставляет комментарии в начале следующей команды.
     first = next((t for t in scan(query) if t.name not in ("SQL_COMMENT", "C_COMMENT")), None)
     if first is None:
         return query
     comments, sql = query[:first.start], query[first.start:]
-    if sql == 'SET ROLE :"etl_owner"':
-        return comments + SET_OWNER
-    if sql == "RESET ROLE":
-        return comments + RESTORE_ROLE
-    if sql == "CALL pg_temp.etl_migrate(:'etl_runner'::text)":
-        return comments + "CALL pg_temp.etl_migrate(v_etl_runner);"
+    if sql.startswith("CREATE PROCEDURE pg_temp."):
+        # Проверка внешнего DO не разбирает тело вложенной процедуры.
+        parse_plpgsql(sql)
+    if sql == "CALL pg_temp.etl_migrate(:'etl_runner'::text, :'allow_role_change'::boolean)":
+        return comments + MIGRATE + "\n    v_allow_role_change := false;"
+    if sql == "CALL pg_temp.etl_apply_privileges(:'etl_runner'::text)":
+        return comments + APPLY_PRIVILEGES
     if sql.startswith("INSERT INTO etl.oracle_policy "):
         return comments + POLICY_GUARD + sql + ";"
-    # DDL не принимает параметры запроса. Форматируем только идентификатор роли.
-    if first.name in ("CREATE", "GRANT", "REVOKE"):
-        for role in ("etl_owner", "etl_runner"):
-            suffix = f':"{role}"'
-            if sql.endswith(suffix):
-                prefix = sql.removesuffix(suffix).replace("%", "%%").replace("'", "''")
-                return comments + f"EXECUTE format('{prefix}%I', v_{role});"
     return query + ";"
 
 
@@ -200,18 +201,23 @@ def _include_migrations(directory: Path, schema: str) -> str:
 
 def _section(name: str, source: str) -> list[str]:
     if name == "01_schema.sql":
-        prefix, suffix = _split_psql(source, PSQL_ROLES)
-        return [*_statements(prefix), ROLE_SETUP.rstrip(), *_statements(suffix)]
+        prefix, rest = _split_psql(source, PSQL_ROLES)
+        before, body = _split_psql(rest, PSQL_PREPARE)
+        prepare, suffix = _split_psql(body, PSQL_PREPARED)
+        migrate, cleanup = _split_psql(suffix, "\\set allow_role_change false\n")
+        return [*_statements(prefix + before), prepare.rstrip(), *_statements(migrate + cleanup)]
     if name == "02_load_oracle2pg.sql":
         # Сохраняем сам INSERT и проверку etl.fdw_names из ветки с тремя списками.
         prefix, complete = _split_psql(source, PSQL_LISTS)
         insert, suffix = _split_psql(complete, PSQL_MISSING_LISTS)
         for key in ("read_servers", "write_servers", "filter_schemas"):
             insert = insert.replace(f":'{key}'::jsonb", f"v_{key}")
-        before, after = _split_psql(suffix, PSQL_RUNNER)
-        check = RUNNER_CHECK.replace(":'etl_runner'", "v_etl_runner")
-        guard = f"IF {check} THEN\n    {RUNNER_ERROR}\nEND IF;\n"
-        return [*_statements(prefix + insert.strip() + "\n" + before), guard, *_statements(after)]
+        return _statements(prefix + insert.strip() + "\n" + suffix)
+    if name == "04_retention.sql":
+        before, after = _split_psql(source, PSQL_RESTORE)
+        if after.strip():
+            raise ValueError("Восстановление параметров сеанса должно завершать 04_retention.sql")
+        return _statements(before)
     return _statements(source)
 
 
@@ -225,12 +231,12 @@ def build(directory: Path = SQL) -> str:
         if name == "01_schema.sql":
             source = _include_migrations(directory, source)
         section = "\n\n".join(_section(name, source))
-        if (section.count(SET_OWNER) != 1 or section.count(RESTORE_ROLE) != 1
-                or section.index(SET_OWNER) > section.index(RESTORE_ROLE)):
-            raise ValueError(f"Проверьте смену и восстановление роли в {name}")
         parts.append(section)
     parts.append(FOOTER)
     result = "\n\n".join(parts)
+    if (any(result.count(command) != 1 for command in (SET_OWNER, MIGRATE, APPLY_PRIVILEGES))
+            or not result.index(SET_OWNER) < result.index(MIGRATE) < result.index(APPLY_PRIVILEGES)):
+        raise ValueError("Проверьте смену роли, миграции и применение прав в 01_schema.sql и 04_retention.sql")
     statement, = parse_sql(result)
     if not isinstance(statement.stmt, ast.DoStmt) or result.count(POLICY_GUARD) != 1:
         raise ValueError("Ожидался один блок установки с проверкой политики FDW")

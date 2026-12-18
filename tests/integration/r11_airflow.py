@@ -354,12 +354,12 @@ def shared_server():
     assert not record(inbound)
     pg("""
         BEGIN;
-        SET LOCAL ROLE etl_owner;
+        SET LOCAL ROLE :"owner";
         UPDATE etl.oracle_policy SET read_servers = array_append(read_servers, 'crm_write')
             WHERE NOT ('crm_write' = ANY(read_servers));
         SET LOCAL ROLE app_owner;
         CREATE TABLE crm.results_copy (LIKE crm.results INCLUDING ALL);
-        GRANT SELECT, INSERT, UPDATE ON crm.results_copy TO etl_owner;
+        GRANT SELECT, INSERT, UPDATE ON crm.results_copy TO :"owner";
         UPDATE crm.results SET label='shared' WHERE id=31;
         COMMIT;
     """)
@@ -390,7 +390,7 @@ def shared_server():
         finally:
             pause(name)
     assert pg("""
-        SET ROLE etl_owner;
+        SET ROLE :"owner";
         SELECT source = b.target AND b.server_name = 'crm_write'
         FROM etl.table_config c JOIN etl.oracle_bindings b ON b.id='crm__export_results'
         WHERE c.id='crm__import_results';
@@ -455,7 +455,7 @@ def admin_suite():
     trigger(ADMIN, dict(operation="reconcile_status", **scope))
     # Только для синтетического тестового сбоя. Сверяем цель с источником
     # и факт успешного COMMIT до явного снятия признака этой попытки.
-    assert pg("""SET ROLE etl_owner;
+    assert pg("""SET ROLE :"owner";
         SELECT count(*) FROM ((TABLE crm.products EXCEPT ALL TABLE oracle_crm.products)
             UNION ALL (TABLE oracle_crm.products EXCEPT ALL TABLE crm.products)) diff;""") == "0"
     trigger(ADMIN, dict(operation="reconcile_release", confirmed=True, attempt_id=attempt, **scope))
@@ -495,7 +495,7 @@ def reconcile_scope():
     parsed(ADMIN, after=before)
     trigger(ADMIN, status)
     # Сверка исходного приёмника и журнала до снятия тестового признака.
-    assert pg("""SET ROLE etl_owner;
+    assert pg("""SET ROLE :"owner";
         SELECT count(*) FROM ((TABLE billing.payments EXCEPT ALL TABLE oracle_billing.payments)
             UNION ALL (TABLE oracle_billing.payments EXCEPT ALL TABLE billing.payments)) diff;""",
         database="analytics") == "0"
@@ -533,7 +533,7 @@ def benchmark():
         for i in range(50):
             target = f"{name}.bench_{i:02d}"
             ddl.append(f"CREATE TABLE {target} (LIKE {name}.clients INCLUDING ALL); "
-                       f"GRANT SELECT, INSERT, UPDATE ON {target} TO etl_owner;")
+                       f'GRANT SELECT, INSERT, UPDATE ON {target} TO :"owner";')
             rows.append(dict(id=f"{name}__bench_{i:02d}", postgres="dwh", direction="oracle2pg",
                              source=f"oracle_{name}.clients", target=target, profile="State-full",
                              key_cols=["id"], schedule="0 8 * * *", timezone="UTC", enabled=True))

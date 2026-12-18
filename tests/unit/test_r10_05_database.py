@@ -65,7 +65,7 @@ class TestGroups(unittest.TestCase):
 
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
-        with (patch.object(config_db, "_open_pair", return_value=connection),
+        with (patch.object(config_db, "_open_registration", return_value=(connection, "runner")),
               patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner")):
             for rows in ([], [(False,)], [(None,)]):
                 cursor.fetchall.return_value = rows
@@ -86,7 +86,7 @@ class TestGroups(unittest.TestCase):
             if failure in ("commit", "rollback"):
                 getattr(connection, failure).side_effect = ConnectionError("private")
             with (self.subTest(failure=failure),
-                  patch.object(config_db, "_open_pair", return_value=connection),
+                  patch.object(config_db, "_open_registration", return_value=(connection, "runner")),
                   patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner"),
                   patch.object(apply_config, "_plan", return_value=({}, [CRM], ["applied"])),
                   patch.object(apply_config, "_write") as write):

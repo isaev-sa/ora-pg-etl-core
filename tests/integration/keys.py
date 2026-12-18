@@ -172,7 +172,9 @@ def check_access():
     """Проверяет эффективные права runner и отсутствие EXECUTE для PUBLIC."""
     check_access_contract()
     for name in ("load_columns", "retention_target"):
-        error = pg(f'SET ROLE :"runner"; SELECT etl.{name}(NULL);', failure=True)
+        # Доступ к схеме нужен, чтобы отказ относился именно к функции.
+        error = pg(f'BEGIN; GRANT USAGE ON SCHEMA etl TO :"restricted"; '
+                   f'SET LOCAL ROLE :"restricted"; SELECT etl.{name}(NULL);', failure=True)
         assert f"permission denied for function {name}" in error, error
     print("internal routines private OK")
 

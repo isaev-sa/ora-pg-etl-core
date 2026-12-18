@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from datetime import datetime, timezone
+import os
 
 import psycopg2
 from airflow import DAG
@@ -12,7 +13,8 @@ from airflow.providers.postgres.hooks.postgres import PostgresHook
 def attempt(flow):
     """При ошибке CALL подтверждает откат и сохраняет исходное сообщение отдельно."""
     started = datetime.now(timezone.utc)
-    hook = PostgresHook(postgres_conn_id="pg_crm_dev")
+    conn_id = "pg_dwh_dev" if os.getenv("R12_MODE") == "single" else "pg_crm_dev"
+    hook = PostgresHook(postgres_conn_id=conn_id)
     with closing(hook.get_conn()) as conn, conn.cursor() as cursor:
         try:
             cursor.execute("CALL etl.load(%s)", (flow,))

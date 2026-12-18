@@ -32,9 +32,15 @@ def execute(service, *args, sql="", failure=False, stderr_log=None):
 # Переменные psql на этом соединении нужны для имён объектов в SQL-пробах.
 # Для установки ядра init открывает собственный сеанс с тремя массивами.
 PG_COMMAND = ["postgres", "bash", "-ec", """
+        # В single контрольные запреты проверяются на неиспользуемой etl_runner.
+        restricted=$ETL_RUNNER
+        runner_login=r10_crm
+        if [[ "$1" = dwh && "${R12_MODE:-}" = single ]]; then
+            ETL_OWNER=airflow_fdw ETL_RUNNER=airflow_fdw runner_login=airflow_fdw
+        fi
         PGTZ=UTC psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" \
-          -v ora="$LAB_OWNER" -v runner_login=r10_crm \
-          -v app="$APP_SCHEMA" -v runner="$ETL_RUNNER" -v owner="$ETL_OWNER" \
+          -v ora="$LAB_OWNER" -v runner_login="$runner_login" \
+          -v app="$APP_SCHEMA" -v restricted="$restricted" -v runner="$ETL_RUNNER" -v owner="$ETL_OWNER" \
           -v src="$READ_SCHEMA" -v dst="$WRITE_SCHEMA" -v filt="$FILTER_SCHEMA" \
           -v app_owner="$APP_OWNER" -v rs="$READ_SERVER" -v ws="$WRITE_SERVER"
     """, "--", "dwh"]
@@ -146,7 +152,7 @@ def _verify_files(service, path, remote):
             raise AssertionError(f"{service}: отличается {name}")
 
 
-def verify_mounts(setup):
+def verify_mounts(setup, *, airflow=True):
     """Проверяет готовность и привязку файлов к текущей рабочей копии до изменения данных."""
     root = Path(__file__).resolve().parents[2]
     expected = {
@@ -158,6 +164,9 @@ def verify_mounts(setup):
             "/opt/airflow/lab.sh": "docker/airflow.sh",
         },
     }
+    # При подготовке Р12 обе БД проверяются до первого запуска scheduler.
+    if not airflow:
+        del expected["airflow"]
     for service, paths in expected.items():
         container = subprocess.check_output(["docker", "compose", "ps", "-q", service],
                                             text=True, timeout=30).strip()

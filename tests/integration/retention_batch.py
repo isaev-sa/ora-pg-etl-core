@@ -277,7 +277,7 @@ def main():
     prepare(parser.parse_args().xe)
     check_contract()
     for query in (f"TABLE {TARGET}", "TABLE etl.table_config", "SELECT etl.retention_target(NULL)"):
-        assert "permission denied" in pg(f'SET ROLE :"runner"; {query};', failure=True)
+        assert "permission denied" in pg(f'SET ROLE :"restricted"; {query};', failure=True)
     with experiment() as marker:
         seed_case("anchor")
         pg(f"""
