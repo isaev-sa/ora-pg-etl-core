@@ -1,5 +1,3 @@
-SET ROLE :"etl_owner";
-
 -- Не приводим к name до проверки длины: усечение расширило бы список доверия.
 CREATE OR REPLACE FUNCTION etl.fdw_names(p_names jsonb)
 RETURNS text[] LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -22,7 +20,6 @@ BEGIN
     RETURN v_names;
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.fdw_names(jsonb) FROM PUBLIC, :"etl_runner";
 
 -- Отклоняем и смешанные параметры, чтобы устаревший init был заметен сразу.
 SELECT :{?rs} OR :{?ws} OR :{?filt} AS obsolete_parameters,
@@ -51,7 +48,6 @@ RETURNS boolean LANGUAGE sql STABLE STRICT SET search_path = pg_catalog, pg_temp
        AND CASE WHEN p_column = 0 THEN has_any_column_privilege(p_role, p_table, 'SELECT')
                 ELSE has_column_privilege(p_role, p_table, p_column::smallint, 'SELECT') END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.oracle_access(oid,oid,oid,int) FROM PUBLIC, :"etl_runner";
 
 CREATE OR REPLACE VIEW etl.oracle_sources AS
 WITH sources AS (
@@ -87,8 +83,6 @@ LEFT JOIN sources s ON s.oid = d.refobjid
 -- Один объект Oracle. Примесь локальных таблиц и вложенные view запрещены.
 GROUP BY v.oid HAVING count(DISTINCT d.refobjid) = 1
     AND bool_and(etl.oracle_access(s.oid, s.ftserver, v.who, d.refobjsubid) IS TRUE);
-
-REVOKE ALL ON etl.oracle_sources FROM PUBLIC, :"etl_runner";
 
 -- При сверке проекта старые версии заменяемых соседей не участвуют.
 -- Совместимость новых версий проверяет утилита на всём наборе.
@@ -134,7 +128,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config,text[]) FROM PUBLIC, :"etl_runner";
 
 -- При загрузке действуют все зарегистрированные соседи.
 CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config)
@@ -153,14 +146,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.validate_relations(etl.table_config) FROM PUBLIC, :"etl_runner";
-
--- CREATE OR REPLACE сохраняет ручные выдачи. Унаследованные права
--- нельзя отбирать у всей группы при обновлении одного исполнителя.
-SELECT pg_catalog.has_function_privilege(:'etl_runner', 'etl.validate_relations(etl.table_config)', 'EXECUTE') AS runner_access \gset
-\if :runner_access
-    DO $$ BEGIN RAISE EXCEPTION 'У исполнителя осталось EXECUTE на etl.validate_relations(etl.table_config). Проверьте членство в ролях.'; END $$;
-\endif
 
 -- Advisory lock сериализует потоки, но сам по себе не мешает DDL.
 CREATE OR REPLACE FUNCTION etl.lock_relation(p_relation regclass, p_target boolean)
@@ -258,7 +243,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.check_oracle_key_plan(text,int) FROM PUBLIC, :"etl_runner";
 
 -- Проверяется при регистрации и повторно под блокировками перед чтением.
 -- Отсутствие прав или неприменимый период не должны означать полную сверку.
@@ -348,7 +332,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.validate_delete_check(etl.table_config) FROM PUBLIC, :"etl_runner";
 
 -- Переносимые поля в порядке load_cols, по умолчанию в порядке приёмника.
 -- В динамический SQL попадают только имена из каталога, каждое экранировано отдельно.
@@ -456,10 +439,6 @@ BEGIN
     RETURN format(' WHERE %I > TIMESTAMP %L', p_config.watermark_col, v_cutoff);
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.load_columns(etl.table_config),
-    etl.validate_history_target(etl.table_config),
-    etl.projected_attributes(etl.table_config), etl.delta_predicate(etl.table_config,timestamp)
-    FROM PUBLIC, :"etl_runner";
 
 -- Границы относятся к одной попытке, включая ожидание блокировки.
 -- Приводим параметры к типу колонки, сохраняя возможность поиска по индексу.
@@ -515,7 +494,6 @@ BEGIN
         ) q GROUP BY batch', v_terms, p_candidates, p_keys, p_delta);
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.oracle_key_batches(text,text,text,text[]) FROM PUBLIC, :"etl_runner";
 
 -- Отсутствие в дельте ничего не говорит об удалении. Для PostgreSQL
 -- объединяем оба чтения одним оператором, чтобы при READ COMMITTED они
@@ -609,9 +587,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON PROCEDURE etl.stage_delete_candidates(etl.table_config,bigint,timestamptz),
-    etl.stage_checked_delta(etl.table_config,bigint,text,text,text,text),
-    etl.delete_missing(etl.table_config,bigint,text,text,text,text) FROM PUBLIC, :"etl_runner";
 
 -- Проекция снимка может быть шире записи приёмника для хэша истории
 -- или технической метки дельты. Сверка не меняет границу и состав дельты.
@@ -952,11 +927,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON PROCEDURE etl.stage_snapshot(etl.table_config,text,bigint),
-    etl.stage_history(etl.table_config,text,bigint,etl.table_state),
-    etl.stage_source(etl.table_config,text,bigint,etl.table_state),
-    etl.prepare_upsert(etl.table_config,text,bigint,etl.table_state),
-    etl.upsert_pg(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, :"etl_runner";
 
 DO $$
 BEGIN
@@ -974,7 +944,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE USAGE ON TYPE etl.load_result FROM PUBLIC, :"etl_runner";
 
 -- Стабилизируем вывод дат, чисел и двоичных данных только при хэшировании.
 -- Представления источника и триггеры приёмника сохраняют настройки сеанса.
@@ -1046,8 +1015,6 @@ BEGIN
     p_result := ROW(v_inserted, 0, 0, v_inserted, NULL, v_load_id);
 END;
 $$;
-REVOKE EXECUTE ON PROCEDURE etl.stage_history_hashes(text,text,text,text,bigint,bigint),
-    etl.append_history_diff(etl.table_config,text,bigint,etl.table_state) FROM PUBLIC, :"etl_runner";
 
 -- Каждое вхождение строки относится к поколению, в том числе при повторе
 -- снимка. Пустое поколение сохраняет свой номер только в состоянии потока.
@@ -1079,8 +1046,6 @@ BEGIN
     p_result := ROW(v_inserted, 0, 0, 0, NULL, v_load_id);
 END;
 $$;
-REVOKE EXECUTE ON PROCEDURE etl.append_history_generation(etl.table_config,text,bigint,etl.table_state)
-    FROM PUBLIC, :"etl_runner";
 
 -- События из перекрытия доставляются повторно. Приёмник может не иметь
 -- ключа и прав на чтение, поэтому записываем всю дельту без сопоставления.
@@ -1110,8 +1075,6 @@ BEGIN
     p_result := ROW(v_inserted, 0, 0, 0, v_candidate, NULL);
 END;
 $$;
-REVOKE EXECUTE ON PROCEDURE etl.append_events(etl.table_config,text,bigint,etl.table_state)
-    FROM PUBLIC, :"etl_runner";
 
 -- Все ветки получают колонки и состояние только после ожидания общей цели.
 CREATE OR REPLACE PROCEDURE etl.begin_load(
@@ -1312,8 +1275,3 @@ BEGIN
       FROM (VALUES (p_id)) AS attempt(id) LEFT JOIN etl.table_config c USING (id);
 END;
 $$;
-
-REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA etl FROM PUBLIC;
-GRANT EXECUTE ON PROCEDURE etl.load(text,text,text,text),
-    etl.log_load_error(text,timestamptz,text,text,text,text) TO :"etl_runner";
-RESET ROLE;

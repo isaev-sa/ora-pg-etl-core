@@ -247,13 +247,13 @@ def _upgrade(before, setup):
         old_check = before.pop(f"{db}.distinct_fdw_servers")
         assert len(old_check) == 1
         assert pg("""
-            SELECT release_version, schema_revision FROM etl.core_version;
+            SELECT release_version, schema_revision, role_mode, owner_role, runner_role FROM etl.core_version;
             SELECT revision, release_version, length(checksum) FROM etl.schema_migrations ORDER BY revision;
             SELECT count(*) FROM etl.table_config WHERE delete_check_col IS NOT NULL
                 OR delete_check_interval IS NOT NULL OR delete_check_period_mode <> 'rolling';
-        """, database=db) == "0.3.0|2\n1|0.3.0|64\n2|0.3.0|64\n0"
-        for name, count in (("version_relation", 4), ("version_column", 11), ("version_constraint", 7),
-                            ("version", 1), ("migration", 2), ("check_column", 3), ("check_routine", 6),
+        """, database=db) == "0.4.0|3|split|etl_owner|etl_runner\n1|0.4.0|64\n2|0.4.0|64\n3|0.4.0|64\n0"
+        for name, count in (("version_relation", 4), ("version_column", 14), ("version_constraint", 8),
+                            ("version", 1), ("migration", 3), ("check_column", 3), ("check_routine", 6),
                             ("check_config", len(before[f"{db}.config"]))):
             key = f"{db}.{name}"
             assert key not in before and len(upgraded[key]) == count, key

@@ -1,5 +1,3 @@
-SET ROLE :"etl_owner";
-
 -- Используем тот же набор истинных значений, что и oracle_fdw 2.7.0.
 CREATE OR REPLACE FUNCTION etl.oracle_key(p_options text[])
 RETURNS boolean LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
@@ -31,7 +29,6 @@ WHERE w.fdwname = 'oracle_fdw'
   );
 
 CREATE OR REPLACE VIEW etl.oracle_targets AS SELECT oid FROM etl.oracle_routes;
-REVOKE ALL ON etl.oracle_routes, etl.oracle_targets FROM PUBLIC, :"etl_runner";
 
 -- После записи конфигурации в той же транзакции администратор передаёт
 -- ожидаемое назначение из доверенной политики. Любое расхождение прерывает её.
@@ -55,8 +52,6 @@ BEGIN
         IS DISTINCT FROM (p_target, p_server, p_schema, p_table);
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.confirm_oracle_target(text,oid,text,text,text)
-    FROM PUBLIC, :"etl_runner";
 
 -- Локальная проверка до записи. Состав PK в Oracle сверяется при настройке FDW.
 CREATE OR REPLACE FUNCTION etl.validate_pg2oracle(p_config etl.table_config)
@@ -78,8 +73,6 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.validate_pg2oracle(etl.table_config), etl.oracle_key(text[])
-    FROM PUBLIC, :"etl_runner";
 
 -- Oracle преобразует пустую строку в NULL. Пробелы сохраняют значение.
 CREATE OR REPLACE FUNCTION etl.check_oracle_values(p_id text, p_stage text)
@@ -102,7 +95,6 @@ BEGIN
     END LOOP;
 END;
 $$;
-REVOKE EXECUTE ON FUNCTION etl.check_oracle_values(text,text) FROM PUBLIC, :"etl_runner";
 
 -- Возвращаем логические счётчики. Ошибка любой из физических операций
 -- прерывает общую транзакцию до обновления состояния и журнала.
@@ -173,6 +165,3 @@ BEGIN
     END IF;
 END;
 $$;
-REVOKE EXECUTE ON PROCEDURE etl.upsert_oracle(etl.table_config,text,bigint,etl.table_state)
-    FROM PUBLIC, :"etl_runner";
-RESET ROLE;

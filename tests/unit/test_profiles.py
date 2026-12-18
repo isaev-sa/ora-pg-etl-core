@@ -92,7 +92,8 @@ class Profiles(unittest.TestCase):
         sql = "\n".join(file.read_text(encoding="utf-8") for file in sorted((SQL / "migrations").glob("*.sql")))
         definition = sql.split("CREATE TABLE etl.table_config (")[1].split(");")[0]
         names = re.findall(r"^ +(\w+) ", definition, re.MULTILINE)
-        names += re.findall(r"ADD COLUMN (?:IF NOT EXISTS )?(\w+)", sql)
+        for change in re.findall(r"ALTER TABLE etl\.table_config\b[^;]*;", sql):
+            names += re.findall(r"ADD COLUMN (?:IF NOT EXISTS )?(\w+)", change)
         self.assertCountEqual([f.name for f in fields(TableConfig)], names)
         flow = self.read({})
         table = flow.table
