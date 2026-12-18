@@ -63,32 +63,32 @@ def _admin(operation, flow, **options):
 @contextmanager
 def _fail_commit():
     # Только этот стенд. Пробное подключение идёт к тому же контейнеру по
-    # TCP с паролем тестовой роли. Никаких новых прав у runner.
+    # TCP с паролем тестовой роли. Для split доступ получает только владелец.
     pg("""
         BEGIN;
         CREATE EXTENSION postgres_fdw;
         CREATE ROLE fault_writer LOGIN PASSWORD 'TestFaultWriter';
         GRANT CONNECT ON DATABASE dwh TO fault_writer;
         CREATE SCHEMA fault;
-        GRANT USAGE ON SCHEMA fault TO fault_writer, etl_owner;
+        GRANT USAGE ON SCHEMA fault TO fault_writer, :"owner";
         CREATE TABLE fault.control(id int CONSTRAINT fault_commit UNIQUE DEFERRABLE INITIALLY DEFERRED);
         INSERT INTO fault.control VALUES (1);
         GRANT INSERT ON fault.control TO fault_writer;
         CREATE SERVER fault_server FOREIGN DATA WRAPPER postgres_fdw
             OPTIONS (host 'postgres', port '5432', dbname 'dwh', connect_timeout '5');
-        CREATE USER MAPPING FOR etl_owner SERVER fault_server
+        CREATE USER MAPPING FOR :"owner" SERVER fault_server
             OPTIONS (user 'fault_writer', password 'TestFaultWriter');
-        GRANT USAGE ON FOREIGN SERVER fault_server TO etl_owner;
+        GRANT USAGE ON FOREIGN SERVER fault_server TO :"owner";
         CREATE FOREIGN TABLE fault.remote_control(id int) SERVER fault_server
             OPTIONS (schema_name 'fault', table_name 'control');
-        GRANT INSERT ON fault.remote_control TO etl_owner;
+        GRANT INSERT ON fault.remote_control TO :"owner";
         COMMIT;
     """)
     try:
         # Контрольная запись обязана дойти до COMMIT. Не принимаем за
         # ожидаемую ошибку отказ подключения, INSERT или выдачи прав.
         error = pg("""BEGIN;
-            SET LOCAL ROLE etl_owner;
+            SET LOCAL ROLE :"owner";
             INSERT INTO fault.remote_control VALUES (1);
             SELECT 'INSERT accepted';
             COMMIT;""", failure=True)
@@ -122,7 +122,7 @@ def _fail_commit():
             DROP TRIGGER IF EXISTS fault_commit ON etl.run_log;
             DROP FUNCTION IF EXISTS fault.conflict();
             DROP FOREIGN TABLE fault.remote_control;
-            DROP USER MAPPING FOR etl_owner SERVER fault_server;
+            DROP USER MAPPING FOR :"owner" SERVER fault_server;
             DROP SERVER fault_server;
             DROP TABLE fault.control;
             DROP SCHEMA fault;
@@ -345,8 +345,8 @@ def _projects():
         SET LOCAL ROLE app_owner;
         CREATE TABLE crm.fault_in (LIKE crm.products, CONSTRAINT fault_in_check CHECK (label <> 'fault_violation'));
         CREATE TABLE crm.fault_out AS TABLE crm.results;
-        GRANT SELECT, INSERT, DELETE ON crm.fault_in TO etl_owner;
-        GRANT SELECT ON crm.fault_out TO etl_owner;
+        GRANT SELECT, INSERT, DELETE ON crm.fault_in TO :"owner";
+        GRANT SELECT ON crm.fault_out TO :"owner";
         COMMIT;
     """)
     oracle_admin("alter table r10_crm.results add constraint fault_out_check check (label <> 'fault_violation');")

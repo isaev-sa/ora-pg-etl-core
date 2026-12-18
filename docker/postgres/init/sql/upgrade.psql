@@ -1,0 +1,18 @@
+-- На копии 0.3.0 сохраняются права etl_owner и отдельные тестовые mappings
+-- будущего владельца. Установщик не получает пароль и не копирует mappings.
+CREATE USER MAPPING IF NOT EXISTS FOR airflow_fdw SERVER billing_read
+    OPTIONS (user 'BILLING_READER', password 'TestBillRead');
+CREATE USER MAPPING IF NOT EXISTS FOR airflow_fdw SERVER crm_read
+    OPTIONS (user 'CRM_READER', password 'TestCrmRead');
+CREATE USER MAPPING IF NOT EXISTS FOR airflow_fdw SERVER crm_write
+    OPTIONS (user 'CRM_WRITER', password 'TestCrmWrite');
+CREATE USER MAPPING IF NOT EXISTS FOR airflow_fdw SERVER billing_write
+    OPTIONS (user 'BILLING_WRITER', password 'TestBillWrite');
+GRANT EXECUTE ON FUNCTION public.oracle_close_connections() TO airflow_fdw;
+GRANT USAGE ON FOREIGN SERVER billing_read, crm_read, crm_write, billing_write TO airflow_fdw;
+GRANT USAGE ON SCHEMA billing, crm, filter_billing, filter_crm, oracle_billing, oracle_crm TO airflow_fdw;
+GRANT SELECT ON oracle_crm.clients, oracle_crm.orders, oracle_crm.products, oracle_billing.clients,
+    filter_billing.clients, filter_crm.clients, crm.results, billing.balances TO airflow_fdw;
+GRANT SELECT, INSERT, DELETE ON oracle_crm.results, oracle_billing.balances TO airflow_fdw;
+GRANT SELECT, INSERT, UPDATE, DELETE ON crm.clients TO airflow_fdw;
+GRANT SELECT, INSERT, UPDATE ON crm.orders, crm.products, billing.clients TO airflow_fdw;

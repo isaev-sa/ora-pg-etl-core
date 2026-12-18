@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 
 from airflow.secrets.base_secrets import BaseSecretsBackend
 
@@ -15,8 +16,30 @@ _ROUTES = {
 }
 
 
+def _single():
+    mode = os.environ.get("R12_MODE")
+    # На копии обновления подключения переключает оператор при остановленной
+    # записи. Поставляемая политика и YAML не управляют выдачей реквизитов.
+    selector = Path("/opt/airflow/r12-mode")
+    if mode == "upgrade" and selector.is_file():
+        mode = selector.read_text(encoding="utf-8").strip()
+        if mode not in ("single", "split"):
+            raise ValueError("Проверьте режим тестовой dwh")
+    return mode == "single"
+
+
+def _connection(database, login, password_key):
+    return json.dumps({
+        "conn_type": "postgres",
+        "host": "postgres",
+        "schema": database,
+        "login": login,
+        "password": os.environ[password_key],
+    })
+
+
 class LabBackend(BaseSecretsBackend):
-    """Предоставляет только тестовые пары DEV. На стенде нет БД STAGE и PROD."""
+    """Предоставляет только тестовые Connections DEV. На стенде нет БД STAGE и PROD."""
 
     def get_variable(self, key: str) -> None:
         """Передаёт поиск переменных следующему backend, включая metastore Airflow."""
@@ -24,17 +47,17 @@ class LabBackend(BaseSecretsBackend):
 
     def get_conn_value(self, conn_id: str) -> str | None:
         """Возвращает JSON по точному ID или None для неизвестного подключения."""
+        single = _single()
+        if single and conn_id == "pg_dwh_dev":
+            return _connection("dwh", "airflow_fdw", "SINGLE_PASS")
         for alias, route in _ROUTES.items():
             runner = f"pg_{alias}_dev"
             admin = conn_id == runner + "_admin"
             if not admin and conn_id != runner:
                 continue
             database, runner_role, admin_role = route
-            return json.dumps({
-                "conn_type": "postgres",
-                "host": "postgres",
-                "schema": database,
-                "login": admin_role if admin else runner_role,
-                "password": os.environ["ADMIN_PASS" if admin else "RUN_PASS"],
-            })
+            if single and database == "dwh":
+                return None
+            return _connection(database, admin_role if admin else runner_role,
+                               "ADMIN_PASS" if admin else "RUN_PASS")
         return None

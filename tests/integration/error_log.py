@@ -157,7 +157,8 @@ def check(xe):
         UNION ALL SELECT id FROM etl.row_state WHERE starts_with(id,'r92_')
         UNION ALL SELECT id FROM etl.run_log WHERE starts_with(id,'r92_');
     """)
-    password = execute("postgres", "printenv", "RUN_PASS")
+    key = "SINGLE_PASS" if runner_name == "airflow_fdw" else "RUN_PASS"
+    password = execute("postgres", "printenv", key)
     with (closing(psycopg2.connect("")) as admin, admin.cursor() as observer,
           closing(psycopg2.connect("", user=runner_name, password=password)) as runner):
         admin.autocommit = True

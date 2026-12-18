@@ -71,7 +71,7 @@ def check_contract():
     check_access_contract()
     for query in ('TABLE etl.table_config', 'TABLE :"app".retention_dst',
                   'TABLE :"src".catalog_src', 'TABLE :"dst".catalog_dst'):
-        error = pg(f'SET ROLE :"runner"; {query};', failure=True)
+        error = pg(f'SET ROLE :"restricted"; {query};', failure=True)
         assert "permission denied" in error, error
 
     for setup, call, reason in [

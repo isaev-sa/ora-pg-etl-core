@@ -52,7 +52,7 @@ def fixed_bounds():
         assert actual == expected, (case, actual)
         print(*case[:3], actual.astimezone(MOSCOW))
     error = pg("""
-        SET ROLE :"runner";
+        SET ROLE :"restricted";
         SELECT etl.retention_bound('calendar_year','1 year',now());
     """, failure=True)
     assert "permission denied" in error, error
