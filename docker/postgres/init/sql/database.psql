@@ -1,7 +1,7 @@
 SELECT current_database() = 'dwh' AS dwh,
        current_database() = 'dwh' AND NOT :{?prepare_only} AS register_fixtures,
-       shobj_description(oid, 'pg_database') IS DISTINCT FROM :'installation' AS wrong_db
-FROM pg_database WHERE datname = current_database() AND datname = :'db'
+       current_database() <> :'db' OR system_identifier::text IS DISTINCT FROM :'installation' AS wrong_db
+FROM pg_catalog.pg_control_system()
 \gset
 \if :wrong_db
   DO $$ BEGIN RAISE EXCEPTION 'Проверьте идентификатор установки и среду тома'; END $$;

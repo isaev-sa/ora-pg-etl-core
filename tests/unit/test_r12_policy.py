@@ -81,14 +81,20 @@ class Settings(unittest.TestCase):
         old = "2629e511a364149fcf7bd449f64ad3976e8b7bb9768d74828d7b68c8a8e8d71f"
         rows = json.loads((DAGS / "ora_pg_etl/policy.json").read_bytes())
         rule = next(r for r in rows if r["env"] == "DEV" and r["postgres"] == "analytics")
+        registrations = set()
         for settings in (split, dict(split, role_mode="split")):
             flow = self.payments(settings)
             for row in (rule, dict(rule, role_mode="split")):
-                self.assertEqual(runtime.candidate(flow, _parse(row)).registration, old)
+                policy = _parse(row)
+                # Восстанавливаем объект старого выпуска только для сравнения отпечатков.
+                legacy = replace(policy[0], installation="r10-dev-analytics")
+                self.assertEqual(runtime.candidate(flow, (legacy,)).registration, old)
+                registrations.add(runtime.candidate(flow, policy).registration)
+        self.assertEqual(len(registrations), 1)
+        self.assertNotIn(old, registrations)
         single = _single(rule)
         with self.assertRaisesRegex(access.PolicyError, "role_mode"):
             config.grant_for(_parse(single), flow)
-        registrations = {old}
         for row in (single, dict(single, login_sha256="1" * 64), dict(single, conn_id="pg_other")):
             flow = self.payments(dict(role_mode="single", conn_id=row["conn_id"]))
             registrations.add(runtime.candidate(flow, _parse(row)).registration)

@@ -1,5 +1,6 @@
 """Проверки самого интеграционного теста без запуска Docker."""
 
+import json
 import os
 from hashlib import sha256
 from pathlib import Path
@@ -83,7 +84,7 @@ class Preflight(unittest.TestCase):
     def test_stale_files(self):
         for service, remote, names in [
             ("postgres", "/etl", ["04_retention.sql"]),
-            ("airflow", "/opt/airflow/dags", ["ora_pg_etl/policy.json", "ora_pg_etl/.airflowignore",
+            ("airflow", "/opt/airflow/dags", ["ora_pg_etl/.airflowignore",
                                               "crm/etl/config/integrations.base.yaml",
                                               "crm/etl/config/envs/dev.yaml", "crm/etl/dag_crm_etl.py"]),
         ]:
@@ -106,6 +107,43 @@ class Preflight(unittest.TestCase):
                 with patch.object(lab, "execute", return_value=files + "\n" + remote + "/old.py"):
                     with self.assertRaisesRegex(AssertionError, "состав"):
                         lab._verify_files(service, root, Path(remote))
+
+    def test_deployed_policy_matches_template_and_cluster(self):
+        relative = Path("ora_pg_etl/policy.json")
+        remote = Path("/opt/airflow/dags")
+        template = (INTEGRATION.parents[1] / "etl/airflow_dags" / relative).read_bytes()
+        cluster = "7412345678901234567"
+        with TemporaryDirectory() as tmp, patch.object(lab, "pg", return_value=cluster):
+            root = Path(tmp)
+            (root / relative.parent).mkdir()
+            (root / relative).write_bytes(template)
+            rules = json.loads(template)
+            for rule in rules:
+                if rule["env"] == "DEV":
+                    rule["installation"] = cluster
+
+            def verify():
+                data = (json.dumps(rules, indent=2, ensure_ascii=False) + "\n").encode()
+                file = str(remote / relative)
+                hashes = f"{sha256(data).hexdigest()}  {file}"
+                with patch.object(lab, "execute", side_effect=[file, hashes]):
+                    lab._verify_files("airflow", root, remote)
+
+            verify()
+            for field in ("installation", "conn_id"):
+                previous = rules[0][field]
+                rules[0][field] = "7400000000000000001"
+                with self.assertRaisesRegex(AssertionError, "policy.json"):
+                    verify()
+                rules[0][field] = previous
+            for invalid in (
+                template.replace(b'"env": "DEV"', b'"env": "PROD", "env": "DEV"', 1),
+                template.replace(b'"installation": "7400000000000000001",', b"", 1),
+                template.replace(b"7400000000000000001", b"7412345678901234567", 1),
+            ):
+                (root / relative).write_bytes(invalid)
+                with self.assertRaisesRegex(AssertionError, "policy.json"):
+                    verify()
 
     def test_database_selection(self):
         with patch.object(lab, "execute") as execute:

@@ -156,6 +156,17 @@ postgres:
 
 Режим задаётся при установке ядра в физическую БД. Согласуйте его с
 доверенной командой для всех проектов и логических имён той же БД.
+Под каждым логином Airflow выполните запрос для своей среды.
+
+```sql
+SELECT system_identifier::text AS installation, current_database() AS "database"
+FROM pg_catalog.pg_control_system();
+```
+
+В `policy.json` запишите оба значения строками. Все БД одного кластера
+имеют общий `installation`. Имя `postgres` берётся из YAML. Демонстрационные
+идентификаторы замените фактическими перед первым запуском.
+
 В [демополитике](policy.json) для каждой записи `split` указаны два ID
 и отпечатки `runner_sha256` и `admin_sha256`. В разных проектах одной БД
 пары могут различаться. Если `pg_billing_stage` и `pg_billing_stage_admin`

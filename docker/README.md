@@ -15,8 +15,20 @@ Airflow 2.9.3 с Python 3.12.4 и LocalExecutor. Данные вымышленн
 Python с `psycopg2-binary==2.9.9` и `pglast==7.25`. Роли и подключения проверяются
 отдельно. Только тестовому backend нужен `/opt/airflow` в `PYTHONPATH`.
 SQL смонтирован в PostgreSQL из `../etl/sql` в `/etl`, готовое дерево DAG
-в Airflow из `../etl/airflow_dags` в `/opt/airflow/dags`. Оба каталога доступны
-контейнерам только для чтения.
+в Airflow из `../etl/airflow_dags` в `/opt/airflow/dags`. Исходные файлы
+доступны контейнерам только для чтения.
+
+При первом запуске PostgreSQL сохраняет свой `system_identifier` в отдельном
+томе `lab-identity`. Проверка готовности и повторный init сверяют его с ID
+кластера на томе `pg-data`. До запуска scheduler стенд подставляет этот ID
+в правила DEV для обеих БД в копии `policy.json` на `tmpfs`. Значения STAGE
+и PROD остаются демонстрационными. Комментарии к БД не нужны.
+
+Если вы изменили тестовые маршруты в исходной демополитике при работающем
+стенде, обновите её копию командой
+`docker compose exec -T airflow bash /opt/airflow/lab.sh --policy-only`.
+Вне Docker доверенная команда [заполняет политику](../docs/airflow-dags.md#доступ-к-подключениям)
+до размещения в Airflow.
 
 ## Копия для демонстрации
 
@@ -181,7 +193,7 @@ python -u ../tests/integration/r12_transition.py "${lab_args[@]}" \
 ```
 
 [Проверка переходов](../tests/integration/r12_transition.py) обновляет
-заполненную `dwh` до 0.4.0 в `split`, переключает в `single` и возвращает
+заполненную `dwh` до 0.5.0 в `split`, переключает в `single` и возвращает
 в `split`. В обоих направлениях она проверяет откат при ошибке DDL и
 продолжение загрузки с прежней позиции. Сценарий изменяет тестовые данные
 Oracle и роли кластера PostgreSQL. Запускайте его только в одноразовом
@@ -258,6 +270,8 @@ docker compose exec -T oracle bash "${LAB_SETUP:-/opt/oracle/scripts/setup}/01_l
 docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 ```
 
+Если на старом стенде есть допуски с метками из комментариев, сначала
+подготовьте [миграцию допусков](../docs/airflow-dags.md#первый-запуск-и-смена-режима).
 При обновлении старого проектного стенда запускайте сервисы по очереди
 через `docker compose up -d --no-build oracle`, затем
 `docker compose up -d --no-build --no-deps postgres`.
@@ -266,7 +280,8 @@ docker compose exec -T postgres bash /docker-entrypoint-initdb.d/01_lab.sh
 После этого запустите весь проект через `docker compose up -d --no-build --wait`.
 Сохраняйте имя проекта, обе исходные БД ETL, PDB и тома.
 
-Остановка через `docker compose down` сохраняет именованные тома Oracle и PostgreSQL.
+Остановка через `docker compose down` сохраняет именованные тома Oracle,
+PostgreSQL и `lab-identity`. Для нового кластера используйте отдельный проект.
 
 ## Завершение одноразовой проверки
 
@@ -285,6 +300,6 @@ docker compose ps -a
 docker volume ls --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME"
 ```
 
-Если имя и оба тома (`ora-data`, `pg-data`) соответствуют завершённой проверке,
+Если имя и все три тома (`ora-data`, `pg-data`, `lab-identity`) соответствуют завершённой проверке,
 выполните `docker compose down --volumes`. Данные обеих БД и метаданные Airflow
 будут удалены безвозвратно. Для стенда разработки сохраняйте тома.

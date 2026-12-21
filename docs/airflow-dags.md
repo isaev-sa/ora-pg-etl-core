@@ -64,7 +64,7 @@ DAG, metastore, backend подключений и [зависимости БД](
 
 [Снимок от 16 декабря 2026 года](../specs/req.txt) содержит версии одной
 задачи. На копии среды проверьте интерпретатор каждого типа исполнителей
-и scheduler. Целевой состав для выпуска 0.4.0 приведён ниже.
+и scheduler. Целевой состав для выпуска 0.5.0 приведён ниже.
 
 | Компонент | Версия |
 |---|---|
@@ -124,6 +124,16 @@ diff -u <( { cat "$before"; echo 'pglast==7.25'; } | sort) <(sort "$after")
 и `database` обозначает одну физическую БД. Все проекты и алиасы этой БД
 должны указывать одну и ту же среду и режим.
 
+`installation` — системный идентификатор кластера PostgreSQL. Скопируйте
+`system_identifier::text` из [запроса проверки](#первый-запуск-и-смена-режима)
+в JSON **как строку**. Всем БД одного кластера соответствует одно значение.
+В `database` укажите фактическое имя из `current_database()`, а в `postgres`
+оставьте логическое имя из YAML. Комментарий к БД можно оставить пустым.
+
+Физическая копия кластера сохраняет его идентификатор. Если у двух сред
+совпадают и ID, и имя БД, эта проверка их не различит. До установки
+сверьте пары во всех средах. В демополитике указаны вымышленные ID.
+
 | Режим | Файл среды | Поля подключения в политике |
 |---|---|---|
 | `split` по умолчанию | `conn_id`, `admin_conn_id` | Те же ID, `runner_sha256`, `admin_sha256` |
@@ -138,12 +148,12 @@ diff -u <( { cat "$before"; echo 'pglast==7.25'; } | sort) <(sort "$after")
 администраторам ядра. Учитывайте права на запись в каталог DAG и доступ других
 задач на тех же исполнителях. Если обеспечить изоляцию нельзя, выберите `split`.
 
-1. Зарегистрируйте уникальную метку установки в комментарии к каждой БД.
-   В правиле укажите `project`, `env`, `postgres`, `installation`, `database`
+1. В правиле укажите `project`, `env`, `postgres`, `installation`, `database`
    и поля из таблицы. Вычисляйте SHA-256 точного имени логина в UTF-8
    без перевода строки. Например, `printf %s airflow_fdw | sha256sum`.
-   В каждом сеансе проверяются комментарий БД, её имя, `session_user` и
-   `current_user` до возможного перехода в роль владельца.
+   До возможного перехода в роль владельца проверяются ID кластера,
+   имя БД, `session_user` и `current_user`. Запрос должен выполняться
+   под каждым логином Airflow, в том числе под обоими логинами `split`.
 2. Задайте разрешённые схемы `sources`, `targets` и привязки `reads` и
    `writes`. Для каждой нужны `relation`, `server`, `system`, `pdb`, `schema`
    и `table`. Система и PDB закреплены за сервером доверенной командой.
@@ -186,7 +196,7 @@ integrations:
 ```json
 {
   "project": "billing", "env": "STAGE", "postgres": "analytics",
-  "installation": "r10-stage-analytics", "database": "analytics",
+  "installation": "7400000000000000002", "database": "analytics",
   "role_mode": "single", "conn_id": "pg_analytics_stage",
   "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792",
   "sources": ["billing", "oracle_billing", "filter_billing"],
@@ -199,6 +209,13 @@ integrations:
 ```
 
 ### Первый запуск и смена режима
+
+Если есть регистрации с метками из комментариев, до обновления поставьте
+на паузу все затронутые DAG, дождитесь завершения попыток и разрешите
+`unknown`. Замена `installation` меняет ключ физической БД и требует
+отдельной миграции допусков. Операции `sync`, `apply` и `check` не переносят
+ключ автоматически. Часть DAG может сохранить прежний статус `ready`,
+хотя запуск по старому допуску будет отклонён.
 
 1. Для [перехода](../etl/README.md#смена-режима) сначала остановите запись,
    исключите активные попытки и разрешите `unknown`. Обновите ядро, Connections,
@@ -221,10 +238,10 @@ integrations:
    реквизиты подключения в журналах.
 
 ```sql
-SELECT shobj_description(oid, 'pg_database') AS installation, current_database(),
+SELECT system_identifier::text AS installation, current_database() AS "database",
        session_user, current_user,
        encode(sha256(convert_to(session_user::text, 'UTF8')), 'hex') AS login_sha256
-FROM pg_database WHERE datname = current_database();
+FROM pg_catalog.pg_control_system();
 ```
 
 4. При несовпадении режима проверьте от имени владельца [запись версии](../etl/README.md#версия-ядра)
