@@ -498,7 +498,7 @@ $transfer$;
 CREATE PROCEDURE pg_temp.etl_migrate(p_runner text, p_allow_role_change boolean) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.5.0';
+    v_target_release constant text := '0.5.1';
     v_target_revision constant integer := 3;
     v_release text;
     v_revision integer := 0;

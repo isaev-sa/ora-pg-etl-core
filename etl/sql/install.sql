@@ -31,7 +31,7 @@ BEGIN
     RAISE NOTICE 'Установка ETL в БД %, владелец %, исполнитель %',
         current_database(), v_etl_owner, v_etl_runner;
 
--- 01_schema.sql SHA-256 b152002e6fa81435b5a99eb93a68905daef0439db14bd70b4d6cc97eb6cd865f
+-- 01_schema.sql SHA-256 9d7c194a9cbc754edeb86c359d0f8beff68d092d3e5faacabda87e894349a2a3
     RAISE NOTICE '01_schema.sql';
 
 -- Блокировка охватывает и первую установку, когда таблиц для LOCK ещё нет.
@@ -632,7 +632,7 @@ $transfer$;
 CREATE PROCEDURE pg_temp.etl_migrate(p_runner text, p_allow_role_change boolean) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.5.0';
+    v_target_release constant text := '0.5.1';
     v_target_revision constant integer := 3;
     v_release text;
     v_revision integer := 0;
