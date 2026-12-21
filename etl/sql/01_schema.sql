@@ -229,15 +229,21 @@ BEGIN
         END IF;
     END LOOP;
 
-    IF EXISTS (SELECT FROM etl.table_config) AND (NOT EXISTS (
-        SELECT FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-        WHERE p.oid = to_regprocedure('public.oracle_close_connections()')
-          AND a.grantee = ANY(v_roles) AND a.privilege_type = 'EXECUTE'
-    ) OR NOT EXISTS (
-        SELECT FROM pg_namespace n, aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
-        WHERE n.nspname = 'public' AND a.grantee = ANY(v_roles) AND a.privilege_type = 'USAGE'
-    )) THEN
-        RAISE EXCEPTION 'Владельцу % нужны USAGE на public и EXECUTE на public.oracle_close_connections()', current_user;
+    -- Проверяем ту же функцию расширения, которую вызывает etl.begin_load.
+    IF EXISTS (SELECT FROM etl.table_config) AND NOT EXISTS (
+        SELECT FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+        JOIN pg_proc p ON p.pronamespace = n.oid
+        JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                        AND d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
+        WHERE e.extname = 'oracle_fdw' AND p.proname = 'oracle_close_connections'
+          AND p.prokind = 'f' AND p.pronargs = 0
+          AND EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner)))
+                      WHERE grantee = ANY(v_roles) AND privilege_type = 'EXECUTE')
+          AND EXISTS (SELECT FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner)))
+                      WHERE grantee = ANY(v_roles) AND privilege_type = 'USAGE')
+    ) THEN
+        RAISE EXCEPTION 'Владельцу % нужны USAGE на схему расширения oracle_fdw и EXECUTE на oracle_close_connections()',
+            current_user;
     END IF;
     FOR v_rel IN
         SELECT f.*, x.rel, x.is_source, c.relkind, c.relowner, c.relacl, c.relrowsecurity,

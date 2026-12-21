@@ -111,6 +111,22 @@ install_etl "${single[@]}"
 [[ $(query -c "$policy") == 't|{crm_read}|{crm_write}|{filter_crm}' ]]
 query -c 'SET ROLE etl_owner; SELECT etl.validate_relations(c) FROM etl.table_config c'
 before=$(snapshot)
+# Останавливаем загрузку сразу после закрытия соединений, до EXPLAIN на
+# foreign table. Подмена блокировки живёт только до отката тестовой транзакции.
+probe_close() {
+    query -c "BEGIN; $1
+        CREATE OR REPLACE FUNCTION etl.lock_relation(p_relation regclass, p_target boolean)
+        RETURNS void LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''Дошли до блокировки''; END;';
+        $load"
+}
+expect_rejection 'Дошли до блокировки' probe_close ''
+expect_rejection 'Дошли до блокировки' probe_close 'ALTER SCHEMA public RENAME TO "FDW Test";'
+expect_rejection 'permission denied for function oracle_close_connections' probe_close '
+    ALTER SCHEMA public RENAME TO "FDW Test";
+    REVOKE EXECUTE ON FUNCTION "FDW Test".oracle_close_connections() FROM PUBLIC;'
+expect_rejection 'не найдена функция расширения oracle_fdw' probe_close '
+    ALTER EXTENSION oracle_fdw DROP FUNCTION public.oracle_close_connections();'
+[[ $(snapshot) == "$before" ]]
 install_etl "${single[@]}"
 install_etl "${single[@]}"
 [[ $(snapshot) == "$before" ]]

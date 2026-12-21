@@ -31,7 +31,7 @@ BEGIN
     RAISE NOTICE 'Установка ETL в БД %, владелец %, исполнитель %',
         current_database(), v_etl_owner, v_etl_runner;
 
--- 01_schema.sql SHA-256 4d6740f6166f549f0e36d0629e06ed0163f83c920e18361aaa6e7f57eda6d05f
+-- 01_schema.sql SHA-256 b152002e6fa81435b5a99eb93a68905daef0439db14bd70b4d6cc97eb6cd865f
     RAISE NOTICE '01_schema.sql';
 
 -- Блокировка охватывает и первую установку, когда таблиц для LOCK ещё нет.
@@ -363,15 +363,21 @@ BEGIN
         END IF;
     END LOOP;
 
-    IF EXISTS (SELECT FROM etl.table_config) AND (NOT EXISTS (
-        SELECT FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-        WHERE p.oid = to_regprocedure('public.oracle_close_connections()')
-          AND a.grantee = ANY(v_roles) AND a.privilege_type = 'EXECUTE'
-    ) OR NOT EXISTS (
-        SELECT FROM pg_namespace n, aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
-        WHERE n.nspname = 'public' AND a.grantee = ANY(v_roles) AND a.privilege_type = 'USAGE'
-    )) THEN
-        RAISE EXCEPTION 'Владельцу % нужны USAGE на public и EXECUTE на public.oracle_close_connections()', current_user;
+    -- Проверяем ту же функцию расширения, которую вызывает etl.begin_load.
+    IF EXISTS (SELECT FROM etl.table_config) AND NOT EXISTS (
+        SELECT FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+        JOIN pg_proc p ON p.pronamespace = n.oid
+        JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                        AND d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
+        WHERE e.extname = 'oracle_fdw' AND p.proname = 'oracle_close_connections'
+          AND p.prokind = 'f' AND p.pronargs = 0
+          AND EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner)))
+                      WHERE grantee = ANY(v_roles) AND privilege_type = 'EXECUTE')
+          AND EXISTS (SELECT FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner)))
+                      WHERE grantee = ANY(v_roles) AND privilege_type = 'USAGE')
+    ) THEN
+        RAISE EXCEPTION 'Владельцу % нужны USAGE на схему расширения oracle_fdw и EXECUTE на oracle_close_connections()',
+            current_user;
     END IF;
     FOR v_rel IN
         SELECT f.*, x.rel, x.is_source, c.relkind, c.relowner, c.relacl, c.relrowsecurity,
@@ -888,7 +894,7 @@ DROP PROCEDURE pg_temp.etl_transfer(oid, text);
 
 DROP PROCEDURE pg_temp.etl_check_target_access(oid);
 
--- 02_load_oracle2pg.sql SHA-256 0da648d6ddc7fda0330ef34b2138019eb1b988641722efe88618e6195905db38
+-- 02_load_oracle2pg.sql SHA-256 5f191d7eb30ec3c38b4561b73490c4f1de936c5985ea460afc6376257a805e81
     RAISE NOTICE '02_load_oracle2pg.sql';
 
 -- Не приводим к name до проверки длины: усечение расширило бы список доверия.
@@ -1979,6 +1985,8 @@ CREATE OR REPLACE PROCEDURE etl.begin_load(
     OUT p_columns text, OUT p_state etl.table_state, OUT p_run_id bigint
 )
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_fdw_schema name;
 BEGIN
     PERFORM etl.validate_relations(p_config);
     PERFORM etl.load_columns(p_config);
@@ -1988,7 +1996,19 @@ BEGIN
     -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
     -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
     -- отказ расширения при незавершённой записи в Oracle.
-    PERFORM public.oracle_close_connections();
+    -- Владелец ETL выполняет вызов с повышенными правами. Принимаем только
+    -- функцию самого расширения, независимо от имени схемы и search_path.
+    SELECT n.nspname INTO v_fdw_schema
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+    JOIN pg_proc p ON p.pronamespace = n.oid
+    JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                    AND d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
+    WHERE e.extname = 'oracle_fdw' AND p.proname = 'oracle_close_connections'
+      AND p.prokind = 'f' AND p.pronargs = 0;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Поток %: не найдена функция расширения oracle_fdw oracle_close_connections()', p_config.id;
+    END IF;
+    EXECUTE format('SELECT %I.oracle_close_connections()', v_fdw_schema);
     PERFORM etl.lock_relation(p_config.target, true);
     PERFORM etl.lock_relation(p_config.source, false);
     PERFORM etl.validate_relations(p_config);
