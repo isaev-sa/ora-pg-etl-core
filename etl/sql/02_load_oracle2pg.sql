@@ -1082,6 +1082,8 @@ CREATE OR REPLACE PROCEDURE etl.begin_load(
     OUT p_columns text, OUT p_state etl.table_state, OUT p_run_id bigint
 )
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_fdw_schema name;
 BEGIN
     PERFORM etl.validate_relations(p_config);
     PERFORM etl.load_columns(p_config);
@@ -1091,7 +1093,19 @@ BEGIN
     -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
     -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
     -- отказ расширения при незавершённой записи в Oracle.
-    PERFORM public.oracle_close_connections();
+    -- Владелец ETL выполняет вызов с повышенными правами. Принимаем только
+    -- функцию самого расширения, независимо от имени схемы и search_path.
+    SELECT n.nspname INTO v_fdw_schema
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+    JOIN pg_proc p ON p.pronamespace = n.oid
+    JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                    AND d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
+    WHERE e.extname = 'oracle_fdw' AND p.proname = 'oracle_close_connections'
+      AND p.prokind = 'f' AND p.pronargs = 0;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Поток %: не найдена функция расширения oracle_fdw oracle_close_connections()', p_config.id;
+    END IF;
+    EXECUTE format('SELECT %I.oracle_close_connections()', v_fdw_schema);
     PERFORM etl.lock_relation(p_config.target, true);
     PERFORM etl.lock_relation(p_config.source, false);
     PERFORM etl.validate_relations(p_config);

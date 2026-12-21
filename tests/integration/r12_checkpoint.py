@@ -1,4 +1,4 @@
-"""Первый запуск 0.5.0 на одноразовой копии после r12_lab.py, без рабочих подключений."""
+"""Первый запуск 0.5.1 на одноразовой копии после r12_lab.py, без рабочих подключений."""
 
 import argparse
 from datetime import datetime, timezone
@@ -119,7 +119,7 @@ def check_core(mode, db="dwh"):
     """, database=db).splitlines()
     owners = "airflow_fdw|airflow_fdw|airflow_fdw" if mode == "single" else "etl_owner|etl_runner|etl_owner"
     calls = "f|" if mode == "single" else "t|load,log_load_error,retention,retention_batch"
-    assert facts[:3] == [f"0.5.0|3|{mode}|{owners}", "{1,2,3}", calls], facts
+    assert facts[:3] == [f"0.5.1|3|{mode}|{owners}", "{1,2,3}", calls], facts
     rights = pg(RIGHTS, database=db)
     assert permitted(mode, rights), rights
     runner = "r10_crm" if db == "dwh" else "r10_analytics"

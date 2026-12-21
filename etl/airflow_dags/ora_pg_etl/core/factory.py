@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from . import runtime
+from . import _CORE_DIR, runtime
 from .etl_load import LoadStopped, run_load
 from .etl_reconcile import Guard
 
@@ -87,11 +87,24 @@ def build_project_dags(entrypoint: str | Path) -> dict:
     """
     path = Path(entrypoint).absolute()
     project = path.parent.parent.name
-    root = Path(__file__).resolve().parents[2]
-    if (path != root / project / "etl" / f"dag_{project}_etl.py"
-            or path.resolve() != path or not path.is_file()):
+    base = path.parent.parent.parent
+    relative = Path(project) / "etl" / f"dag_{project}_etl.py"
+    if not project or ".." in path.parts or path != base / relative:
         raise runtime.ConfigError("Ожидается файл <project>/etl/dag_<project>_etl.py рядом с ora_pg_etl")
-    directory = path.with_name("config")
+
+    # git-sync переключает ссылку на всю поставку. Фиксируем её корень
+    # для чтения YAML и задачи, сохраняя запрет ссылок внутри проекта.
+    try:
+        root = base.resolve(strict=True)
+        if (_CORE_DIR != root / "ora_pg_etl/core"
+                or Path(__file__).resolve(strict=True) != _CORE_DIR / "factory.py"):
+            raise runtime.ConfigError("Фабрика и проект из разных каталогов DAG, требуется новый импорт")
+        entry = root / relative
+        if entry.resolve(strict=True) != entry or not entry.is_file():
+            raise runtime.ConfigError("Требуется обычный файл DAG без подмены пути проекта")
+    except (OSError, RuntimeError) as exc:
+        raise runtime.ConfigError("Не удалось разрешить путь к фабрике или файлу DAG") from exc
+    directory = entry.with_name("config")
     loads = runtime.parse_loads(project, directory)
     return {item.flow.dag_id: _load_dag(item, directory)
             for item in sorted(loads, key=lambda entry: entry.flow.dag_id) if item.flow.table.enabled}

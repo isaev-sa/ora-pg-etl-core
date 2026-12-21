@@ -758,6 +758,29 @@ class Install(unittest.TestCase):
         self.login("etl_admin").execute(_configured())
         self.assertEqual(self.snapshot(), restored)
 
+    def test_transfer_without_public(self):
+        self.prepare_transfer()
+        self.cur.execute("""
+            ALTER SCHEMA public RENAME TO "FDW Test";
+            REVOKE USAGE ON SCHEMA "FDW Test" FROM PUBLIC;
+            REVOKE EXECUTE ON FUNCTION "FDW Test".oracle_close_connections() FROM PUBLIC;
+            GRANT USAGE ON SCHEMA "FDW Test" TO etl_owner, airflow_fdw;
+            GRANT EXECUTE ON FUNCTION "FDW Test".oracle_close_connections() TO etl_owner, airflow_fdw;
+            GRANT etl_owner TO airflow_fdw WITH INHERIT TRUE, SET FALSE;
+        """)
+        target = self.login("airflow_fdw")
+        change = _configured(**SINGLE, allow_role_change="true")
+        state = self.transfer_state()
+        for right in ('USAGE ON SCHEMA "FDW Test"', 'EXECUTE ON FUNCTION "FDW Test".oracle_close_connections()'):
+            self.cur.execute(f"REVOKE {right} FROM airflow_fdw")
+            with self.assertRaisesRegex(psycopg2.Error, "USAGE.*oracle_fdw.*EXECUTE"):
+                target.execute(change)
+            self.assertEqual(self.rows(ROLES), SPLIT)
+            self.cur.execute(f"GRANT {right} TO airflow_fdw")
+        target.execute(change)
+        self.cur.execute("REVOKE etl_owner FROM airflow_fdw")
+        self.check_transfer("airflow_fdw", state)
+
     def test_transfer_rejections(self):
         self.prepare_transfer()
         self.cur.execute("""
@@ -928,8 +951,11 @@ class Install(unittest.TestCase):
     def test_upgrade_from_third_release(self):
         self.upgrade("0.3.0", revision=2)
 
-    def test_upgrade_from_previous_release(self):
+    def test_upgrade_from_fourth_release(self):
         self.upgrade("0.4.0", revision=3)
+
+    def test_upgrade_from_previous_release(self):
+        self.upgrade("0.5.0", revision=3)
 
     def test_preserve_original_roles(self):
         old = subprocess.check_output(["git", "show", "v0.3.0:etl/sql/install.sql"], cwd=ROOT, text=True)

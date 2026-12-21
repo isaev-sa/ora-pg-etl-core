@@ -111,6 +111,22 @@ install_etl "${single[@]}"
 [[ $(query -c "$policy") == 't|{crm_read}|{crm_write}|{filter_crm}' ]]
 query -c 'SET ROLE etl_owner; SELECT etl.validate_relations(c) FROM etl.table_config c'
 before=$(snapshot)
+# Останавливаем загрузку сразу после закрытия соединений, до EXPLAIN на
+# foreign table. Подмена блокировки живёт только до отката тестовой транзакции.
+probe_close() {
+    query -c "BEGIN; $1
+        CREATE OR REPLACE FUNCTION etl.lock_relation(p_relation regclass, p_target boolean)
+        RETURNS void LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''Дошли до блокировки''; END;';
+        $load"
+}
+expect_rejection 'Дошли до блокировки' probe_close ''
+expect_rejection 'Дошли до блокировки' probe_close 'ALTER SCHEMA public RENAME TO "FDW Test";'
+expect_rejection 'permission denied for function oracle_close_connections' probe_close '
+    ALTER SCHEMA public RENAME TO "FDW Test";
+    REVOKE EXECUTE ON FUNCTION "FDW Test".oracle_close_connections() FROM PUBLIC;'
+expect_rejection 'не найдена функция расширения oracle_fdw' probe_close '
+    ALTER EXTENSION oracle_fdw DROP FUNCTION public.oracle_close_connections();'
+[[ $(snapshot) == "$before" ]]
 install_etl "${single[@]}"
 install_etl "${single[@]}"
 [[ $(snapshot) == "$before" ]]
@@ -129,8 +145,8 @@ expect_rejection 'JSON-массив' install_etl "${shared[@]}" -v 'filter_schem
 [[ $(query -c "SELECT to_regclass('etl.core_version') IS NULL AND to_regclass('etl.schema_migrations') IS NULL") == t ]]
 flows_before=$(snapshot_flows)
 install_etl "${shared[@]}"
-[[ $(query -c 'SELECT release_version,schema_revision,role_mode,owner_role,runner_role FROM etl.core_version') == '0.5.0|3|split|etl_owner|etl_runner' ]]
-[[ $(query -c 'SELECT revision,release_version,length(checksum) FROM etl.schema_migrations ORDER BY revision') == $'1|0.5.0|64\n2|0.5.0|64\n3|0.5.0|64' ]]
+[[ $(query -c 'SELECT release_version,schema_revision,role_mode,owner_role,runner_role FROM etl.core_version') == '0.5.1|3|split|etl_owner|etl_runner' ]]
+[[ $(query -c 'SELECT revision,release_version,length(checksum) FROM etl.schema_migrations ORDER BY revision') == $'1|0.5.1|64\n2|0.5.1|64\n3|0.5.1|64' ]]
 [[ $(query -c "$legacy") == 0 && $(query -c "$visible") == '1|1' ]]
 [[ $(snapshot_flows) == "$flows_before" ]]
 both="SET ROLE etl_owner; SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid='crm.dst'::regclass),
