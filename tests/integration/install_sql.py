@@ -925,8 +925,11 @@ class Install(unittest.TestCase):
     def test_upgrade_from_second_release(self):
         self.upgrade("0.2.0")
 
-    def test_upgrade_from_previous_release(self):
+    def test_upgrade_from_third_release(self):
         self.upgrade("0.3.0", revision=2)
+
+    def test_upgrade_from_previous_release(self):
+        self.upgrade("0.4.0", revision=3)
 
     def test_preserve_original_roles(self):
         old = subprocess.check_output(["git", "show", "v0.3.0:etl/sql/install.sql"], cwd=ROOT, text=True)

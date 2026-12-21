@@ -372,6 +372,7 @@ def shared_server():
             result, = (b for b in rule["writes"] if b["relation"] == "oracle_crm.results")
             rule["reads"].append(result)
     write(path, json.dumps(policy, indent=2))
+    execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
     rows = yaml.safe_load(CRM.read_text(encoding="utf-8"))
     rows.append(dict(id=inbound, postgres="dwh", direction="oracle2pg",
                      source="oracle_crm.results", target="crm.results_copy", profile="State-full",

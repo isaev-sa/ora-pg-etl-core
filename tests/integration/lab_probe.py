@@ -1,6 +1,7 @@
 """Проверка исполнителя и его подключений из lab.py внутри контейнера Airflow."""
 
 from contextlib import closing
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 import sys
@@ -23,7 +24,16 @@ def _check_session(rule, admin):
     with closing(hook.get_conn()) as connection, connection.cursor() as cursor:
         connection.set_session(readonly=True)
         cursor.execute(access_policy.SESSION_SQL)
-        access_policy.verify_session(rule, cursor.fetchone(), admin=admin)
+        facts = cursor.fetchone()
+        access_policy.verify_session(rule, facts, admin=admin)
+        # При одинаковых имени БД и логине подмена одного кластера должна блокировать сеанс.
+        other = replace(rule, installation=str(int(rule.installation) + 1))
+        try:
+            access_policy.verify_session(other, facts, admin=admin)
+        except access_policy.PolicyError:
+            pass
+        else:
+            raise AssertionError("Подмена кластера не обнаружена")
         cursor.execute("""
             SELECT has_database_privilege('airflow', 'CONNECT'),
                    has_database_privilege(current_database(), 'TEMPORARY'),

@@ -148,6 +148,7 @@ def connections(mode, original):
     else:
         for path, text in original.items():
             write(path, text)
+    execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
     offline()
     labels = probe("crm_labels")
     for dag in (ADMIN, SYNC):

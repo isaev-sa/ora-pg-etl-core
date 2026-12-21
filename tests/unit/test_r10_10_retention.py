@@ -19,6 +19,7 @@ CLIENTS = "clean_crm__clients"
 BILLING = "clean_billing__clients"
 PAYMENTS = "clean_billing__payments"
 RULE = dict(retention_col="updated_at", retention_interval="30 days")
+CLUSTERS = {"DEV": "7400000000000000001", "STAGE": "7400000000000000002", "PROD": "7400000000000000003"}
 
 
 def _operator(*, dag, **kwargs):
@@ -107,7 +108,7 @@ class RetentionTest(unittest.TestCase):
 
     def runner(self, env="DEV", db="dwh", route="crm", locked=True):
         login = "airflow_fdw" if (env, route) == ("STAGE", "analytics") else "r10_" + route
-        facts = (f"r10-{env.lower()}-{db}", db, login, login)
+        facts = (CLUSTERS[env], db, login, login)
         self.cursor.fetchone.side_effect = [facts, (True,), (locked,)]
         if (env, route) == ("STAGE", "analytics"):
             self.cursor.fetchall.return_value = [("single", login, login, True)]
@@ -130,7 +131,7 @@ class RetentionTest(unittest.TestCase):
             ):
                 self.hook.reset_mock()
                 if (env, route) == ("STAGE", "analytics"):
-                    self.cursor.fetchone.side_effect = [("r10-stage-analytics", db, "r10_analytics", "r10_analytics")]
+                    self.cursor.fetchone.side_effect = [(CLUSTERS[env], db, "r10_analytics", "r10_analytics")]
                     with self.assertRaises(self.factory.PolicyError):
                         action(run_id="run")
                     self.cursor.execute.assert_called_once_with(self.runtime.access.SESSION_SQL)
@@ -296,9 +297,10 @@ class RetentionTest(unittest.TestCase):
     def test_session_rejected_before_call(self):
         self.assertFalse(self.errors())
         clean, = self.build(CLIENTS)
-        for facts in (None, ("r10-dev-analytics", "analytics", "r10_crm", "r10_crm"),
-                      ("r10-dev-dwh", "dwh", "r10_billing", "r10_billing"),
-                      ("r10-dev-dwh", "dwh", "r10_crm", "other")):
+        for facts in (None, (CLUSTERS["STAGE"], "dwh", "r10_crm", "r10_crm"),
+                      (CLUSTERS["DEV"], "analytics", "r10_crm", "r10_crm"),
+                      (CLUSTERS["DEV"], "dwh", "r10_billing", "r10_billing"),
+                      (CLUSTERS["DEV"], "dwh", "r10_crm", "other")):
             self.hook.reset_mock()
             self.cursor.fetchone.return_value = facts
             with self.assertRaises(self.factory.PolicyError):

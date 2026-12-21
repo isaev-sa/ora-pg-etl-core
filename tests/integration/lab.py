@@ -128,6 +128,24 @@ def full_probe(flow, profile, direction, counts, *, setup, readback):
     return rows
 
 
+def _expected_policy(data):
+    # Независимо сверяем подстановку с фактическим ID кластера из PostgreSQL.
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise AssertionError("policy.json: повтор поля")
+        return fields
+
+    rows = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    cluster = pg("SELECT system_identifier FROM pg_catalog.pg_control_system();")
+    for rule in rows:
+        if rule["env"] == "DEV":
+            if rule.get("installation") != "7400000000000000001":
+                raise AssertionError("policy.json: изменён ID тестового кластера DEV")
+            rule["installation"] = cluster
+    return (json.dumps(rows, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def _verify_files(service, path, remote):
     if path.is_dir():
         files = {remote / file.relative_to(path): file for file in path.rglob("*")
@@ -148,7 +166,10 @@ def _verify_files(service, path, remote):
     hashes = execute(service, "sha256sum", *map(str, files))
     actual = {Path(name): digest for digest, name in (row.split(maxsplit=1) for row in hashes.splitlines())}
     for name, local in files.items():
-        if sha256(local.read_bytes()).hexdigest() != actual.get(name):
+        data = local.read_bytes()
+        if service == "airflow" and name == Path("/opt/airflow/dags/ora_pg_etl/policy.json"):
+            data = _expected_policy(data)
+        if sha256(data).hexdigest() != actual.get(name):
             raise AssertionError(f"{service}: отличается {name}")
 
 
@@ -160,6 +181,7 @@ def verify_mounts(setup, *, airflow=True):
         "postgres": {"/docker-entrypoint-initdb.d": "docker/postgres/init", "/etl": "etl/sql"},
         "airflow": {
             "/opt/airflow/dags": "etl/airflow_dags",
+            "/opt/airflow/lab-template": "etl/airflow_dags/ora_pg_etl",
             "/opt/airflow/lab_secrets.py": "docker/lab_secrets.py",
             "/opt/airflow/lab.sh": "docker/airflow.sh",
         },

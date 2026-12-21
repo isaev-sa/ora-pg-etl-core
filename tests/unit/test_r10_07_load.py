@@ -19,8 +19,8 @@ LOG = "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)"
 SESSION = dict(isolation_level="READ COMMITTED", autocommit=False)
 CLIENT = "crm__clients"
 EXPORT = "crm__export_results"
-FACTS = ("r10-dev-dwh", "dwh", "r10_crm", "r10_crm")
-SINGLE = ("r10-stage-analytics", "analytics", "airflow_fdw", "airflow_fdw")
+FACTS = ("7400000000000000001", "dwh", "r10_crm", "r10_crm")
+SINGLE = ("7400000000000000002", "analytics", "airflow_fdw", "airflow_fdw")
 
 
 class Stopped(Exception):
@@ -137,7 +137,7 @@ class Factory(unittest.TestCase):
     def test_second_database(self):
         self.variable.return_value = "PROD"
         self.prepare("billing__payments", project="billing")
-        self.connect.return_value = connection(("r10-prod-analytics", "analytics", "r10_analytics", "r10_analytics"))
+        self.connect.return_value = connection(("7400000000000000003", "analytics", "r10_analytics", "r10_analytics"))
         self.execute()
         self.guard_cls.assert_called_once_with("PROD", "billing__payments", "run", 2)
         self.hook.assert_called_once_with(postgres_conn_id="pg_analytics_prod")
@@ -302,7 +302,7 @@ class Factory(unittest.TestCase):
         self.prepare()
         for index in range(4):
             facts = list(FACTS)
-            facts[index] = "other"
+            facts[index] = SINGLE[0] if index == 0 else "other"
             conn = self.connect.return_value = connection(tuple(facts))
             with self.subTest(index=index), self.assertRaisesRegex(Stopped, "БД или роли"):
                 self.execute()

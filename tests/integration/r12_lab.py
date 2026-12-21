@@ -44,12 +44,13 @@ def login(user, db="dwh"):
     with closing(conn), conn.cursor() as cursor:
         conn.autocommit = True
         cursor.execute("""
-            SELECT shobj_description(d.oid,'pg_database'), session_user, current_user,
+            SELECT system_identifier::text, current_database(), session_user, current_user,
                    r.rolsuper, r.rolcreaterole, r.rolcreatedb
-            FROM pg_database d JOIN pg_roles r ON r.rolname=current_user
-            WHERE datname=current_database()
+            FROM pg_catalog.pg_control_system() CROSS JOIN pg_catalog.pg_roles r
+            WHERE r.rolname=current_user
         """)
-        assert cursor.fetchall() == [(f"r10-dev-{db}", user, user, False, False, False)]
+        cluster = pg("SELECT system_identifier FROM pg_catalog.pg_control_system();")
+        assert cursor.fetchall() == [(cluster, db, user, user, False, False, False)]
         yield cursor
 
 

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import (
-    PolicyError, authorize, load_policy, relation, verify_catalog, verify_retention, verify_session,
+    SESSION_SQL, PolicyError, authorize, load_policy, relation, verify_catalog, verify_retention, verify_session,
 )
 
 
@@ -41,6 +41,8 @@ class PolicyTest(unittest.TestCase):
     def test_pair(self):
         crm, billing = self.rules[:2]
         self.assertEqual(crm.identity, billing.identity)
+        self.assertEqual(crm.installation, self.rules[2].installation)
+        self.assertNotEqual(crm.identity, self.rules[2].identity)
         self.assertNotEqual(crm.identity, self.rules[3].identity)
         for admin, role in ((False, "r10_crm"), (True, "r10_crm_admin")):
             facts = (*crm.identity, role, role)
@@ -50,6 +52,22 @@ class PolicyTest(unittest.TestCase):
                     verify_session(crm, (*facts[:i], "wrong", *facts[i+1:]), admin=admin)
             with self.assertRaises(PolicyError):
                 verify_session(crm, None, admin=admin)
+
+    def test_installation_is_postgres_system_identifier(self):
+        self.assertIn("pg_catalog.pg_control_system()", SESSION_SQL)
+        self.assertNotIn("shobj_description", SESSION_SQL)
+        for value in (None, True, 7400000000000000001, "r10-dev-dwh", "0", "0123", "+123",
+                      " 123", "123\n", "１２３", "9223372036854775808", "-9223372036854775809"):
+            self.rows[0]["installation"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(PolicyError, "installation"):
+                self.parse()
+
+    def test_same_database_and_login_on_wrong_cluster(self):
+        rule = self.rules[0]
+        for admin, login in ((False, "r10_crm"), (True, "r10_crm_admin")):
+            for cluster in (self.rules[3].installation, None, int(rule.installation)):
+                with self.subTest(admin=admin, cluster=cluster), self.assertRaises(PolicyError):
+                    verify_session(rule, (cluster, rule.database, login, login), admin=admin)
 
     def test_project_changes(self):
         for field, value in dict(conn_id="pg_billing_dev", admin_conn_id="pg_crm_prod_admin",

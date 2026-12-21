@@ -42,6 +42,14 @@ def _token(value):
     return value
 
 
+def _installation(value):
+    # Фиксируем точное текстовое представление bigint, чтобы одна и та же БД
+    # не получила несколько ключей в политике из-за знака или ведущих нулей.
+    _require(isinstance(value, str) and re.fullmatch(r"-?[1-9][0-9]{0,18}", value)
+             and -(2**63) <= int(value) < 2**63, "installation (system_identifier PostgreSQL)")
+    return value
+
+
 Name = tuple[str, str]
 
 
@@ -106,9 +114,8 @@ class Grant:
 
 
 SESSION_SQL = """
-    SELECT pg_catalog.shobj_description(oid, 'pg_database'),
-           pg_catalog.current_database(), session_user, current_user
-    FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()
+    SELECT system_identifier::pg_catalog.text, pg_catalog.current_database(), session_user, current_user
+    FROM pg_catalog.pg_control_system()
 """
 
 
@@ -170,7 +177,7 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
         logins = _normalize_logins(row)
         key = tuple(_token(row[k]) for k in ("project", "env", "postgres"))
         _require(key not in rules and row["env"] in ("DEV", "STAGE", "PROD"), "маршрут")
-        db = _token(row["installation"]), _string(row["database"])
+        db = _installation(row["installation"]), _string(row["database"])
         _unique(databases, db, (row["env"], row["role_mode"]), "среда БД или role_mode")
         for kind, conn_id, digest in logins:
             _require(isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest), "SHA-256 роли")
