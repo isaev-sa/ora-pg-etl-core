@@ -45,6 +45,24 @@ def _install_trigger():
     """)
 
 
+def _progress_entries(output):
+    prefix = f"Поток {FLOW} "
+    return [line.split(prefix, 1)[1] for line in output.splitlines() if prefix + "PID=" in line]
+
+
+def _is_target_lock(entry, pid, blocker):
+    return re.fullmatch(
+        rf"PID={pid} шаг=2 target_lock начало=\S+ измерение=\S+ "
+        r"длительность=[0-9]+\.[0-9]{3} с ожидание=[0-9]+\.[0-9]{3} с "
+        rf"начало_ожидания=\S+ blocking_pids=\[{blocker}\]", entry,
+    ) is not None
+
+
+def _target_lock_reported(run, pid, blocker):
+    entries = _progress_entries(_task_log(PRODUCTS, run, "load"))
+    return len(entries) == 1 and _is_target_lock(entries[0], pid, blocker)
+
+
 def _first_attempt():
     with closing(_gate()) as conn, conn.cursor() as c:
         c.execute("SELECT system_identifier::text FROM pg_control_system()")
@@ -59,7 +77,10 @@ def _first_attempt():
               AND wait_started_at BETWEEN started_at AND observed_at AND wait_event_type='Lock'
               AND blocking_pids=ARRAY[{blocker}] AND duration>interval '2.5 seconds';
         """))
-        assert pid.isdigit() and pg(OBSERVER) == "1"
+        assert pid.isdigit()
+        # Соединение наблюдателя видно ещё до проверки сеанса и первого опроса.
+        wait("сообщение target_lock", lambda: _target_lock_reported(run, pid, blocker), timeout=20)
+        assert pg(OBSERVER) == "1"
         assert pg(f"SELECT count(*) FROM etl.run_log WHERE id='{FLOW}';") == "0"
         conn.rollback()
     wait("переход к записи", lambda: pg(f"""
@@ -77,11 +98,9 @@ def _first_attempt():
     """) == "error|0|0|0|0|t|t\n0\n0"
     output = _task_log(PRODUCTS, run, "load")
     assert not any(s in output for s in (MARKER, "E2:", "COMMIT подтверждён", "Прогресс загрузки недоступен"))
-    entries = [line.split(f"Поток {FLOW} ", 1)[1] for line in output.splitlines()
-               if f"Поток {FLOW} PID=" in line]
+    entries = _progress_entries(output)
     assert len(entries) == 2 and all(line.startswith(f"PID={pid} ") for line in entries)
-    assert "шаг=2 target_lock" in entries[0] and f"blocking_pids=[{blocker}]" in entries[0]
-    assert "начало_ожидания=" in entries[0] and " upsert " in entries[1]
+    assert _is_target_lock(entries[0], pid, blocker) and " upsert " in entries[1]
     assert all("измерение=" in line and "длительность=" in line for line in entries)
     log("журнал первой попытки проверен", pid=pid, blocker=blocker, steps=["target_lock", "upsert"])
     return run
