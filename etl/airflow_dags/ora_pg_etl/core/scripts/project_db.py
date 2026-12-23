@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from .access_policy import PolicyError, verify_retention
 from .apply_config import apply
 from .config_db import Busy, DatabaseError, RolledBack, Unknown, transaction
+from .diagnostics import Issue, message
 from .generate_ddl import generate_ddl
 from .project_config import ProjectIntegration, grant_for, name_conflicts
 
@@ -39,6 +40,14 @@ def read_session(flow: ProjectIntegration, policy, connect):
     return session
 
 
+class _Conflict(PolicyError):
+    """Несовместимые правила общей цели до открытия сеансов."""
+
+    def __init__(self, issue):
+        self.issue = issue
+        super().__init__(issue.reason)
+
+
 def _authorize_all(flows, policy, selected):
     if len({flow.env for flow in flows}) != 1 or name_conflicts(flows):
         raise PolicyError("Требуется одна среда и уникальные имена потоков")
@@ -52,14 +61,17 @@ def _authorize_all(flows, policy, selected):
         # других проектов. Конфликт у отдельной цели не мешает запросу.
         if not any(t.id in selected for t in tables):
             continue
-        verify_retention(grants[t.id] for t in tables)
+        try:
+            verify_retention(grants[t.id] for t in tables)
+        except PolicyError:
+            raise _Conflict(Issue("retention", "retention_shared")) from None
         if len(tables) > 1 and any(t.checks_keys for t in tables):
-            raise PolicyError("Для сверки удалений требуется отдельная цель")
+            raise _Conflict(Issue("delete_check", "delete_shared"))
         if len(tables) > 1 and any(t.profile == "History-generation" for t in tables):
-            raise PolicyError("Для History-generation требуется отдельная цель")
+            raise _Conflict(Issue("target", "history_shared"))
         if (any(t.retention_col is not None for t in tables)
                 and not all(t.write_mode == "upsert" for t in tables)):
-            raise PolicyError("Для общей цели retention допустимы только потоки State-upsert")
+            raise _Conflict(Issue("retention", "retention_shared"))
     return grants
 
 
@@ -79,28 +91,35 @@ def _execute(operation, postgres, tables, grants, connect):
             for table in tables:
                 key = table.id
                 if errors[key]:
-                    messages.append(f"{key} — ошибка сверки объектов или регистрации")
-                    if any(e.startswith("pushdown") for e in errors[key]):
-                        messages.append(f"{key} — pushdown не подтверждён")
+                    messages.extend(message(operation, issue, key) for issue in errors[key])
                 elif table.direction == "pg2oracle":
-                    messages.append(f"{key} — OK. PK и UNIQUE в Oracle проверяет администратор.")
+                    messages.append(f"{key} — check / registration — OK. PK и UNIQUE в Oracle проверяет администратор.")
                 else:
-                    messages.append(f"{key} — OK, pushdown подтверждён")
+                    messages.append(f"{key} — check / pushdown — OK, передача условий подтверждена.")
             failed = tuple(key for key, issues in errors.items() if issues)
             return GroupResult(postgres, "failed" if failed else "ok", tuple(messages), failed)
         preview = operation == "preview"
         report = apply(tables, dry_run=preview, connect=connect, grants=grants)
         return GroupResult(postgres, "ok" if preview else "committed", tuple(report))
     except ImportError:
-        return GroupResult(postgres, "failed", ("Проверьте зависимости requirements-db.txt, включая pglast.",))
-    except Busy as exc:
-        return GroupResult(postgres, "busy", (str(exc),))
-    except RolledBack as exc:
-        return GroupResult(postgres, "rolled_back", (str(exc),))
-    except Unknown as exc:
-        return GroupResult(postgres, "unknown", (str(exc),))
-    except DatabaseError:
-        return GroupResult(postgres, "failed", ("Проверьте подключения, режим, роли и объекты БД.",))
+        issue = Issue("dependencies", "dependencies")
+        return GroupResult(postgres, "failed", (message(operation, issue),))
+    except DatabaseError as exc:
+        status = "failed"
+        if isinstance(exc, Busy):
+            status = "busy"
+        elif isinstance(exc, RolledBack):
+            status = "rolled_back"
+        elif isinstance(exc, Unknown):
+            status = "unknown"
+        # Общий отказ не сужает отзыв допуска до произвольного потока.
+        failed = tuple(t.id for t in tables if t.id in exc.failures)
+        if failed:
+            messages = tuple(message(operation, issue, key)
+                             for key in failed for issue in exc.failures[key])
+        else:
+            messages = (message(operation, exc.issue),)
+        return GroupResult(postgres, status, messages, failed)
 
 
 def run_groups(operation, flows, policy, connect, *, project, flow_id=None, postgres=None, ids=None):
@@ -129,5 +148,6 @@ def run_groups(operation, flows, policy, connect, *, project, flow_id=None, post
     try:
         grants = _authorize_all(flows, policy, {t.id for tables in groups.values() for t in tables})
     except PolicyError as exc:
-        return tuple(GroupResult(name, "rejected", (str(exc),)) for name in groups)
+        issue = exc.issue if isinstance(exc, _Conflict) else Issue("policy", "policy")
+        return tuple(GroupResult(name, "rejected", (message(operation, issue),)) for name in groups)
     return tuple(_execute(operation, name, tables, grants, connect) for name, tables in groups.items())

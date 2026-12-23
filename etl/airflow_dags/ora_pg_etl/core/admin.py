@@ -3,8 +3,11 @@
 from datetime import datetime, timezone
 from importlib.metadata import version
 import json
+import logging
 from pathlib import Path
 import re
+import sys
+import warnings
 
 from . import reconcile, runtime
 
@@ -59,7 +62,16 @@ def _unavailable(project, env):
 def _connect(conn_id):
     from airflow.providers.postgres.hooks.postgres import PostgresHook
 
-    return PostgresHook(postgres_conn_id=conn_id).get_conn()
+    # В выделенном процессе ExternalPythonOperator соединения открываются
+    # последовательно. Airflow пишет ID и traceback сбоя backend ещё до
+    # возврата Connection, в том числе при успешном резервном подключении.
+    previous = logging.root.manager.disable
+    try:
+        logging.disable(sys.maxsize)
+        with warnings.catch_warnings(record=True):
+            return PostgresHook(postgres_conn_id=conn_id).get_conn()
+    finally:
+        logging.disable(previous)
 
 
 def _database(operation):
@@ -81,7 +93,10 @@ def _execute(dags_root, run_id):
     flow_id, postgres = conf.get("flow_id"), conf.get("postgres")
     for item in snapshot.projects:
         if item.errors:
-            _report(project=item.project, status="unavailable", message=_unavailable(item, snapshot.env))
+            name = item.project if re.fullmatch(r"[A-Za-z0-9_.-]+", item.project) else "metadata"
+            reason = _unavailable(item, snapshot.env)
+            _report(project=name, postgres="metadata", status="unavailable", message=reason,
+                    messages=[f"группа — {operation} / policy — {reason}"])
     selected = [f for f in snapshot.flows if f.project == project and flow_id in (None, f.table.id)
                 and postgres in (None, f.postgres)]
     if not selected:
@@ -118,7 +133,7 @@ def _execute(dags_root, run_id):
         if managed:
             message += " и pglast>=7,<8"
         for name in dict.fromkeys(f.postgres for f in selected):
-            _report(project=project, postgres=name, status="failed", messages=[message])
+            _report(project=project, postgres=name, status="failed", messages=[f"группа — {operation} / dependencies — {message}"])
         raise _Rejected("Нет зависимостей административной операции") from None
     if operation == "reconcile_status":
         session = database.read_session(flow, snapshot.policy, _connect)

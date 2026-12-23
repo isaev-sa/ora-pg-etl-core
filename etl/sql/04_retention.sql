@@ -29,15 +29,17 @@ DECLARE
     v_bound timestamptz;
 BEGIN
     IF p_mode IS NULL OR p_mode NOT IN ('rolling', 'calendar_month', 'calendar_year') THEN
-        RAISE EXCEPTION 'неизвестный retention_mode %', p_mode;
+        RAISE EXCEPTION 'неизвестный retention_mode %', p_mode USING CONSTRAINT = 'etl_retention_mode';
     END IF;
     IF p_interval IS NULL OR NOT isfinite(p_interval) OR p_interval <= interval '0' THEN
-        RAISE EXCEPTION 'требуется конечный положительный retention_interval';
+        RAISE EXCEPTION 'требуется конечный положительный retention_interval'
+            USING CONSTRAINT = 'etl_retention_interval';
     END IF;
     IF p_mode = 'rolling' THEN
         v_bound := p_start - p_interval;
         IF NOT isfinite(v_bound) OR v_bound >= p_start THEN
-            RAISE EXCEPTION 'retention_interval должен сдвигать порог в прошлое';
+            RAISE EXCEPTION 'retention_interval должен сдвигать порог в прошлое'
+                USING CONSTRAINT = 'etl_retention_interval';
         END IF;
         RETURN v_bound;
     END IF;
@@ -47,7 +49,8 @@ BEGIN
     v_months := extract(year FROM p_interval) * 12 + extract(month FROM p_interval);
     IF v_months <= 0 OR interval_send(p_interval) <> interval_send(make_interval(months => v_months))
        OR (p_mode = 'calendar_year' AND v_months % 12 <> 0) THEN
-        RAISE EXCEPTION 'недопустимый retention_interval для %', p_mode;
+        RAISE EXCEPTION 'недопустимый retention_interval для %', p_mode
+            USING CONSTRAINT = 'etl_retention_calendar';
     END IF;
     -- Текущий период уже входит в срок хранения.
     v_local := p_start AT TIME ZONE 'Europe/Moscow';
@@ -58,7 +61,7 @@ BEGIN
     END IF;
     v_bound := v_local AT TIME ZONE 'Europe/Moscow';
     IF NOT isfinite(v_bound) OR v_bound > p_start THEN
-        RAISE EXCEPTION 'недопустимая календарная граница';
+        RAISE EXCEPTION 'недопустимая календарная граница' USING CONSTRAINT = 'etl_retention_interval';
     END IF;
     RETURN v_bound;
 END;
@@ -70,22 +73,27 @@ RETURNS pg_attribute LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $
 DECLARE
     v_target regclass := p_config.target;
     v_column pg_attribute;
+    v_select boolean := has_table_privilege(v_target, 'SELECT');
+    v_delete boolean := has_table_privilege(v_target, 'DELETE');
+    v_rls boolean := row_security_active(v_target);
 BEGIN
-    IF NOT has_table_privilege(v_target, 'SELECT') OR NOT has_table_privilege(v_target, 'DELETE')
-       OR row_security_active(v_target) THEN
+    IF NOT v_select OR NOT v_delete OR v_rls THEN
         RAISE EXCEPTION 'нужны SELECT и DELETE без RLS, получено SELECT=%, DELETE=%, RLS=%',
-            has_table_privilege(v_target, 'SELECT'), has_table_privilege(v_target, 'DELETE'),
-            row_security_active(v_target);
+            v_select, v_delete, v_rls
+            USING CONSTRAINT = CASE WHEN NOT v_select THEN 'etl_retention_select'
+                                    WHEN NOT v_delete THEN 'etl_retention_delete'
+                                    ELSE 'etl_target_rls' END;
     END IF;
     IF EXISTS (SELECT FROM pg_rewrite WHERE ev_class = v_target AND ev_enabled <> 'D')
        OR EXISTS (SELECT FROM pg_trigger WHERE tgrelid = v_target AND NOT tgisinternal
                   AND tgenabled <> 'D' AND tgtype & 8 <> 0) THEN
-        RAISE EXCEPTION 'правило или триггер DELETE на приёмнике';
+        RAISE EXCEPTION 'правило или триггер DELETE на приёмнике' USING CONSTRAINT = 'etl_retention_trigger';
     END IF;
     -- Каскад может затронуть свежие строки той же таблицы за пределами LIMIT.
     IF EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND confrelid = v_target
                AND confdeltype IN ('c', 'n', 'd')) THEN
-        RAISE EXCEPTION 'входящий внешний ключ с изменением строк при DELETE';
+        RAISE EXCEPTION 'входящий внешний ключ с изменением строк при DELETE'
+            USING CONSTRAINT = 'etl_retention_cascade';
     END IF;
 
     SELECT * INTO v_column FROM pg_attribute
@@ -94,7 +102,8 @@ BEGIN
     IF NOT FOUND OR v_column.atttypid NOT IN ('date'::regtype, 'timestamp'::regtype,
                                               'timestamptz'::regtype) THEN
         RAISE EXCEPTION 'недопустимая колонка retention_col %, ожидается date, timestamp или timestamptz, получено %',
-            p_config.retention_col, coalesce(format_type(v_column.atttypid, v_column.atttypmod), 'нет колонки');
+            p_config.retention_col, coalesce(format_type(v_column.atttypid, v_column.atttypmod), 'нет колонки')
+            USING CONSTRAINT = 'etl_retention_col';
     END IF;
     RETURN v_column;
 END;

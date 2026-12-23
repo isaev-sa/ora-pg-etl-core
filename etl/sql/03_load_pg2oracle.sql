@@ -42,7 +42,8 @@ BEGIN
         WHERE c.id = p_id AND c.direction = 'pg2oracle' AND r.oid = p_target
           AND r.server_name = p_server AND r.remote_schema = p_schema AND r.remote_table = p_table
     ) THEN
-        RAISE EXCEPTION 'Поток %: назначение oracle_fdw не совпадает с политикой', p_id;
+        RAISE EXCEPTION 'Поток %: назначение oracle_fdw не совпадает с политикой', p_id
+            USING CONSTRAINT = 'etl_oracle_binding';
     END IF;
     INSERT INTO etl.oracle_bindings AS b (id, target, server_name, remote_schema, remote_table)
     VALUES (p_id, p_target, p_server, p_schema, p_table)
@@ -56,12 +57,44 @@ $$;
 -- Локальная проверка до записи. Состав PK в Oracle сверяется при настройке FDW.
 CREATE OR REPLACE FUNCTION etl.validate_pg2oracle(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_issue text;
 BEGIN
-    IF NOT EXISTS (SELECT FROM pg_class WHERE oid = p_config.source AND relkind = 'r')
-       OR EXISTS (SELECT FROM pg_inherits WHERE inhparent = p_config.source)
-       OR NOT EXISTS (SELECT FROM etl.oracle_targets WHERE oid = p_config.target) THEN
+    -- Локальный источник и разрешение записи проверяем независимо.
+    -- Причины отказа oracle_targets уточняем в том же снимке каталога.
+    SELECT CASE
+        WHEN NOT EXISTS (SELECT FROM pg_class WHERE oid = p_config.source AND relkind = 'r')
+            THEN 'etl_source_kind'
+        WHEN EXISTS (SELECT FROM pg_inherits WHERE inhparent = p_config.source)
+            THEN 'etl_source_inheritance'
+        WHEN NOT EXISTS (SELECT FROM etl.oracle_targets WHERE oid = p_config.target)
+            THEN coalesce((
+                SELECT CASE
+                    WHEN c.relkind <> 'f' THEN 'etl_target_kind'
+                    WHEN w.fdwname <> 'oracle_fdw' THEN 'etl_fdw_kind'
+                    WHEN NOT s.srvname::text = ANY(p.write_servers) THEN 'etl_fdw_server'
+                    WHEN EXISTS (SELECT FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'dblink')
+                        THEN 'etl_fdw_dblink'
+                    WHEN EXISTS (SELECT FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'readonly'
+                                 AND lower(option_value COLLATE "C") IN ('true', 'yes', 'on')) THEN 'etl_fdw_readonly'
+                    WHEN NOT has_server_privilege(s.oid, 'USAGE') THEN 'etl_fdw_usage'
+                    WHEN NOT EXISTS (SELECT FROM pg_user_mappings WHERE srvid = s.oid
+                                     AND umuser = (SELECT oid FROM pg_roles WHERE rolname = current_user))
+                        THEN 'etl_fdw_mapping'
+                    WHEN NOT has_any_column_privilege(c.oid, 'SELECT') THEN 'etl_fdw_select'
+                    WHEN NOT has_any_column_privilege(c.oid, 'INSERT') THEN 'etl_fdw_insert'
+                END
+                FROM pg_class c CROSS JOIN etl.oracle_policy p
+                LEFT JOIN pg_foreign_table f ON f.ftrelid = c.oid
+                LEFT JOIN pg_foreign_server s ON s.oid = f.ftserver
+                LEFT JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+                WHERE c.oid = p_config.target
+            ), 'etl_fdw_route')
+    END INTO v_issue;
+    IF v_issue IS NOT NULL THEN
         RAISE EXCEPTION 'Поток %: требуются локальный источник и приёмник oracle_fdw '
-                        '(сервер записи, SELECT, INSERT, USAGE, mapping, без readonly)', p_config.id;
+                        '(сервер записи, SELECT, INSERT, USAGE, mapping, без readonly)', p_config.id
+            USING CONSTRAINT = v_issue;
     END IF;
     -- Идентификация строки нужна только способам записи с DELETE.
     IF p_config.write_mode IN ('replace', 'upsert') AND NOT EXISTS (
@@ -69,7 +102,8 @@ BEGIN
         WHERE a.attrelid = p_config.target AND NOT a.attisdropped AND a.attnum > 0
           AND etl.oracle_key(a.attfdwoptions)
     ) THEN
-        RAISE EXCEPTION 'Поток %: для % не задан key=true/yes/on', p_config.id, p_config.target;
+        RAISE EXCEPTION 'Поток %: для % не задан key=true/yes/on', p_config.id, p_config.target
+            USING CONSTRAINT = 'etl_oracle_key';
     END IF;
 END;
 $$;

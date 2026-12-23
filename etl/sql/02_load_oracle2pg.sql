@@ -86,20 +86,73 @@ GROUP BY v.oid HAVING count(DISTINCT d.refobjid) = 1
 
 -- При сверке проекта старые версии заменяемых соседей не участвуют.
 -- Совместимость новых версий проверяет утилита на всём наборе.
+-- CONSTRAINT передаёт клиенту постоянный код без разбора текста исключения.
 CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config, p_replaced text[])
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_issue text;
 BEGIN
     IF p_config.direction = 'oracle2pg' THEN
-        IF NOT EXISTS (SELECT FROM pg_class WHERE oid = p_config.target AND relkind = 'r')
-           OR NOT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = p_config.source) THEN
+        -- Допуск по-прежнему определяет oracle_sources. Только при отказе
+        -- уточняем причину по локальным каталогам в том же снимке PostgreSQL.
+        SELECT CASE
+            WHEN NOT EXISTS (SELECT FROM pg_class WHERE oid = p_config.target AND relkind = 'r')
+                THEN 'etl_target_kind'
+            WHEN NOT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = p_config.source)
+                THEN coalesce((
+                    WITH src AS (
+                        SELECT c.oid, c.relkind, n.nspname,
+                               CASE WHEN c.relkind = 'v' AND NOT coalesce((
+                                   SELECT option_value::boolean FROM pg_options_to_table(c.reloptions)
+                                   WHERE option_name = 'security_invoker'
+                               ), false) THEN c.relowner
+                               ELSE (SELECT oid FROM pg_roles WHERE rolname = current_user) END AS who
+                        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE c.oid = p_config.source
+                    ), deps AS (
+                        SELECT oid AS rel, 0 AS col FROM src WHERE relkind = 'f'
+                        UNION ALL
+                        SELECT d.refobjid, d.refobjsubid FROM src c
+                        JOIN pg_rewrite r ON r.ev_class = c.oid AND r.rulename = '_RETURN'
+                        JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                            AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> c.oid
+                        WHERE c.relkind = 'v'
+                    )
+                    SELECT CASE
+                        WHEN c.relkind NOT IN ('v', 'f') THEN 'etl_source_kind'
+                        WHEN c.relkind = 'v' AND NOT c.nspname::text = ANY(p.filter_schemas) THEN 'etl_view_schema'
+                        WHEN c.relkind = 'v' AND NOT has_table_privilege(c.oid, 'SELECT') THEN 'etl_view_select'
+                        WHEN c.relkind = 'v' AND (f.ftrelid IS NULL OR (SELECT count(DISTINCT rel) FROM deps) <> 1)
+                            THEN 'etl_view_dependencies'
+                        WHEN w.fdwname <> 'oracle_fdw' THEN 'etl_fdw_kind'
+                        WHEN NOT s.srvname::text = ANY(p.read_servers) THEN 'etl_fdw_server'
+                        WHEN EXISTS (SELECT FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'dblink')
+                            THEN 'etl_fdw_dblink'
+                        WHEN EXISTS (SELECT FROM pg_inherits WHERE inhparent = f.ftrelid) THEN 'etl_source_inheritance'
+                        WHEN NOT has_server_privilege(c.who, s.oid, 'USAGE') THEN 'etl_fdw_usage'
+                        WHEN NOT EXISTS (SELECT FROM pg_user_mappings WHERE srvid = s.oid AND umuser = c.who)
+                            THEN 'etl_fdw_mapping'
+                        WHEN EXISTS (SELECT FROM deps WHERE NOT CASE WHEN col = 0
+                                THEN has_any_column_privilege(c.who, rel, 'SELECT')
+                                ELSE has_column_privilege(c.who, rel, col::smallint, 'SELECT') END)
+                            THEN 'etl_fdw_select'
+                    END
+                    FROM src c CROSS JOIN etl.oracle_policy p
+                    LEFT JOIN pg_foreign_table f ON f.ftrelid = (SELECT min(rel) FROM deps)
+                    LEFT JOIN pg_foreign_server s ON s.oid = f.ftserver
+                    LEFT JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+                ), 'etl_fdw_route')
+        END INTO v_issue;
+        IF v_issue IS NOT NULL THEN
             RAISE EXCEPTION 'Поток %: ожидаются источник oracle_fdw (SELECT, USAGE, mapping) и локальный приёмник',
-                p_config.id;
+                p_config.id USING CONSTRAINT = v_issue;
         END IF;
     ELSE
         PERFORM etl.validate_pg2oracle(p_config);
     END IF;
     IF EXISTS (SELECT FROM pg_inherits WHERE inhparent = p_config.target) THEN
-        RAISE EXCEPTION 'Поток %: приёмник с наследованием не поддерживается', p_config.id;
+        RAISE EXCEPTION 'Поток %: приёмник с наследованием не поддерживается', p_config.id
+            USING CONSTRAINT = 'etl_target_inheritance';
     END IF;
     -- Иначе чужие ключи выглядели бы как удаления в текущем потоке.
     -- Для Oracle учитываем и подтверждённые привязки других foreign table.
@@ -114,7 +167,7 @@ BEGIN
                WHERE r.oid = p_config.target AND b.id = c.id AND b.target = c.target)))
     ) THEN
         RAISE EXCEPTION 'Поток %: сверка удалений требует отдельного приёмника %',
-            p_config.id, p_config.target;
+            p_config.id, p_config.target USING CONSTRAINT = 'etl_delete_shared';
     END IF;
     -- Номера поколений локальны для потока. Даже отключённый поток
     -- резервирует свой приёмник, иначе max(load_id) смешает разные истории.
@@ -124,7 +177,7 @@ BEGIN
            AND (c.profile = 'History-generation' OR p_config.profile = 'History-generation')
     ) THEN
         RAISE EXCEPTION 'Поток %: History-generation требует отдельный приёмник %',
-            p_config.id, p_config.target;
+            p_config.id, p_config.target USING CONSTRAINT = 'etl_history_shared';
     END IF;
 END;
 $$;
@@ -196,12 +249,13 @@ DECLARE
 BEGIN
     IF p_config.load_cols && ARRAY['load_id', 'loaded_at', 'row_hash'] THEN
         RAISE EXCEPTION 'Поток %: служебные поля истории недопустимы в load_cols (%)',
-            p_config.id, p_config.load_cols;
+            p_config.id, p_config.load_cols USING CONSTRAINT = 'etl_history_reserved';
     END IF;
     -- При row_security=off в etl.load активная политика запретит INSERT
     -- даже при наличии всех привилегий на колонки.
     IF row_security_active(p_config.target) THEN
-        RAISE EXCEPTION 'Поток %: к приёмнику % применяется RLS', p_config.id, p_config.target;
+        RAISE EXCEPTION 'Поток %: к приёмнику % применяется RLS', p_config.id, p_config.target
+            USING CONSTRAINT = 'etl_target_rls';
     END IF;
 
     SELECT required.col, required.typ, format_type(a.atttypid, a.atttypmod) AS actual,
@@ -218,7 +272,7 @@ BEGIN
         RAISE EXCEPTION 'Поток %: в % требуется доступная для записи колонка % типа %, получено % (INSERT %, generated %, identity %)',
             p_config.id, p_config.target, v_column.col, v_column.typ,
             coalesce(v_column.actual, 'нет колонки'), v_column.writable,
-            v_column.attgenerated, v_column.attidentity;
+            v_column.attgenerated, v_column.attidentity USING CONSTRAINT = 'etl_history_column';
     END IF;
 END;
 $$;
@@ -239,7 +293,8 @@ BEGIN
     IF v_plan->>'Node Type' IS DISTINCT FROM 'Foreign Scan' OR v_plan ? 'Filter'
        OR v_remote NOT LIKE '% WHERE %'
        OR (p_parameters IS NOT NULL AND regexp_count(v_remote, ':p[0-9]+') < p_parameters) THEN
-        RAISE EXCEPTION 'Не подтверждена передача условий сверки ключей в Oracle';
+        RAISE EXCEPTION 'Не подтверждена передача условий сверки ключей в Oracle'
+            USING CONSTRAINT = 'etl_delete_plan';
     END IF;
 END;
 $$;
@@ -250,35 +305,55 @@ CREATE OR REPLACE FUNCTION etl.validate_delete_check(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_query text;
+    v_issue text;
 BEGIN
     IF p_config.delete_check_mode = 'by_key_period' THEN
-        IF p_config.delete_check_period_mode NOT IN ('rolling', 'calendar_month')
-           OR NOT EXISTS (
-               SELECT FROM etl.projected_attributes(p_config) a
-               JOIN pg_attribute t ON t.attrelid = p_config.target AND t.attnum = a.attnum
-               WHERE a.attname = p_config.delete_check_col
-                 AND t.atttypid IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)
-           ) THEN
-            RAISE EXCEPTION 'Поток %: неверный режим периода или колонка delete_check_col', p_config.id;
+        IF p_config.delete_check_period_mode NOT IN ('rolling', 'calendar_month') THEN
+            v_issue := 'etl_delete_period_mode';
+        ELSIF NOT EXISTS (
+            SELECT FROM etl.projected_attributes(p_config) a
+            JOIN pg_attribute t ON t.attrelid = p_config.target AND t.attnum = a.attnum
+            WHERE a.attname = p_config.delete_check_col
+              AND t.atttypid IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)
+        ) THEN
+            v_issue := 'etl_delete_col';
+        END IF;
+        IF v_issue IS NOT NULL THEN
+            RAISE EXCEPTION 'Поток %: неверный режим периода или колонка delete_check_col', p_config.id
+                USING CONSTRAINT = v_issue;
         END IF;
         BEGIN
             PERFORM etl.retention_bound(p_config.delete_check_period_mode, p_config.delete_check_interval,
                                         statement_timestamp());
         EXCEPTION WHEN raise_exception THEN
+            -- Один SQLSTATE P0001 не подтверждает ошибку параметров периода.
+            GET STACKED DIAGNOSTICS v_issue = CONSTRAINT_NAME;
+            IF v_issue IS NULL OR v_issue NOT IN ('etl_retention_mode', 'etl_retention_interval', 'etl_retention_calendar') THEN
+                RAISE;
+            END IF;
             RAISE EXCEPTION 'Поток %: требуется положительный delete_check_interval для %',
-                p_config.id, p_config.delete_check_period_mode USING ERRCODE = SQLSTATE;
+                p_config.id, p_config.delete_check_period_mode
+                USING ERRCODE = SQLSTATE, CONSTRAINT = CASE WHEN v_issue = 'etl_retention_mode'
+                    THEN 'etl_delete_period_mode' ELSE 'etl_delete_interval' END;
         END;
     ELSIF p_config.delete_check_col IS NOT NULL OR p_config.delete_check_interval IS NOT NULL
           OR p_config.delete_check_period_mode <> 'rolling' THEN
-        RAISE EXCEPTION 'Поток %: период сверки допустим только для by_key_period', p_config.id;
+        RAISE EXCEPTION 'Поток %: период сверки допустим только для by_key_period', p_config.id
+            USING CONSTRAINT = 'etl_delete_period';
     END IF;
     IF p_config.delete_check_mode NOT IN ('by_key_full', 'by_key_period') THEN
         RETURN;
     END IF;
-    IF p_config.profile NOT IN ('State-full', 'State-incremental') OR p_config.write_mode <> 'upsert'
-       OR NOT has_table_privilege(p_config.target, 'DELETE')
-       OR row_security_active(p_config.target) OR row_security_active(p_config.source) THEN
-        RAISE EXCEPTION 'Поток %: сверка требует State-upsert и DELETE без RLS', p_config.id;
+    v_issue := CASE
+        WHEN p_config.profile NOT IN ('State-full', 'State-incremental') OR p_config.write_mode <> 'upsert'
+            THEN 'etl_delete_profile'
+        WHEN NOT has_table_privilege(p_config.target, 'DELETE') THEN 'etl_delete_privilege'
+        WHEN row_security_active(p_config.target) THEN 'etl_target_rls'
+        WHEN row_security_active(p_config.source) THEN 'etl_source_rls'
+    END;
+    IF v_issue IS NOT NULL THEN
+        RAISE EXCEPTION 'Поток %: сверка требует State-upsert и DELETE без RLS', p_config.id
+            USING CONSTRAINT = v_issue;
     END IF;
     -- EXCEPT приводит ключи к общему типу. При переходе от точного числа
     -- к real или float8 разные ключи могут совпасть. В обратном запросе к
@@ -293,7 +368,8 @@ BEGIN
                OR (p_config.direction = 'oracle2pg' AND p_config.load_mode = 'incremental'
                    AND p_config.delete_check_mode = 'by_key_period'))
     ) THEN
-        RAISE EXCEPTION 'Поток %: сверка не допускает потери точности ключа real или double precision', p_config.id;
+        RAISE EXCEPTION 'Поток %: сверка не допускает потери точности ключа real или double precision', p_config.id
+            USING CONSTRAINT = 'etl_delete_precision';
     END IF;
     -- Триггер или каскад может удалить строки вне выбранного периода.
     IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = p_config.target AND NOT tgisinternal
@@ -302,7 +378,8 @@ BEGIN
                   AND ev_type = '4')
        OR EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND confrelid = p_config.target
                   AND confdeltype IN ('c', 'n', 'd')) THEN
-        RAISE EXCEPTION 'Поток %: триггер, правило или каскад DELETE на приёмнике', p_config.id;
+        RAISE EXCEPTION 'Поток %: триггер, правило или каскад DELETE на приёмнике', p_config.id
+            USING CONSTRAINT = 'etl_delete_trigger';
     END IF;
     -- Дельта и проверки ключей должны видеть один снимок Oracle. При
     -- записи в Oracle он также нужен между отбором ключей и DELETE.
@@ -320,7 +397,8 @@ BEGIN
           AND lower(o.option_value COLLATE "C") <> 'serializable'
           AND (f.ftrelid = p_config.target OR lower(o.option_value COLLATE "C") <> 'read_only')
     ) THEN
-        RAISE EXCEPTION 'Поток %: для сверки требуется единый снимок oracle_fdw', p_config.id;
+        RAISE EXCEPTION 'Поток %: для сверки требуется единый снимок oracle_fdw', p_config.id
+            USING CONSTRAINT = 'etl_delete_isolation';
     END IF;
     IF p_config.direction = 'oracle2pg' AND p_config.load_mode = 'incremental'
        AND p_config.delete_check_mode = 'by_key_period' THEN
@@ -346,7 +424,8 @@ DECLARE
     v_usable boolean;
 BEGIN
     IF array_ndims(p_config.load_cols) > 1 THEN
-        RAISE EXCEPTION 'Поток %: ожидается одномерный load_cols', p_config.id;
+        RAISE EXCEPTION 'Поток %: ожидается одномерный load_cols', p_config.id
+            USING CONSTRAINT = 'etl_load_cols';
     END IF;
     IF p_config.profile IN ('History-diff', 'History-generation') THEN
         PERFORM etl.validate_history_target(p_config);
@@ -362,10 +441,12 @@ BEGIN
                 p_config.id, p_config.watermark_col, p_config.source,
                 coalesce((SELECT format_type(atttypid, atttypmod) FROM pg_attribute
                           WHERE attrelid = p_config.source AND attnum > 0 AND NOT attisdropped
-                            AND attname::text = p_config.watermark_col), 'нет колонки');
+                            AND attname::text = p_config.watermark_col), 'нет колонки')
+                USING CONSTRAINT = 'etl_watermark_col';
         END IF;
         IF p_config.safety_lag < interval '0' THEN
-            RAISE EXCEPTION 'Поток %: отрицательный safety_lag (%)', p_config.id, p_config.safety_lag;
+            RAISE EXCEPTION 'Поток %: отрицательный safety_lag (%)', p_config.id, p_config.safety_lag
+                USING CONSTRAINT = 'etl_safety_lag';
         END IF;
     END IF;
     -- Каждое имя встречается в проекции ровно один раз. Номера ключевых
@@ -385,13 +466,13 @@ BEGIN
     END IF;
     IF v_count = 0 OR v_count <> v_requested THEN
         RAISE EXCEPTION 'Поток %: нет общих колонок, повтор или неизвестная колонка в load_cols (%)',
-            p_config.id, p_config.load_cols;
+            p_config.id, p_config.load_cols USING CONSTRAINT = 'etl_load_cols';
     END IF;
     IF p_config.write_mode = 'upsert' THEN
         IF array_ndims(p_config.key_cols) IS DISTINCT FROM 1 OR v_keys IS NULL
            OR cardinality(v_keys) <> cardinality(p_config.key_cols) THEN
             RAISE EXCEPTION 'Поток %: требуется непустой список key_cols из переносимых колонок без NULL и повторов, получено %',
-                p_config.id, p_config.key_cols;
+                p_config.id, p_config.key_cols USING CONSTRAINT = 'etl_key_cols';
         END IF;
 
         IF p_config.direction = 'oracle2pg' THEN
@@ -412,7 +493,7 @@ BEGIN
                AND i.indkey[0:i.indnkeyatts-1] @> v_keys;
             IF v_usable IS NOT TRUE THEN
                 RAISE EXCEPTION 'Поток %: для % требуется PK или UNIQUE по key_cols (%), пригодный для ON CONFLICT',
-                    p_config.id, p_config.target, p_config.key_cols;
+                    p_config.id, p_config.target, p_config.key_cols USING CONSTRAINT = 'etl_key_unique';
             END IF;
         END IF;
     END IF;
@@ -434,7 +515,8 @@ BEGIN
     -- При смешанных знаках месяцев и дней сравнение интервалов по
     -- 30-дневному месяцу может пропустить сдвиг границы вперёд.
     IF v_cutoff > p_last_watermark THEN
-        RAISE EXCEPTION 'Поток %: safety_lag (%) сдвигает границу вперёд', p_config.id, p_config.safety_lag;
+        RAISE EXCEPTION 'Поток %: safety_lag (%) сдвигает границу вперёд', p_config.id, p_config.safety_lag
+            USING CONSTRAINT = 'etl_safety_lag';
     END IF;
     RETURN format(' WHERE %I > TIMESTAMP %L', p_config.watermark_col, v_cutoff);
 END;

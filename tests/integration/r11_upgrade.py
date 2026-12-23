@@ -251,7 +251,7 @@ def _upgrade(before, setup):
             SELECT revision, release_version, length(checksum) FROM etl.schema_migrations ORDER BY revision;
             SELECT count(*) FROM etl.table_config WHERE delete_check_col IS NOT NULL
                 OR delete_check_interval IS NOT NULL OR delete_check_period_mode <> 'rolling';
-        """, database=db) == "0.5.1|3|split|etl_owner|etl_runner\n1|0.5.1|64\n2|0.5.1|64\n3|0.5.1|64\n0"
+        """, database=db) == "0.6.0|3|split|etl_owner|etl_runner\n1|0.6.0|64\n2|0.6.0|64\n3|0.6.0|64\n0"
         for name, count in (("version_relation", 4), ("version_column", 14), ("version_constraint", 8),
                             ("version", 1), ("migration", 3), ("check_column", 3), ("check_routine", 6),
                             ("check_config", len(before[f"{db}.config"]))):

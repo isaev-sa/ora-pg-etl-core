@@ -106,7 +106,7 @@ check_installation() {
         else
             target=split owner=etl_owner runner=etl_runner access=t
         fi
-        expected="$db|0.5.1|3|$target|$owner|$runner|$owner|$owner|$owner|t|$access"
+        expected="$db|0.6.0|3|$target|$owner|$runner|$owner|$owner|$owner|t|$access"
         observed=$(pgquery "SELECT current_database(), release_version, schema_revision, role_mode,
             owner_role, runner_role, n.nspowner::regrole, c.relowner::regrole, p.proowner::regrole,
             has_schema_privilege(runner_role::name,n.oid,'USAGE')

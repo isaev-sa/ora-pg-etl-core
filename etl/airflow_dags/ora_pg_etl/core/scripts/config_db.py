@@ -11,11 +11,30 @@ import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import Json
 
+from .access_policy import PolicyError
 from .config import KEY_CHECKS, TableConfig
+from .diagnostics import Issue, describe, lost_session, sql_issue
 
 
 class DatabaseError(ValueError):
-    """Диагностика, которую можно вывести без реквизитов подключения."""
+    """Отказ группы либо набор причин для выбранных ID. В журнал идут только Issue."""
+
+    def __init__(self, issue: Issue | str, *, failures=None):
+        self.issue = issue if isinstance(issue, Issue) else Issue("objects", "db_error")
+        self.failures = failures or {}
+        super().__init__(describe(self.issue))
+
+
+@contextmanager
+def sql_stage(stage, field=None, *, flow_id=None):
+    """Привязывает отказ PostgreSQL к проверке. Потеря сеанса остаётся общей ошибкой."""
+    try:
+        yield
+    except psycopg2.Error as exc:
+        if lost_session(exc):
+            raise
+        issue = sql_issue(exc, stage, field)
+        raise DatabaseError(issue, failures={flow_id: [issue]} if flow_id else None) from None
 
 
 class Busy(DatabaseError):
@@ -44,7 +63,7 @@ def _open_registration(connect, rule):
     if rule.role_mode == "single":
         return connect(rule.conn_id), None
     if rule.role_mode != "split":
-        raise DatabaseError("Неизвестный режим подключения")
+        raise DatabaseError(Issue("session", "mode"))
     # Не запрашиваем административное подключение при подмене runner.
     with closing(connect(rule.conn_id)) as runner:
         runner.set_session(readonly=True, autocommit=False)
@@ -61,11 +80,12 @@ def transaction(*, connect, rule, readonly=True):
     Требует правило политики и фабрику свежих подключений по ID.
     В split предварительно проверяет отдельный сеанс исполнителя.
     DatabaseError различает занятость, подтверждённый откат и потерю
-    ответа на COMMIT.
+    ответа при завершении транзакции чтения или записи.
     """
     if connect is None or rule is None:
-        raise DatabaseError("Для проекта нужны фабрика подключений и правило доступа")
+        raise DatabaseError(Issue("session", "session"))
     conn = None
+    stage = "session"
     try:
         conn, runner_login = _open_registration(connect, rule)
         conn.set_session(isolation_level="READ COMMITTED", readonly=readonly, autocommit=False)
@@ -77,33 +97,43 @@ def transaction(*, connect, rule, readonly=True):
                 # регистрировать даже при совпадении объектов и подключений.
                 cur.execute("SELECT project_mode FROM etl.oracle_policy")
                 if cur.fetchall() != [(True,)]:
-                    raise DatabaseError("Требуется проектная установка SQL-ядра")
+                    raise DatabaseError(Issue("session", "installation"))
+                stage = "registration"
                 yield cur
         except Exception as exc:
             try:
                 conn.rollback()
-            except Exception:
-                raise Unknown("Нет подтверждения отката. Сверьте конфигурацию.") from None
+            except Exception as failure:
+                state = sql_issue(failure, "transaction").sqlstate
+                reason = "unknown_read_rollback" if readonly else "unknown_rollback"
+                raise Unknown(Issue("transaction", reason, sqlstate=state)) from None
             if not readonly and not isinstance(exc, Busy):
-                reason = str(exc) if isinstance(exc, DatabaseError) else "Проверьте доступ, объекты и БД."
-                raise RolledBack(reason) from None
+                error = _failure(exc, stage)
+                raise RolledBack(error.issue, failures=error.failures) from None
             raise
         try:
             conn.commit()
-        except Exception:
-            raise Unknown("Нет подтверждения COMMIT. До повтора сверьте конфигурацию.") from None
+        except Exception as exc:
+            state = sql_issue(exc, "transaction").sqlstate
+            reason = "unknown_read_end" if readonly else "unknown_commit"
+            raise Unknown(Issue("transaction", reason, sqlstate=state)) from None
     except DatabaseError:
         raise
-    except psycopg2.Error as exc:
-        code = exc.pgcode or "соединение"
-        raise DatabaseError(f"PostgreSQL ({code}). Проверьте подключение, права и состояние БД.") from None
-    except Exception:
-        raise DatabaseError("Проверьте доступ, идентичность БД и логины подключений.") from None
+    except Exception as exc:
+        raise _failure(exc, stage) from None
     finally:
         if conn is not None:
             # Ошибка закрытия уже подтверждённую фиксацию не отменяет.
             with suppress(Exception):
                 conn.close()
+
+
+def _failure(exc, stage):
+    if isinstance(exc, DatabaseError):
+        return exc
+    if stage == "session" or lost_session(exc):
+        return DatabaseError(Issue("session", "session", sqlstate=sql_issue(exc, "session").sqlstate))
+    return DatabaseError(sql_issue(exc, stage))
 
 
 def assume_owner(cur, role_mode, login, runner_login):
@@ -131,15 +161,15 @@ def assume_owner(cur, role_mode, login, runner_login):
     """)
     row = cur.fetchone()
     if not row:
-        raise DatabaseError("Не найден общий владелец схемы etl, etl.load и таблиц ядра")
+        raise DatabaseError(Issue("session", "owner"))
     owner, can_set = row
     if role_mode == "single":
         if owner != login:
-            raise DatabaseError("В single логин должен быть владельцем ядра")
+            raise DatabaseError(Issue("session", "owner"))
     elif role_mode == "split" and can_set is True:
         cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
     else:
-        raise DatabaseError("В split администратору требуется право SET на владельца ядра")
+        raise DatabaseError(Issue("session", "owner"))
 
     cur.execute("""
         SELECT role_mode, owner_role, runner_role, current_user, singleton AND schema_revision >= 3
@@ -147,11 +177,11 @@ def assume_owner(cur, role_mode, login, runner_login):
     """)
     versions = cur.fetchall()
     if len(versions) != 1 or versions[0][4] is not True:
-        raise DatabaseError("Требуется одна запись версии ядра с режимом установки")
+        raise DatabaseError(Issue("session", "mode"))
     mode, saved_owner, runner, current, _ = versions[0]
     if (mode != role_mode or saved_owner != owner or current != owner
             or (owner == runner) != (mode == "single")):
-        raise DatabaseError("Режим или роли etl.core_version расходятся с политикой и владельцем")
+        raise DatabaseError(Issue("session", "mode"))
     _check_runner(cur, login if mode == "single" else runner_login, runner, mode)
 
 
@@ -210,7 +240,7 @@ def _check_runner(cur, login, runner, mode):
         FROM principals i, pg_namespace n WHERE n.nspname = 'etl'
     """, (login, runner, mode))
     if cur.fetchone() != (True,):
-        raise DatabaseError("Проверьте права роли исполнителя и её логина")
+        raise DatabaseError(Issue("session", "runner"))
 
 
 @dataclass
@@ -245,9 +275,9 @@ def differences(project: Project, previous: dict | None) -> dict:
             if previous is None or previous[k] != v}
 
 
-def _require(condition, field, expected, actual):
+def _require(condition, stage, reason, field=None):
     if not condition:
-        raise DatabaseError(f"{field} — ожидается {expected}, получено {actual}")
+        raise DatabaseError(Issue(stage, reason, field or stage))
 
 
 def _lookup(cur, name, field):
@@ -261,30 +291,30 @@ def _lookup(cur, name, field):
         WHERE cardinality(parts) = 2 AND c.relpersistence IS DISTINCT FROM 't'
     """, (name,))
     rel = cur.fetchone()
-    _require(rel, field, name, "неверное имя или временный объект")
+    _require(rel, field, "object_name")
     oid, schema, table, kind, usage = rel
     _require(schema not in ("etl", "information_schema") and not schema.startswith("pg_"),
-             field, "прикладная схема", schema)
+             field, "object_name")
     return oid, sql.Identifier(schema, table), kind, usage
 
 
 def _relation(cur, name, field):
     oid, identifier, kind, usage = _lookup(cur, name, field)
-    _require(oid, field, name, "объект отсутствует")
-    _require(usage, field, f"USAGE на {identifier.strings[0]}", "нет права")
-    _require(kind in ("r", "f", "v"), field, "таблица или представление", f"relkind={kind}")
+    _require(oid, field, "object_missing")
+    _require(usage, field, "schema_usage")
+    _require(kind in ("r", "f", "v"), field, "object_kind")
     # Разбор удерживает AccessShareLock и для foreign table, где LOCK TABLE
     # недоступен. Проверяем OID после возможного ожидания параллельного DDL.
     if field == "source" and kind != "f":
         try:
             cur.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(identifier))
-        except psycopg2.errors.InsufficientPrivilege:
-            raise DatabaseError(f"source — ожидается SELECT для ACCESS SHARE на {name}, нет права") from None
+        except psycopg2.errors.InsufficientPrivilege as exc:
+            raise DatabaseError(Issue("source", "select", "source", exc.pgcode)) from None
     else:
         cur.execute(sql.SQL("PREPARE etl_relation AS SELECT FROM {}").format(identifier))
         cur.execute("DEALLOCATE etl_relation")
     cur.execute("SELECT to_regclass(%s)::oid", (name,))
-    _require(cur.fetchone()[0] == oid, field, f"OID {oid}", "объект изменился")
+    _require(cur.fetchone()[0] == oid, field, "object_changed")
     return oid, identifier
 
 
@@ -300,7 +330,7 @@ def _binding(cur, row, src, dst, grant):
             FROM etl.oracle_routes WHERE oid = %s::oid
         """, (row["target"],))
         routes = cur.fetchall()
-        _require(len(routes) == 1, "target", "маршрут записи oracle_fdw", "нет привязки")
+        _require(len(routes) == 1, "target", "fdw_route")
         bindings = [Binding(dst.strings, *routes[0])]
         view = False
     else:
@@ -329,13 +359,13 @@ def _binding(cur, row, src, dst, grant):
 def group_rule(tables, grants):
     """Возвращает единое правило группы или отклоняет смешение маршрутов."""
     if not tables or not grants or any(grants.get(table.id) is None for table in tables):
-        raise DatabaseError("Требуется правило доступа для каждого потока")
+        raise DatabaseError(Issue("policy", "policy"))
     rule = grants[tables[0].id].rule
     for table in tables:
         grant = grants[table.id]
         if (grant.rule != rule or grant.flow_id != table.id or grant.direction != table.direction
                 or grant.retention != (table.retention_col is not None)):
-            raise DatabaseError("Потоки должны соответствовать одному маршруту политики")
+            raise DatabaseError(Issue("policy", "policy"))
     return rule
 
 
@@ -423,7 +453,7 @@ def _source_columns(cur, oid, identifier):
 def _check_primary_key(cur, src, keys):
     cur.execute("SELECT current_setting('max_index_keys')::int")
     limit, = cur.fetchone()
-    _require(len(keys) <= limit, "key_cols", f"не более {limit} колонок", len(keys))
+    _require(len(keys) <= limit, "key_cols", "key_limit")
     # Разбор ORDER BY требует стандартного порядка B-tree для каждого
     # типа ключа. PREPARE без EXECUTE не планирует чтение удалённых строк.
     names = sql.SQL(", ").join(map(sql.Identifier, keys))
@@ -431,8 +461,7 @@ def _check_primary_key(cur, src, keys):
         cur.execute(sql.SQL("PREPARE etl_ddl_key AS SELECT FROM {} ORDER BY {}").format(src, names))
         cur.execute("DEALLOCATE etl_ddl_key")
     except psycopg2.Error as exc:
-        raise DatabaseError(f"key_cols — ожидаются типы с порядком B-tree, получено {keys} "
-                            f"(SQLSTATE {exc.pgcode})") from None
+        raise DatabaseError(sql_issue(exc, "key_cols", "key_cols")) from None
 
 
 def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict[str, str]]:
@@ -445,12 +474,12 @@ def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict
         raise DatabaseError("Генератор поддерживает только oracle2pg, DDL для pg2oracle недоступен")
     source, src = _relation(cur, table.source, "source")
     cur.execute("SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = %s)", (source,))
-    _require(cur.fetchone()[0], "source", "доверенный источник oracle_fdw", table.source)
+    _require(cur.fetchone()[0], "source", "fdw_route")
     row = asdict(table)
     row["source"] = source
     target, dst, kind, _ = _lookup(cur, table.target, "target")
     _binding(cur, row, src, dst, grant)
-    _require(kind in (None, "r"), "target", "локальная таблица", table.target)
+    _require(kind in (None, "r"), "target", "target_kind")
 
     # Пока цели нет, пересечение источника с самим собой сохраняет порядок
     # источника и использует тот же перечень исключений, что и etl.load.
@@ -464,37 +493,37 @@ def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict
         # В READ COMMITTED между поиском и пересечением цель могли
         # переименовать и заменить. Не печатаем поля чужого OID.
         if _lookup(cur, table.target, "target")[0] != target:
-            raise DatabaseError("target — объект изменился при чтении проекции, повторите генерацию")
-    _require(cols, "load_cols", "непустая проекция", cols)
-    _require(set(table.key_cols or ()).issubset(cols), "key_cols", cols, table.key_cols)
+            raise DatabaseError(Issue("target", "object_changed"))
+    _require(cols, "load_cols", "load_cols")
+    _require(set(table.key_cols or ()).issubset(cols), "key_cols", "key_cols")
 
     attrs = _source_columns(cur, source, src)
     for name in cols:
-        _require(name in attrs, "load_cols", "колонка источника", name)
+        _require(name in attrs, "load_cols", "load_cols")
         # Представление допускает такие псевдонимы, а локальная таблица уже
         # содержит одноимённые системные колонки.
         _require(name not in {"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"},
-                 "load_cols", "несистемное имя колонки", name)
+                 "load_cols", "system_column")
     if table.load_mode == "incremental":
         mark = table.watermark_col
-        _require(mark in attrs and attrs[mark].watermark, "watermark_col", "timestamp в источнике", mark)
+        _require(mark in attrs and attrs[mark].watermark, "watermark_col", "watermark_col")
     for name in _reads(row, cols, attrs):
-        _require(attrs[name].read, f"source.{name}", "SELECT", "нет права")
+        _require(attrs[name].read, "source", "select")
     if table.write_mode == "upsert":
         _check_primary_key(cur, src, table.key_cols)
     if table.delete_check_col is not None:
         name = table.delete_check_col
-        _require(name in cols and attrs[name].retention, "delete_check_col", "дата или время в проекции", name)
+        _require(name in cols and attrs[name].retention, "delete_check", "delete_col", "delete_check_col")
         cur.execute("SELECT etl.retention_bound(%s, %s::interval, statement_timestamp())",
                     (table.delete_check_period_mode, table.delete_check_interval))
     if table.retention_col is not None:
         name = table.retention_col
-        _require(name in cols and attrs[name].retention, "retention_col", "дата или время в проекции", name)
+        _require(name in cols and attrs[name].retention, "retention", "retention_col", "retention_col")
         cur.execute("SELECT etl.retention_bound(%s, %s::interval, statement_timestamp())",
                     (table.retention_mode, table.retention_interval))
     cur.execute("SELECT isfinite(lag) AND lag >= interval '0' FROM (SELECT %s::interval lag) s",
                 (table.safety_lag,))
-    _require(cur.fetchone()[0] is not False, "safety_lag", "конечный неотрицательный интервал", table.safety_lag)
+    _require(cur.fetchone()[0] is not False, "safety_lag", "safety_lag")
     return dst, {name: attrs[name].typ for name in cols}
 
 
@@ -508,14 +537,15 @@ def _permissions(cur, row, cols, source, target):
                row_security_active(%s::oid), row_security_active(%s::oid)
     """, (row["target"], row["target"], row["source"], row["target"]))
     temp, lock, delete, src_rls, dst_rls = cur.fetchone()
-    _require(temp, "TEMP", "право создавать снимки", "нет права")
-    _require(not src_rls and not dst_rls, "RLS", "нет активной политики", (src_rls, dst_rls))
+    _require(temp, "permissions", "temp")
+    _require(not src_rls, "source", "source_rls")
+    _require(not dst_rls, "target", "target_rls")
     if local:
-        _require(lock, "target", "право SHARE ROW EXCLUSIVE", "нет права")
+        _require(lock, "target", "lock_target")
     if mode == "replace" or (not local and mode == "upsert") or row["delete_check_mode"] in KEY_CHECKS:
-        _require(delete, "target", "DELETE", "нет права")
+        _require(delete, "target", "delete_privilege" if row["delete_check_mode"] in KEY_CHECKS else "delete")
     for name in _reads(row, cols, source):
-        _require(source[name].read, f"source.{name}", "SELECT", "нет права")
+        _require(source[name].read, "source", "select")
     writes = set(cols)
     if mode in ("generation", "diff_append"):
         writes.update(("load_id", "loaded_at"))
@@ -525,36 +555,35 @@ def _permissions(cur, row, cols, source, target):
     replacement = not local and mode == "upsert"
     for name, attr in target.items():
         if name not in writes:
-            _require(not attr.required, f"target.{name}", "NULL или автоматическое заполнение",
-                     "NOT NULL без DEFAULT")
-            _require(attr.sequence_access, f"target.{name}", "USAGE или UPDATE последовательности",
-                     "нет права")
+            _require(not attr.required, "target", "required")
+            _require(attr.sequence_access, "target", "sequence")
             if not replacement:
                 continue
-        _require(attr.insert and not attr.generated, f"target.{name}", "доступная для INSERT колонка",
-                 "generated/identity always" if attr.generated else "нет INSERT")
+        _require(attr.insert and not attr.generated, "target",
+                 "generated" if attr.generated else "insert")
         if mode in ("upsert", "replace"):
-            _require(attr.read, f"target.{name}", "SELECT", "нет права")
+            _require(attr.read, "target", "select")
         if local and mode == "upsert" and name not in row["key_cols"]:
-            _require(attr.update, f"target.{name}", "UPDATE", "нет права")
+            _require(attr.update, "target", "update")
 
 
-def _types(cur, row, cols, src, dst, source, target):
+def _types(cur, row, cols, src, dst):
     # Только синтаксический и семантический разбор PostgreSQL. Без EXECUTE
     # не вычисляются DEFAULT, не запускаются триггеры и не читаются данные FDW.
     names = sql.SQL(", ").join(map(sql.Identifier, cols))
     statements = ["INSERT INTO {dst} ({cols}) SELECT {cols} FROM {src}"]
     if row["write_mode"] in ("replace", "upsert"):
         statements.append("SELECT {cols} FROM {src} EXCEPT ALL SELECT {cols} FROM {dst}")
-    for statement in statements:
+    for index, statement in enumerate(statements):
         try:
             cur.execute(sql.SQL("PREPARE etl_type_check AS " + statement).format(
                 src=src, dst=dst, cols=names))
             cur.execute("DEALLOCATE etl_type_check")
         except psycopg2.Error as exc:
-            types = ", ".join(f"{n}: {source[n].typ} → {target[n].typ}" for n in cols)
-            raise DatabaseError(f"load_cols — ожидаются совместимые типы, получено {types} "
-                                f"(SQLSTATE {exc.pgcode})") from None
+            if exc.pgcode not in {"42804", "42846"}:
+                raise
+            reason = "insert_type" if index == 0 else "compare_type"
+            raise DatabaseError(Issue("load_cols", reason, "load_cols", exc.pgcode)) from None
 
 
 def _retention(cur, row):
@@ -567,58 +596,67 @@ def _retention(cur, row):
         FROM jsonb_populate_record(NULL::etl.table_config, %s) c
     """, (Json(row),))
     state, local, _, _ = cur.fetchone()
-    _require(state and local and (row["retention_batch"] or 0) > 0, "retention",
-             "локальный State-upsert и положительный лимит", (state, local, row["retention_batch"]))
+    _require(state and local and (row["retention_batch"] or 0) > 0, "retention", "retention_profile", "retention_batch")
 
 
 def _project(cur, table, ids, grant):
     values = asdict(table)
-    values["source"], src = _relation(cur, table.source, "source")
-    values["target"], dst = _relation(cur, table.target, "target")
-    cur.execute(_RECORD + "jsonb_populate_record(NULL::etl.table_config, %s) c", (Json(values),))
-    row, profile = cur.fetchone()
+    with sql_stage("source", "source"):
+        values["source"], src = _relation(cur, table.source, "source")
+    with sql_stage("target", "target"):
+        values["target"], dst = _relation(cur, table.target, "target")
+    with sql_stage("registration"):
+        cur.execute(_RECORD + "jsonb_populate_record(NULL::etl.table_config, %s) c", (Json(values),))
+        row, profile = cur.fetchone()
     # При сверке по ключам load_columns планирует запрос через oracle_fdw.
     # До планирования проверяем разрешение проекта на фактический маршрут.
-    cur.execute("""
-        SELECT etl.validate_relations(c, %s::text[])
-        FROM jsonb_populate_record(NULL::etl.table_config, %s) c
-    """, (ids, Json(row)))
-    _binding(cur, row, src, dst, grant)
-    cur.execute("""
-        SELECT etl.load_columns(c),
-               ARRAY(SELECT attname FROM etl.projected_attributes(c)
-                     ORDER BY array_position(c.load_cols, attname), attnum),
-               isfinite(c.safety_lag) AND c.safety_lag >= interval '0'
-        FROM jsonb_populate_record(NULL::etl.table_config, %s) c
-    """, (Json(row),))
-    _, columns, lag = cur.fetchone()
-    _require(lag is not False, "safety_lag", "конечный неотрицательный интервал", table.safety_lag)
-    _require(set(table.key_cols or ()).issubset(columns), "key_cols", columns, table.key_cols)
-    source = _attributes(cur, row["source"])
-    target = _attributes(cur, row["target"])
-    _permissions(cur, row, columns, source, target)
-    _types(cur, row, columns, src, dst, source, target)
-    _retention(cur, row)
+    route = "source" if table.direction == "oracle2pg" else "target"
+    with sql_stage("relations", route):
+        cur.execute("""
+            SELECT etl.validate_relations(c, %s::text[])
+            FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+        """, (ids, Json(row)))
+    with sql_stage(route, route):
+        _binding(cur, row, src, dst, grant)
+    with sql_stage("load_cols"):
+        cur.execute("""
+            SELECT etl.load_columns(c),
+                   ARRAY(SELECT attname FROM etl.projected_attributes(c)
+                         ORDER BY array_position(c.load_cols, attname), attnum),
+                   isfinite(c.safety_lag) AND c.safety_lag >= interval '0'
+            FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+        """, (Json(row),))
+        _, columns, lag = cur.fetchone()
+    _require(lag is not False, "safety_lag", "safety_lag")
+    _require(set(table.key_cols or ()).issubset(columns), "key_cols", "key_cols")
+    with sql_stage("permissions"):
+        source = _attributes(cur, row["source"])
+        target = _attributes(cur, row["target"])
+        _permissions(cur, row, columns, source, target)
+    with sql_stage("load_cols", "load_cols"):
+        _types(cur, row, columns, src, dst)
+    with sql_stage("retention"):
+        _retention(cur, row)
     row = {key: row[key] for key in values}
     return Project(row, columns), profile
 
 
 def _group_error(group):
     if sum(row["retention_col"] is not None for row, _ in group) > 1:
-        return "несколько владельцев retention"
+        return Issue("retention", "retention_shared")
     if len(group) > 1 and any(row["delete_check_mode"] in KEY_CHECKS for row, _ in group):
-        return "сверка удалений требует отдельной цели"
+        return Issue("delete_check", "delete_shared", "target")
     if len(group) > 1 and any(row["profile"] == "History-generation" for row, _ in group):
-        return "несовместимые настройки общей цели"
+        return Issue("target", "history_shared")
     rules = {(r["retention_col"], r["retention_interval"], r["retention_mode"])
              for r, _ in group if r["retention_col"] is not None or r["retention_interval"] is not None}
     if rules and (not all(profile for _, profile in group) or len(rules) != 1
                   or any(None in rule for rule in rules)):
-        return "несовместимые настройки общей цели"
+        return Issue("retention", "retention_shared")
     return None
 
 
-def check_objects(cur, tables: list[TableConfig], *, grants) -> tuple[dict[str, Project], dict[str, str]]:
+def check_objects(cur, tables: list[TableConfig], *, grants) -> tuple[dict[str, Project], dict[str, Issue]]:
     """Сверяет выбранные потоки и соседей по OID без записи.
 
     Возвращает проекты и ошибки по id. При любой ошибке набор применять нельзя.
@@ -631,9 +669,19 @@ def check_objects(cur, tables: list[TableConfig], *, grants) -> tuple[dict[str, 
         cur.execute("SAVEPOINT etl_check")
         try:
             project, profile = _project(cur, table, ids, grants[table.id])
-        except (DatabaseError, psycopg2.Error):
+        except (DatabaseError, psycopg2.Error, PolicyError) as exc:
+            if lost_session(exc):
+                raise
             cur.execute("ROLLBACK TO SAVEPOINT etl_check")
-            errors[table.id] = f"{table.id} — проверьте объекты, ключи, типы и права"
+            if isinstance(exc, PolicyError):
+                # Только verify_catalog выполняется внутри этой точки сохранения.
+                route = "source" if table.direction == "oracle2pg" else "target"
+                issue = Issue(route, "catalog_binding", route)
+            elif isinstance(exc, DatabaseError):
+                issue = exc.issue
+            else:
+                issue = sql_issue(exc, "objects")
+            errors[table.id] = issue
         else:
             projects[table.id] = project
             groups[project.row["target"]].append((project.row, profile))
@@ -647,5 +695,5 @@ def check_objects(cur, tables: list[TableConfig], *, grants) -> tuple[dict[str, 
         if reason:
             for row, _ in group:
                 if row["id"] in projects:
-                    errors[row["id"]] = f"{row['id']} — {reason}"
+                    errors[row["id"]] = reason
     return projects, errors
