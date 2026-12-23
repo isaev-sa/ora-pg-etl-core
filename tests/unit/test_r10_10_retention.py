@@ -109,7 +109,7 @@ class RetentionTest(unittest.TestCase):
     def runner(self, env="DEV", db="dwh", route="crm", locked=True):
         login = "airflow_fdw" if (env, route) == ("STAGE", "analytics") else "r10_" + route
         facts = (CLUSTERS[env], db, login, login)
-        self.cursor.fetchone.side_effect = [facts, (True,), (locked,)]
+        self.cursor.fetchone.side_effect = [facts, (True, None), (locked,)]
         if (env, route) == ("STAGE", "analytics"):
             self.cursor.fetchall.return_value = [("single", login, login, True)]
 

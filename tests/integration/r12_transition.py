@@ -187,6 +187,10 @@ def main():
     backup(args.report / "before-upgrade.dump")
     install("split")
     check_core("split")
+    assert pg("""
+        SELECT count(*), count(steps), (SELECT count(*) FROM etl.load_step_history) FROM etl.run_log;
+        SELECT revision, release_version FROM etl.schema_migrations ORDER BY revision;
+    """) == "7|0|0\n1|0.3.0\n2|0.3.0\n3|0.6.0\n4|0.6.0"
     upgraded = save(args.report, "upgraded")
     compare(before, upgraded, change="upgrade")
     install("split")

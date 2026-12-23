@@ -133,6 +133,7 @@ $$;
 -- Возвращаем логические счётчики. Ошибка любой из физических операций
 -- прерывает общую транзакцию до обновления состояния и журнала.
 CREATE OR REPLACE PROCEDURE etl.upsert_oracle(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
 )
@@ -144,7 +145,7 @@ DECLARE
     v_actual bigint;
     v_mismatch boolean;
 BEGIN
-    CALL etl.prepare_upsert(p_config, p_columns, p_run_id, p_state, v_target, v_changes,
+    CALL etl.prepare_upsert(p_steps, p_tag, p_config, p_columns, p_run_id, p_state, v_target, v_changes,
                             v_keys, p_inserted, p_updated, p_candidate);
     IF p_inserted + p_updated = 0 THEN
         RETURN;
@@ -153,6 +154,7 @@ BEGIN
     IF p_updated > 0 THEN
         -- Отбираем строки по бизнес-ключу. Физический DELETE через oracle_fdw
         -- использует опции key на колонках PK и может блокировать больше строк.
+        CALL etl.load_step(p_steps, p_tag, 'delete_target');
         EXECUTE format('DELETE FROM ONLY %s WHERE (%s) IN (
                             SELECT %s FROM (SELECT (d.incoming).* FROM pg_temp.%I d
                                             WHERE NOT d.is_new) old_keys
@@ -163,6 +165,7 @@ BEGIN
                 p_config.id, p_updated, v_actual;
         END IF;
 
+        CALL etl.load_step(p_steps, p_tag, 'insert');
         EXECUTE format('INSERT INTO %s SELECT (d.replacement).* FROM pg_temp.%I d
                         WHERE NOT d.is_new', v_target, v_changes);
         GET DIAGNOSTICS v_actual = ROW_COUNT;
@@ -174,6 +177,9 @@ BEGIN
 
     IF p_inserted > 0 THEN
         -- Только для новых строк пропущенные поля получают DEFAULT или NULL.
+        IF p_updated = 0 THEN
+            CALL etl.load_step(p_steps, p_tag, 'insert');
+        END IF;
         EXECUTE format('INSERT INTO %s (%s) SELECT (d.incoming).* FROM pg_temp.%I d
                         WHERE d.is_new', v_target, p_columns, v_changes);
         GET DIAGNOSTICS v_actual = ROW_COUNT;
@@ -183,6 +189,7 @@ BEGIN
         END IF;
     END IF;
 
+    CALL etl.load_step(p_steps, p_tag, 'verify');
     -- Проверяем исходную проекцию до приведений типов и все сохранённые поля
     -- замен. Для новых строк значения за пределами проекции задаёт приёмник.
     EXECUTE format('
@@ -197,5 +204,18 @@ BEGIN
     IF v_mismatch THEN
         RAISE EXCEPTION 'Поток %: результат upsert не соответствует набору изменений', p_config.id;
     END IF;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE etl.upsert_oracle(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.upsert_oracle(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_inserted, p_updated,
+                            p_candidate);
 END;
 $$;

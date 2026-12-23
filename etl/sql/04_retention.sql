@@ -276,6 +276,10 @@ DECLARE
         'etl.log_load_error(text,timestamptz,text,text,text,text)'
     ]::regprocedure[];
     v_versions oid[] := ARRAY['etl.core_version'::regclass, 'etl.schema_migrations'::regclass];
+    v_monitoring oid[] := ARRAY['etl.load_activity'::regclass, 'etl.active_loads'::regclass,
+                               'etl.load_progress'::regclass, 'etl.load_step_history'::regclass];
+    v_monitoring_routines regprocedure[] := pg_temp.etl_step_procedures() ||
+        ARRAY['etl.load_step_codes()', 'etl.sample_loads()']::regprocedure[];
     v_role record;
     v_proc regprocedure;
     v_type name;
@@ -359,6 +363,21 @@ BEGIN
             USING HINT = 'Проверьте права на таблицы и колонки и ALTER DEFAULT PRIVILEGES.';
     END IF;
 
+    -- ALTER DEFAULT PRIVILEGES может открыть новые объекты даже без GRANT
+    -- в установщике. Сторонние выдачи не снимаем, откатываем установку.
+    IF EXISTS (
+        SELECT FROM (
+            SELECT relacl AS acl FROM pg_class WHERE oid = ANY(v_monitoring)
+            UNION ALL SELECT attacl FROM pg_attribute WHERE attrelid = ANY(v_monitoring)
+            UNION ALL SELECT typacl FROM pg_type WHERE typrelid = ANY(v_monitoring)
+            UNION ALL SELECT proacl FROM pg_proc WHERE oid = ANY(v_monitoring_routines)
+        ) g, aclexplode(g.acl) a
+        WHERE a.grantee <> v_owner
+    ) THEN
+        RAISE EXCEPTION 'Объекты мониторинга загрузки доступны посторонней роли'
+            USING HINT = 'Проверьте права на объекты и колонки и ALTER DEFAULT PRIVILEGES.';
+    END IF;
+
     -- ADMIN OPTION может прийти через INHERIT без SET. Дальше исполнитель
     -- сможет выдать себе новую роль и продолжить переходы через SET ROLE.
     FOR v_role IN
@@ -421,6 +440,7 @@ $privileges$;
 
 CALL pg_temp.etl_apply_privileges(:'etl_runner'::text);
 DROP PROCEDURE pg_temp.etl_apply_privileges(text);
+DROP FUNCTION pg_temp.etl_step_procedures();
 
 SELECT CASE WHEN pg_catalog.current_setting('role') <> :'etl_original_role'
             THEN pg_catalog.set_config('role', :'etl_original_role', true) END AS etl_original_role,

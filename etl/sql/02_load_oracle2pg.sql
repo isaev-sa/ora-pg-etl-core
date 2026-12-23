@@ -522,6 +522,166 @@ BEGIN
 END;
 $$;
 
+-- Номера кодов в метке E2 совпадают с порядком в наблюдателе Airflow.
+CREATE OR REPLACE FUNCTION etl.load_step_codes() RETURNS text[]
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT ARRAY['validate', 'target_lock', 'relation_lock', 'prepare', 'read_source',
+                 'delete_candidates', 'check_keys', 'deduplicate', 'compare', 'delete_missing',
+                 'delete_target', 'insert', 'upsert', 'history', 'verify', 'finish'];
+$$;
+
+-- Граница сразу закрывает предыдущий шаг и открывает следующий. История
+-- остаётся в параметре независимо от видимости application_name. Прежние
+-- внутренние сигнатуры делегируют тем же процедурам без измерений (NULL).
+CREATE OR REPLACE PROCEDURE etl.load_step(
+    INOUT p_steps jsonb, p_tag text, p_code text, p_joint boolean DEFAULT false,
+    p_started timestamptz DEFAULT clock_timestamp()
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_n integer := jsonb_array_length(p_steps) + 1;
+    v_us bigint := (extract(epoch FROM p_started) * 1000000)::bigint;
+    v_item jsonb;
+BEGIN
+    IF p_steps IS NULL THEN
+        RETURN;
+    END IF;
+    IF v_n > 1 THEN
+        p_steps := jsonb_set(p_steps, '{-1,end_us}', to_jsonb(v_us));
+    END IF;
+    v_item := jsonb_build_object('n', v_n, 'code', p_code, 'start_us', v_us);
+    IF p_joint THEN
+        -- Дельта и поиск ключей PostgreSQL читаются в одном операторе.
+        v_item := v_item || jsonb_build_object('joint', 'check_keys');
+    END IF;
+    p_steps := p_steps || v_item;
+    IF p_tag IS NOT NULL THEN
+        PERFORM set_config('application_name',
+            p_tag || v_us::text || ':' || lpad(v_n::text, 2, '0') || ':' ||
+            lpad(array_position(etl.load_step_codes(), p_code)::text, 2, '0'), true);
+    END IF;
+END;
+$$;
+
+-- На пустой таблице два совместимых режима отмечают вход и выход из CALL.
+-- Оба живут до конца транзакции и не мешают параллельным загрузкам.
+CREATE OR REPLACE VIEW etl.active_loads WITH (security_invoker = true) AS
+SELECT l.pid, l.virtualtransaction AS vx
+FROM pg_catalog.pg_locks l
+WHERE l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+  AND l.locktype = 'relation' AND l.granted AND l.relation = 'etl.load_activity'::regclass
+  AND l.pid IS NOT NULL AND l.pid <> pg_backend_pid()
+GROUP BY l.pid, l.virtualtransaction
+HAVING bool_or(l.mode = 'ShareLock') AND NOT bool_or(l.mode = 'RowShareLock');
+
+-- Возвращаем только подтверждённые совпадения. Состояние статистики
+-- и блокировок меняется независимо, поэтому сверяем PID и виртуальную
+-- транзакцию до и после чтения метки. Сама метка не удостоверяет вызов.
+CREATE OR REPLACE FUNCTION etl.sample_loads()
+RETURNS TABLE (
+    pid int, id text, attempt_us bigint, step_us bigint, n int, code text, observed_us bigint,
+    wait_type text, wait_event text, wait_us bigint, blockers integer[]
+)
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_prior jsonb;
+    v_data jsonb;
+    v_database oid := (SELECT oid FROM pg_database WHERE datname = current_database());
+BEGIN
+    -- За один CALL можно успеть освободить общую цель и начать ждать
+    -- определения таблицы. Одних PID и виртуальной транзакции недостаточно.
+    -- Сопоставляем всю строку ожидания, включая waitstart, по обе стороны
+    -- от измерения шага и pg_blocking_pids.
+    SELECT jsonb_object_agg(a.pid, jsonb_build_object('vx', a.vx, 'pending', w))
+    INTO v_prior
+    FROM etl.active_loads a
+    LEFT JOIN pg_locks w ON NOT w.granted AND w.pid = a.pid AND w.virtualtransaction = a.vx;
+    IF v_prior IS NULL THEN
+        RETURN;
+    END IF;
+    -- Повторный SELECT даже в одной транзакции должен видеть свежую статистику.
+    -- В split владельцу могут быть скрыты начало запроса, состояние и событие.
+    PERFORM pg_stat_clear_snapshot();
+    SELECT jsonb_agg(jsonb_build_object(
+        'backend', a.pid, 'tag', a.application_name, 'kind', a.wait_event_type, 'event', a.wait_event,
+        'blocking', CASE WHEN v_prior -> a.pid::text -> 'pending' <> 'null'::jsonb
+                         THEN pg_blocking_pids(a.pid) END,
+        'query_us', (extract(epoch FROM a.query_start) * 1000000)::bigint))
+    INTO v_data
+    FROM pg_stat_activity a CROSS JOIN etl.core_version cv
+    WHERE a.datid = v_database AND v_prior ? a.pid::text
+      AND (a.state = 'active' OR (cv.role_mode = 'split' AND a.state IS NULL AND a.query_start IS NULL))
+      -- В активности указан исходный логин, в том числе после SET ROLE.
+      AND (pg_has_role(a.usesysid, cv.runner_role::name, 'USAGE')
+           OR pg_has_role(a.usesysid, cv.runner_role::name, 'SET')
+           OR pg_has_role(a.usesysid, cv.owner_role::name, 'USAGE')
+           OR pg_has_role(a.usesysid, cv.owner_role::name, 'SET'))
+      AND left(a.application_name, 3) = 'E2:';
+
+    RETURN QUERY
+    WITH decoded AS MATERIALIZED (
+        SELECT a.*, l.vx, regexp_match(a.tag COLLATE "C",
+            '^E2:([0-9a-f]{16}):([0-9]{16}):([0-9]{16}):([0-9]{2}):([0-9]{2})$') AS parts,
+            (extract(epoch FROM clock_timestamp()) * 1000000)::bigint AS measured
+        FROM jsonb_to_recordset(v_data) AS a(
+            backend int, tag text, kind text, event text, query_us bigint, blocking integer[])
+        JOIN etl.active_loads l ON l.pid = a.backend AND l.vx = v_prior -> a.backend::text ->> 'vx'
+    ), steps AS (
+        SELECT d.*, f.flow, f.target_oid, d.parts[2]::bigint AS started, d.parts[3]::bigint AS step,
+               d.parts[4]::int AS num, (etl.load_step_codes())[d.parts[5]::int] AS operation
+        FROM decoded d CROSS JOIN LATERAL (
+            SELECT min(c.id) AS flow, min(c.target::oid) AS target_oid
+            FROM etl.table_config c
+            WHERE left(md5(c.id || ':' || d.backend::text || ':' || d.vx), 16) = d.parts[1]
+            HAVING count(*) = 1
+        ) f
+    ), locks AS MATERIALIZED (
+        SELECT b.* FROM pg_locks b WHERE v_prior ? b.pid::text
+    )
+    SELECT s.backend, s.flow, s.started, s.step, s.num, s.operation, s.measured,
+           CASE WHEN pending.pid IS NOT NULL THEN 'Lock' ELSE s.kind END, s.event,
+           CASE WHEN w.t BETWEEN s.step AND s.measured THEN w.t END, s.blocking
+    FROM steps s
+    LEFT JOIN locks pending ON NOT pending.granted
+        AND pending.pid = s.backend AND pending.virtualtransaction = s.vx
+    CROSS JOIN LATERAL (SELECT (extract(epoch FROM pending.waitstart) * 1000000)::bigint AS t) w
+    WHERE s.num >= 1 AND s.operation IS NOT NULL AND s.started <= s.step AND s.step <= s.measured
+      AND coalesce(to_jsonb(pending), 'null'::jsonb) = v_prior -> s.backend::text -> 'pending'
+      AND (s.kind IS NULL OR (s.kind = 'Lock') = (pending.pid IS NOT NULL))
+      AND (s.query_us = s.started OR (s.query_us IS NULL AND EXISTS (
+          SELECT FROM locks t WHERE t.pid = s.backend AND t.virtualtransaction = s.vx AND t.granted
+            AND t.database = v_database AND t.locktype = 'advisory' AND t.mode = 'ShareLock' AND t.objsubid = 2
+            AND t.classid::bigint = 1000000000 + (s.started >> 31) AND t.objid::bigint = (s.started & 2147483647)
+      )))
+      AND (s.operation = 'validate' OR EXISTS (
+          SELECT FROM locks b WHERE b.pid = s.backend AND b.virtualtransaction = s.vx
+            AND b.database = v_database AND b.locktype = 'advisory' AND b.mode = 'ExclusiveLock'
+            AND b.classid = 4543564 AND b.objsubid = 2 AND b.objid = s.target_oid
+            AND (b.granted OR s.operation = 'target_lock')
+            AND (s.operation <> 'target_lock' OR pending.pid IS NULL OR NOT b.granted)
+      ));
+END;
+$$;
+
+CREATE OR REPLACE VIEW etl.load_progress WITH (security_invoker = true) AS
+SELECT s.pid, s.id, to_timestamp(s.attempt_us / 1000000.0) AS load_started_at,
+       (s.observed_us - s.attempt_us) * interval '1 microsecond' AS load_elapsed,
+       s.n AS step_no, s.code AS step_name, to_timestamp(s.step_us / 1000000.0) AS started_at,
+       (s.observed_us - s.step_us) * interval '1 microsecond' AS duration,
+       s.wait_type AS wait_event_type, s.wait_event, to_timestamp(s.wait_us / 1000000.0) AS wait_started_at,
+       s.blockers AS blocking_pids, to_timestamp(s.observed_us / 1000000.0) AS observed_at
+FROM etl.sample_loads() s;
+
+-- При обратном ходе часов сохраняем обе границы без ложной длительности.
+CREATE OR REPLACE VIEW etl.load_step_history WITH (security_invoker = true) AS
+SELECT l.run_id, l.id, l.status, s.n AS step_no, s.code AS step_name, s.joint,
+       to_timestamp(s.start_us / 1000000.0) AS started_at, to_timestamp(s.end_us / 1000000.0) AS finished_at,
+       CASE WHEN s.end_us >= s.start_us THEN (s.end_us - s.start_us) * interval '1 microsecond' END AS duration,
+       'completed'::text AS step_status
+FROM etl.run_log l CROSS JOIN LATERAL jsonb_to_recordset(l.steps)
+     AS s(n int, code text, joint text, start_us bigint, end_us bigint)
+WHERE l.status = 'ok';
+
 -- Границы относятся к одной попытке, включая ожидание блокировки.
 -- Приводим параметры к типу колонки, сохраняя возможность поиска по индексу.
 CREATE OR REPLACE PROCEDURE etl.stage_delete_candidates(
@@ -581,6 +741,7 @@ $$;
 -- объединяем оба чтения одним оператором, чтобы при READ COMMITTED они
 -- видели один снимок. Для Oracle его удерживает транзакция oracle_fdw.
 CREATE OR REPLACE PROCEDURE etl.stage_checked_delta(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_run_id bigint, p_stage text, p_source text,
     p_projection text, p_predicate text, OUT p_expected bigint
 )
@@ -612,6 +773,7 @@ BEGIN
     ELSE
         EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS %s', p_stage, v_delta);
         GET DIAGNOSTICS p_expected = ROW_COUNT;
+        CALL etl.load_step(p_steps, p_tag, 'check_keys');
         IF p_config.delete_check_mode = 'by_key_full' THEN
             EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s',
                            v_present, v_keys, p_source);
@@ -626,6 +788,19 @@ BEGIN
             END LOOP;
         END IF;
     END IF;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE etl.stage_checked_delta(
+    p_config etl.table_config, p_run_id bigint, p_stage text, p_source text,
+    p_projection text, p_predicate text, OUT p_expected bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.stage_checked_delta(v_steps, NULL, p_config, p_run_id, p_stage, p_source, p_projection,
+                                  p_predicate, p_expected);
 END;
 $$;
 
@@ -673,6 +848,7 @@ $$;
 -- Проекция снимка может быть шире записи приёмника для хэша истории
 -- или технической метки дельты. Сверка не меняет границу и состав дельты.
 CREATE OR REPLACE PROCEDURE etl.stage_source(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_stage text, OUT p_target text, OUT p_expected bigint, OUT p_candidate timestamp
 )
@@ -713,14 +889,18 @@ BEGIN
     -- Для единого чтения дельты и поиска по ключам нужны готовые кандидаты.
     -- При полном чтении можно отложить их выбор до успешного получения снимка.
     IF p_config.load_mode = 'incremental' AND v_checked THEN
+        CALL etl.load_step(p_steps, p_tag, 'delete_candidates');
         CALL etl.stage_delete_candidates(p_config, p_run_id, v_started);
-        CALL etl.stage_checked_delta(p_config, p_run_id, p_stage, v_source, v_projection, v_predicate, p_expected);
+        CALL etl.load_step(p_steps, p_tag, 'read_source', p_config.direction = 'pg2oracle');
+        CALL etl.stage_checked_delta(p_steps, p_tag, p_config, p_run_id, p_stage, v_source, v_projection, v_predicate, p_expected);
     ELSE
         -- При совпадении имени с объектом вызывающей роли CREATE должен завершиться ошибкой.
+        CALL etl.load_step(p_steps, p_tag, 'read_source');
         EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s%s',
                        p_stage, v_projection, v_source, v_predicate);
         GET DIAGNOSTICS p_expected = ROW_COUNT;
         IF v_checked THEN
+            CALL etl.load_step(p_steps, p_tag, 'delete_candidates');
             CALL etl.stage_delete_candidates(p_config, p_run_id, v_started);
         END IF;
     END IF;
@@ -755,8 +935,22 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE etl.stage_source(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_stage text, OUT p_target text, OUT p_expected bigint, OUT p_candidate timestamp
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.stage_source(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_stage, p_target,
+                           p_expected, p_candidate);
+END;
+$$;
+
 -- Полные профили не вычисляют кандидата watermark.
 CREATE OR REPLACE PROCEDURE etl.stage_snapshot(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint,
     OUT p_stage text, OUT p_target text, OUT p_expected bigint
 )
@@ -767,13 +961,26 @@ BEGIN
     IF p_config.load_mode <> 'full' THEN
         RAISE EXCEPTION 'Поток %: требуется полный снимок', p_config.id;
     END IF;
-    CALL etl.stage_source(p_config, p_columns, p_run_id, NULL, p_stage, p_target, p_expected, v_candidate);
+    CALL etl.stage_source(p_steps, p_tag, p_config, p_columns, p_run_id, NULL, p_stage, p_target, p_expected, v_candidate);
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE etl.stage_snapshot(
+    p_config etl.table_config, p_columns text, p_run_id bigint,
+    OUT p_stage text, OUT p_target text, OUT p_expected bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.stage_snapshot(v_steps, NULL, p_config, p_columns, p_run_id, p_stage, p_target, p_expected);
 END;
 $$;
 
 -- Вызывается после begin_load. Номер и время относятся ко всему запуску,
 -- включая пустой снимок. Служебные поля не добавляем в строку для хэша.
 CREATE OR REPLACE PROCEDURE etl.stage_history(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_stage text, OUT p_target text, OUT p_expected bigint,
     OUT p_load_id bigint, OUT p_loaded_at timestamptz
@@ -791,12 +998,27 @@ BEGIN
         -- Звёздочка раскрывается в порядке колонок настроенной таблицы или представления.
         v_projection := '*';
     END IF;
-    CALL etl.stage_snapshot(p_config, v_projection, p_run_id, p_stage, p_target, p_expected);
+    CALL etl.stage_snapshot(p_steps, p_tag, p_config, v_projection, p_run_id, p_stage, p_target, p_expected);
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE etl.stage_history(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_stage text, OUT p_target text, OUT p_expected bigint,
+    OUT p_load_id bigint, OUT p_loaded_at timestamptz
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.stage_history(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_stage, p_target,
+                            p_expected, p_load_id, p_loaded_at);
 END;
 $$;
 
 -- Один путь замены для обоих направлений.
 CREATE OR REPLACE PROCEDURE etl.replace_snapshot(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint,
     OUT p_deleted bigint, OUT p_inserted bigint
 )
@@ -807,16 +1029,19 @@ DECLARE
     v_expected bigint;
     v_mismatch boolean;
 BEGIN
-    CALL etl.stage_snapshot(p_config, p_columns, p_run_id, v_stage, v_target, v_expected);
+    CALL etl.stage_snapshot(p_steps, p_tag, p_config, p_columns, p_run_id, v_stage, v_target, v_expected);
+    CALL etl.load_step(p_steps, p_tag, 'delete_target');
     EXECUTE format('DELETE FROM ONLY %s', v_target);
     GET DIAGNOSTICS p_deleted = ROW_COUNT;
     EXECUTE format('SELECT EXISTS (SELECT FROM ONLY %s)', v_target) INTO v_mismatch;
     IF v_mismatch THEN
         RAISE EXCEPTION 'Поток %: после DELETE в приёмнике остались строки', p_config.id;
     END IF;
+    CALL etl.load_step(p_steps, p_tag, 'insert');
     EXECUTE format('INSERT INTO %s (%s) SELECT %s FROM pg_temp.%I',
                    v_target, p_columns, p_columns, v_stage);
     GET DIAGNOSTICS p_inserted = ROW_COUNT;
+    CALL etl.load_step(p_steps, p_tag, 'verify');
     IF p_inserted <> v_expected THEN
         RAISE EXCEPTION 'Поток %: ожидалось % строк, вставлено %', p_config.id, v_expected, p_inserted;
     END IF;
@@ -836,6 +1061,18 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE etl.replace_snapshot(
+    p_config etl.table_config, p_columns text, p_run_id bigint,
+    OUT p_deleted bigint, OUT p_inserted bigint
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.replace_snapshot(v_steps, NULL, p_config, p_columns, p_run_id, p_deleted, p_inserted);
+END;
+$$;
+
 -- Удаляем только прежние внутренние сигнатуры без состояния потока.
 DROP PROCEDURE IF EXISTS etl.upsert_pg(etl.table_config,text,bigint);
 DROP PROCEDURE IF EXISTS etl.upsert_oracle(etl.table_config,text,bigint);
@@ -844,6 +1081,7 @@ DROP PROCEDURE IF EXISTS etl.prepare_full_upsert(etl.table_config,text,bigint);
 -- Для обоих направлений на вход сравнения поступает по одной строке
 -- на ключ, строго в порядке переносимых колонок, без технической метки.
 CREATE OR REPLACE PROCEDURE etl.prepare_upsert(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_target text, OUT p_changes text, OUT p_keys text,
     OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
@@ -859,8 +1097,9 @@ DECLARE
     v_replacement text;
     v_first_key text := p_config.key_cols[array_lower(p_config.key_cols, 1)];
 BEGIN
-    CALL etl.stage_source(p_config, p_columns, p_run_id, p_state,
+    CALL etl.stage_source(p_steps, p_tag, p_config, p_columns, p_run_id, p_state,
                           v_stage, p_target, v_rows, p_candidate);
+    CALL etl.load_step(p_steps, p_tag, 'deduplicate');
     SELECT string_agg(format('%I', k), ', ' ORDER BY n),
            string_agg(format('%I IS NULL', k), ' OR ' ORDER BY n)
       INTO p_keys, v_nulls FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
@@ -904,9 +1143,11 @@ BEGIN
     -- Удаляем до INSERT, чтобы освободить уникальные значения исчезнувших
     -- строк. Это нужно и при пустом наборе вставок и обновлений.
     IF p_config.delete_check_mode IN ('by_key_full', 'by_key_period') THEN
+        CALL etl.load_step(p_steps, p_tag, 'delete_missing');
         CALL etl.delete_missing(p_config, p_run_id, p_target, v_stage, p_keys, v_nulls);
     END IF;
 
+    CALL etl.load_step(p_steps, p_tag, 'compare');
     -- Состав проекции уже проверен. Берём имена из снимка, чтобы не разбирать
     -- SQL-список с кавычками и запятыми. Пустой массив допустим для одних ключей.
     SELECT string_agg(format('CASE WHEN s.%1$I IS DISTINCT FROM t.%1$I THEN %1$L END',
@@ -951,9 +1192,24 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE etl.prepare_upsert(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_target text, OUT p_changes text, OUT p_keys text,
+    OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.prepare_upsert(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_target, p_changes,
+                             p_keys, p_inserted, p_updated, p_candidate);
+END;
+$$;
+
 -- SET действует на весь оператор, в том числе для триггеров UPDATE OF.
 -- Группируем строки по полям, которые действительно нужно записать.
 CREATE OR REPLACE PROCEDURE etl.upsert_pg(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
 )
@@ -967,11 +1223,12 @@ DECLARE
     v_actual bigint;
     v_mismatch boolean;
 BEGIN
-    CALL etl.prepare_upsert(p_config, p_columns, p_run_id, p_state, v_target, v_changes,
+    CALL etl.prepare_upsert(p_steps, p_tag, p_config, p_columns, p_run_id, p_state, v_target, v_changes,
                             v_keys, p_inserted, p_updated, p_candidate);
     IF p_inserted + p_updated = 0 THEN
         RETURN;
     END IF;
+    CALL etl.load_step(p_steps, p_tag, 'upsert');
     -- При множестве комбинаций SET избегаем полного прохода для каждой группы.
     IF p_updated > 0 THEN
         EXECUTE format('CREATE INDEX ON pg_temp.%I USING hash (changed)', v_changes);
@@ -999,6 +1256,7 @@ BEGIN
         END IF;
     END LOOP;
 
+    CALL etl.load_step(p_steps, p_tag, 'verify');
     -- Сверяем значения после триггеров. Дополнительные строки цели допустимы.
     EXECUTE format('SELECT EXISTS (
                         SELECT (d.incoming).* FROM pg_temp.%I d
@@ -1007,6 +1265,19 @@ BEGIN
     IF v_mismatch THEN
         RAISE EXCEPTION 'Поток %: результат upsert не соответствует набору изменений', p_config.id;
     END IF;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE etl.upsert_pg(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_inserted bigint, OUT p_updated bigint, OUT p_candidate timestamp
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.upsert_pg(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_inserted, p_updated,
+                        p_candidate);
 END;
 $$;
 
@@ -1054,6 +1325,7 @@ END;
 $$;
 
 CREATE OR REPLACE PROCEDURE etl.append_history_diff(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_result etl.load_result
 )
@@ -1068,24 +1340,30 @@ DECLARE
     v_expected bigint;
     v_inserted bigint := 0;
 BEGIN
-    CALL etl.stage_history(p_config, p_columns, p_run_id, p_state,
+    CALL etl.stage_history(p_steps, p_tag, p_config, p_columns, p_run_id, p_state,
                            v_stage, v_target, v_rows, v_load_id, v_loaded_at);
     IF v_rows > 0 THEN
+        CALL etl.load_step(p_steps, p_tag, 'history');
         CALL etl.stage_history_hashes(v_stage, p_columns, v_hashes,
                                       p_config.id, p_state.last_load_id, v_load_id);
         EXECUTE format('SELECT count(load_id) FROM pg_temp.%I', v_hashes) INTO v_expected;
         IF v_expected > 0 THEN
+            CALL etl.load_step(p_steps, p_tag, 'insert');
             EXECUTE format('INSERT INTO %s (%s, load_id, loaded_at, row_hash)
                             SELECT %s, load_id, $1, row_hash FROM pg_temp.%I WHERE load_id IS NOT NULL',
                            v_target, p_columns, p_columns, v_hashes) USING v_loaded_at;
             GET DIAGNOSTICS v_inserted = ROW_COUNT;
             -- Подавленная триггером вставка не должна попасть в состояние снимка.
+            CALL etl.load_step(p_steps, p_tag, 'verify');
             IF v_inserted <> v_expected THEN
                 RAISE EXCEPTION 'Поток %: ожидалось % версий, вставлено %',
                     p_config.id, v_expected, v_inserted;
             END IF;
         END IF;
 
+        IF v_expected > 0 THEN
+            CALL etl.load_step(p_steps, p_tag, 'history');
+        END IF;
         -- Возврат строки сохраняет первое появление. Для исчезнувших строк
         -- остаётся прежний номер, даже если текущий снимок пуст.
         EXECUTE format('
@@ -1098,9 +1376,22 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE etl.append_history_diff(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_result etl.load_result
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.append_history_diff(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_result);
+END;
+$$;
+
 -- Каждое вхождение строки относится к поколению, в том числе при повторе
 -- снимка. Пустое поколение сохраняет свой номер только в состоянии потока.
 CREATE OR REPLACE PROCEDURE etl.append_history_generation(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_result etl.load_result
 )
@@ -1113,13 +1404,15 @@ DECLARE
     v_loaded_at timestamptz;
     v_inserted bigint := 0;
 BEGIN
-    CALL etl.stage_history(p_config, p_columns, p_run_id, p_state,
+    CALL etl.stage_history(p_steps, p_tag, p_config, p_columns, p_run_id, p_state,
                            v_stage, v_target, v_expected, v_load_id, v_loaded_at);
     IF v_expected > 0 THEN
+        CALL etl.load_step(p_steps, p_tag, 'insert');
         EXECUTE format('INSERT INTO %s (%s, load_id, loaded_at)
                         SELECT %s, $1, $2 FROM pg_temp.%I',
                        v_target, p_columns, p_columns, v_stage) USING v_load_id, v_loaded_at;
         GET DIAGNOSTICS v_inserted = ROW_COUNT;
+        CALL etl.load_step(p_steps, p_tag, 'verify');
         IF v_inserted <> v_expected THEN
             RAISE EXCEPTION 'Поток %: в поколении % ожидалось % строк, вставлено %',
                 p_config.id, v_load_id, v_expected, v_inserted;
@@ -1129,9 +1422,22 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE etl.append_history_generation(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_result etl.load_result
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.append_history_generation(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_result);
+END;
+$$;
+
 -- События из перекрытия доставляются повторно. Приёмник может не иметь
 -- ключа и прав на чтение, поэтому записываем всю дельту без сопоставления.
 CREATE OR REPLACE PROCEDURE etl.append_events(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
     OUT p_result etl.load_result
 )
@@ -1143,12 +1449,14 @@ DECLARE
     v_candidate timestamp;
     v_inserted bigint := 0;
 BEGIN
-    CALL etl.stage_source(p_config, p_columns, p_run_id, p_state,
+    CALL etl.stage_source(p_steps, p_tag, p_config, p_columns, p_run_id, p_state,
                           v_stage, v_target, v_expected, v_candidate);
     IF v_expected > 0 THEN
+        CALL etl.load_step(p_steps, p_tag, 'insert');
         EXECUTE format('INSERT INTO %s (%s) SELECT %s FROM pg_temp.%I',
                        v_target, p_columns, p_columns, v_stage);
         GET DIAGNOSTICS v_inserted = ROW_COUNT;
+        CALL etl.load_step(p_steps, p_tag, 'verify');
         IF v_inserted <> v_expected THEN
             RAISE EXCEPTION 'Поток %: ожидалось % событий, вставлено %',
                 p_config.id, v_expected, v_inserted;
@@ -1158,8 +1466,21 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE etl.append_events(
+    p_config etl.table_config, p_columns text, p_run_id bigint, p_state etl.table_state,
+    OUT p_result etl.load_result
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.append_events(v_steps, NULL, p_config, p_columns, p_run_id, p_state, p_result);
+END;
+$$;
+
 -- Все ветки получают колонки и состояние только после ожидания общей цели.
 CREATE OR REPLACE PROCEDURE etl.begin_load(
+    INOUT p_steps jsonb, p_tag text,
     p_config etl.table_config, p_started timestamptz,
     OUT p_columns text, OUT p_state etl.table_state, OUT p_run_id bigint
 )
@@ -1171,7 +1492,9 @@ BEGIN
     PERFORM etl.load_columns(p_config);
 
     -- Первый ключ резервирует пространство ETL, второй содержит OID общей таблицы.
+    CALL etl.load_step(p_steps, p_tag, 'target_lock');
     PERFORM pg_advisory_xact_lock(4543564, p_config.target::oid::int);
+    CALL etl.load_step(p_steps, p_tag, 'relation_lock');
     -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
     -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
     -- отказ расширения при незавершённой записи в Oracle.
@@ -1192,6 +1515,7 @@ BEGIN
     PERFORM etl.lock_relation(p_config.source, false);
     PERFORM etl.validate_relations(p_config);
     p_columns := etl.load_columns(p_config);
+    CALL etl.load_step(p_steps, p_tag, 'prepare');
     SELECT * INTO p_state FROM etl.table_state WHERE id = p_config.id;
     INSERT INTO etl.run_log (id, profile, direction, started_at, status)
     VALUES (p_config.id, p_config.profile, p_config.direction, p_started, 'running')
@@ -1199,9 +1523,25 @@ BEGIN
 END;
 $$;
 
--- Счётчики задаёт ветка загрузки. Отсутствие результата не равнозначно нулю.
-CREATE OR REPLACE PROCEDURE etl.finish_load(p_id text, p_run_id bigint, p_result etl.load_result)
+CREATE OR REPLACE PROCEDURE etl.begin_load(
+    p_config etl.table_config, p_started timestamptz,
+    OUT p_columns text, OUT p_state etl.table_state, OUT p_run_id bigint
+)
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.begin_load(v_steps, NULL, p_config, p_started, p_columns, p_state, p_run_id);
+END;
+$$;
+
+-- Счётчики задаёт ветка загрузки. Отсутствие результата не равнозначно нулю.
+CREATE OR REPLACE PROCEDURE etl.finish_load(
+    INOUT p_steps jsonb, p_tag text, p_id text, p_run_id bigint, p_result etl.load_result
+)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_finished timestamptz;
 BEGIN
     IF num_nulls(p_result.inserted, p_result.updated, p_result.deleted, p_result.new_versions) > 0 THEN
         RAISE EXCEPTION 'Запуск %: не заданы все счётчики загрузки', p_run_id;
@@ -1217,14 +1557,26 @@ BEGIN
          WHERE id = p_id AND (last_watermark IS NULL OR last_watermark < p_result.watermark_candidate);
     END IF;
 
+    v_finished := clock_timestamp();
     UPDATE etl.run_log
-       SET status = 'ok', finished_at = clock_timestamp(),
+       SET status = 'ok', finished_at = v_finished,
+           steps = jsonb_set(p_steps, '{-1,end_us}',
+                             to_jsonb((extract(epoch FROM v_finished) * 1000000)::bigint)),
            inserted = p_result.inserted, updated = p_result.updated,
            deleted = p_result.deleted, new_versions = p_result.new_versions
      WHERE run_id = p_run_id AND id = p_id AND status = 'running';
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Поток %: нет активного запуска %', p_id, p_run_id;
     END IF;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE etl.finish_load(p_id text, p_run_id bigint, p_result etl.load_result)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_steps jsonb;
+BEGIN
+    CALL etl.finish_load(v_steps, NULL, p_id, p_run_id, p_result);
 END;
 $$;
 
@@ -1244,7 +1596,35 @@ DECLARE
     v_run_id bigint;
     v_result etl.load_result;
     v_remaining boolean;
+    v_steps jsonb := '[]';
+    v_saved text := current_setting('application_name');
+    v_attempt bigint := (extract(epoch FROM statement_timestamp()) * 1000000)::bigint;
+    v_tag text;
+    v_visible boolean := false;
 BEGIN
+    -- Только диагностический сигнал. В split владелец не видит query_start
+    -- исполнителя. Для проверки начала запроса резервируем один разделяемый
+    -- ключ без ожидания. Два int отличают его от ключей bigint. Старшая
+    -- часть вне пространства 4543564 общей цели. Истории в блокировках нет.
+    BEGIN
+        SELECT 'E2:' || left(md5(p_id || ':' || l.pid::text || ':' || l.virtualtransaction), 16)
+               || ':' || v_attempt::text || ':'
+        INTO v_tag
+        FROM pg_locks l
+        WHERE l.pid = pg_backend_pid() AND l.locktype = 'virtualxid' AND l.granted
+          AND l.mode = 'ExclusiveLock' AND l.virtualxid = l.virtualtransaction;
+        IF v_tag IS NOT NULL AND (
+            (SELECT role_mode = 'single' FROM etl.core_version WHERE singleton)
+            OR pg_try_advisory_xact_lock_shared(
+                (1000000000 + (v_attempt >> 31))::int, (v_attempt & 2147483647)::int)
+        ) THEN
+            LOCK TABLE ONLY etl.load_activity IN SHARE MODE NOWAIT;
+            v_visible := true;
+        END IF;
+    EXCEPTION WHEN lock_not_available OR insufficient_privilege OR undefined_table THEN
+        NULL;
+    END;
+    CALL etl.load_step(v_steps, v_tag, 'validate', false, v_started);
     -- Только в READ COMMITTED оператор после ожидания получит свежий снимок.
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'Поток %: требуется READ COMMITTED', p_id;
@@ -1275,8 +1655,8 @@ BEGIN
         WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
              AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
                  = ('State-replace', 'full', 'replace', 'none') THEN
-            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
-            CALL etl.replace_snapshot(v_config, v_columns, v_run_id, v_result.deleted, v_result.inserted);
+            CALL etl.begin_load(v_steps, v_tag, v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.replace_snapshot(v_steps, v_tag, v_config, v_columns, v_run_id, v_result.deleted, v_result.inserted);
             v_result.updated := 0;
             v_result.new_versions := 0;
         WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
@@ -1287,7 +1667,7 @@ BEGIN
                      ('State-incremental', 'incremental', 'upsert', 'by_key_full'),
                      ('State-full', 'full', 'upsert', 'by_key_period'),
                      ('State-incremental', 'incremental', 'upsert', 'by_key_period')) THEN
-            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.begin_load(v_steps, v_tag, v_config, v_started, v_columns, v_state, v_run_id);
             IF v_config.delete_check_mode <> 'none' THEN
                 -- Исключаем смену режима и появление соседа после ожидания
                 -- общей цели, включая прямые записи в конфигурацию.
@@ -1299,14 +1679,17 @@ BEGIN
                 PERFORM etl.validate_relations(v_config);
             END IF;
             IF v_config.direction = 'oracle2pg' THEN
-                CALL etl.upsert_pg(v_config, v_columns, v_run_id, v_state,
+                CALL etl.upsert_pg(v_steps, v_tag, v_config, v_columns, v_run_id, v_state,
                                    v_result.inserted, v_result.updated, v_result.watermark_candidate);
             ELSE
-                CALL etl.upsert_oracle(v_config, v_columns, v_run_id, v_state,
+                CALL etl.upsert_oracle(v_steps, v_tag, v_config, v_columns, v_run_id, v_state,
                                        v_result.inserted, v_result.updated, v_result.watermark_candidate);
             END IF;
             v_result.deleted := 0;
             IF v_config.delete_check_mode <> 'none' THEN
+                IF v_result.inserted + v_result.updated = 0 THEN
+                    CALL etl.load_step(v_steps, v_tag, 'verify');
+                END IF;
                 -- Число уже сверено с ROW_COUNT операции DELETE. Убеждаемся,
                 -- что триггеры последующей записи не вернули прежние ключи.
                 EXECUTE format('SELECT count(*) FROM pg_temp.%I', format('etl_missing_%s', v_run_id))
@@ -1325,24 +1708,31 @@ BEGIN
         WHEN v_config.direction IN ('oracle2pg', 'pg2oracle')
              AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
                  = ('Event-append', 'incremental', 'append_only', 'none') THEN
-            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
-            CALL etl.append_events(v_config, v_columns, v_run_id, v_state, v_result);
+            CALL etl.begin_load(v_steps, v_tag, v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.append_events(v_steps, v_tag, v_config, v_columns, v_run_id, v_state, v_result);
         WHEN v_config.direction = 'oracle2pg'
              AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
                  = ('History-diff', 'full', 'diff_append', 'by_hash') THEN
-            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
-            CALL etl.append_history_diff(v_config, v_columns, v_run_id, v_state, v_result);
+            CALL etl.begin_load(v_steps, v_tag, v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.append_history_diff(v_steps, v_tag, v_config, v_columns, v_run_id, v_state, v_result);
         WHEN v_config.direction = 'oracle2pg'
              AND (v_config.profile, v_config.load_mode, v_config.write_mode, v_config.delete_check_mode)
                  = ('History-generation', 'full', 'generation', 'generation') THEN
-            CALL etl.begin_load(v_config, v_started, v_columns, v_state, v_run_id);
-            CALL etl.append_history_generation(v_config, v_columns, v_run_id, v_state, v_result);
+            CALL etl.begin_load(v_steps, v_tag, v_config, v_started, v_columns, v_state, v_run_id);
+            CALL etl.append_history_generation(v_steps, v_tag, v_config, v_columns, v_run_id, v_state, v_result);
         ELSE
             RAISE EXCEPTION 'Поток %: неподдерживаемые параметры %, %, %, %, %',
                 p_id, v_config.direction, v_config.profile, v_config.load_mode,
                 v_config.write_mode, v_config.delete_check_mode;
     END CASE;
-    CALL etl.finish_load(p_id, v_run_id, v_result);
+    CALL etl.load_step(v_steps, v_tag, 'finish');
+    CALL etl.finish_load(v_steps, v_tag, p_id, v_run_id, v_result);
+    -- После возврата из CALL клиент может долго не фиксировать транзакцию.
+    -- При ошибке обе блокировки и локальную метку снимет откат.
+    IF v_visible THEN
+        LOCK TABLE ONLY etl.load_activity IN ROW SHARE MODE NOWAIT;
+    END IF;
+    PERFORM set_config('application_name', v_saved, true);
 END;
 $$;
 

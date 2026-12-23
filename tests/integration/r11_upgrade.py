@@ -127,6 +127,8 @@ def _seed():
 # функций и view не сравниваем. Параметры mappings остаются внутри PostgreSQL.
 VERSION_OBJECTS = """SELECT oid FROM pg_class WHERE relnamespace='etl'::regnamespace
     AND relname IN ('core_version', 'core_version_pkey', 'schema_migrations', 'schema_migrations_pkey')"""
+MONITORING_OBJECTS = """SELECT oid FROM pg_class WHERE relnamespace='etl'::regnamespace
+    AND relname IN ('load_activity', 'load_activity_pkey', 'active_loads', 'load_progress', 'load_step_history')"""
 CATALOG = f"""
     SELECT 'cluster', system_identifier FROM pg_control_system();
     SELECT 'db', oid, datname, datdba, datacl, shobj_description(oid, 'pg_database')
@@ -134,11 +136,14 @@ CATALOG = f"""
     SELECT 'membership', roleid, member, grantor, admin_option, inherit_option, set_option FROM pg_auth_members;
     SELECT 'schema', oid, nspname, nspowner, nspacl FROM pg_namespace
     WHERE nspname !~ '^pg_' AND nspname <> 'information_schema';
-    SELECT CASE WHEN oid IN ({VERSION_OBJECTS}) THEN 'version_relation' ELSE 'relation' END,
+    SELECT CASE WHEN oid IN ({VERSION_OBJECTS}) THEN 'version_relation'
+                WHEN oid IN ({MONITORING_OBJECTS}) THEN 'monitoring_relation' ELSE 'relation' END,
            oid, relname, relnamespace, relkind, relowner, relacl
     FROM pg_class WHERE relnamespace IN (SELECT oid FROM pg_namespace
         WHERE nspname !~ '^pg_' AND nspname <> 'information_schema');
     SELECT CASE WHEN attrelid IN ({VERSION_OBJECTS}) THEN 'version_column'
+                WHEN attrelid IN ({MONITORING_OBJECTS}) THEN 'monitoring_column'
+                WHEN attrelid='etl.run_log'::regclass AND attname='steps' THEN 'steps_column'
                 WHEN attrelid='etl.table_config'::regclass AND attname LIKE 'delete_check_%'
                      AND attname<>'delete_check_mode' THEN 'check_column' ELSE 'column' END,
            attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity,
@@ -148,10 +153,13 @@ CATALOG = f"""
         SELECT oid FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'));
     SELECT CASE WHEN conrelid='etl.oracle_policy'::regclass AND conname='distinct_fdw_servers'
                 THEN 'distinct_fdw_servers' WHEN conrelid IN ({VERSION_OBJECTS}) THEN 'version_constraint'
+                WHEN conrelid IN ({MONITORING_OBJECTS}) THEN 'monitoring_constraint'
                 ELSE 'constraint' END,
            oid, conrelid, conname, pg_get_constraintdef(oid)
     FROM pg_constraint WHERE connamespace='etl'::regnamespace;
-    SELECT CASE WHEN proname IN ('validate_delete_check', 'stage_delete_candidates', 'oracle_key_batches',
+    SELECT CASE WHEN proname IN ('sample_loads', 'load_step_codes', 'load_step')
+                     OR (prokind='p' AND proargtypes[0]='jsonb'::regtype) THEN 'monitoring_routine'
+                WHEN proname IN ('validate_delete_check', 'stage_delete_candidates', 'oracle_key_batches',
                                  'check_oracle_key_plan',
                                  'stage_checked_delta', 'delete_missing') THEN 'check_routine' ELSE 'routine' END,
            oid, proname, prokind, proowner, proacl, prosecdef, proconfig,
@@ -168,7 +176,7 @@ CATALOG = f"""
     FROM etl.table_config c;
     SELECT 'state', xmin, * FROM etl.table_state;
     SELECT 'rows', xmin, * FROM etl.row_state;
-    SELECT 'log', xmin, * FROM etl.run_log;
+    SELECT 'log', xmin, to_jsonb(l) - 'steps' FROM etl.run_log l;
 """
 PROJECT_DATA = {
     "dwh": ("crm.clients", "crm.results", "billing.clients", "billing.balances", "billing.history",
@@ -185,6 +193,7 @@ def _snapshot(stage, *, versioned=True):
             sql += """
                 SELECT 'version', xmin, * FROM etl.core_version;
                 SELECT 'migration', xmin, * FROM etl.schema_migrations;
+                SELECT 'steps', run_id, steps FROM etl.run_log WHERE steps IS NOT NULL;
                 SELECT 'check_config', id, delete_check_col, delete_check_interval, delete_check_period_mode
                 FROM etl.table_config;
             """
@@ -251,9 +260,14 @@ def _upgrade(before, setup):
             SELECT revision, release_version, length(checksum) FROM etl.schema_migrations ORDER BY revision;
             SELECT count(*) FROM etl.table_config WHERE delete_check_col IS NOT NULL
                 OR delete_check_interval IS NOT NULL OR delete_check_period_mode <> 'rolling';
-        """, database=db) == "0.6.0|3|split|etl_owner|etl_runner\n1|0.6.0|64\n2|0.6.0|64\n3|0.6.0|64\n0"
+            SELECT count(steps), (SELECT count(*) FROM etl.load_step_history),
+                   (SELECT count(*) FROM etl.load_activity) FROM etl.run_log;
+        """, database=db) == ("0.6.0|4|split|etl_owner|etl_runner\n1|0.6.0|64\n2|0.6.0|64\n"
+                              "3|0.6.0|64\n4|0.6.0|64\n0\n0|0|0")
         for name, count in (("version_relation", 4), ("version_column", 14), ("version_constraint", 8),
-                            ("version", 1), ("migration", 3), ("check_column", 3), ("check_routine", 6),
+                            ("version", 1), ("migration", 4), ("check_column", 3), ("check_routine", 6),
+                            ("monitoring_relation", 5), ("monitoring_column", 27), ("steps_column", 1),
+                            ("monitoring_constraint", 1), ("monitoring_routine", 16),
                             ("check_config", len(before[f"{db}.config"]))):
             key = f"{db}.{name}"
             assert key not in before and len(upgraded[key]) == count, key
@@ -285,16 +299,16 @@ def _upgrade(before, setup):
         SET ROLE r10_crm;
         CALL etl.load('crm__export_results');
         RESET ROLE;
-        SELECT run_id, status, updated FROM etl.run_log WHERE run_id>6;
+        SELECT run_id, status, updated, jsonb_array_length(steps)>0 FROM etl.run_log WHERE run_id>6;
     """)
-    assert result == "7|ok|1", result
+    assert result == "7|ok|1|t", result
     assert _oracle("select label from r10_crm.results where id=31;") == "maple"
     assert pg("""
         SET ROLE r10_analytics;
         CALL etl.load('billing__payments');
         RESET ROLE;
-        SELECT run_id, status, inserted, updated FROM etl.run_log WHERE run_id>1;
-    """, database="analytics") == "2|ok|0|0"
+        SELECT run_id, status, inserted, updated, jsonb_array_length(steps)>0 FROM etl.run_log WHERE run_id>1;
+    """, database="analytics") == "2|ok|0|0|t"
     print("After upgrade: dwh 7 ok updated 1, analytics 2 ok unchanged")
 
 

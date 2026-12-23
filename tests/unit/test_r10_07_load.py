@@ -29,7 +29,7 @@ class Stopped(Exception):
 
 def connection(facts=FACTS, *, allowed=True):
     conn = Mock()
-    conn.cursor.return_value.fetchone.side_effect = [facts, (allowed,)]
+    conn.cursor.return_value.fetchone.side_effect = [facts, (allowed, None)]
     if facts == SINGLE:
         conn.cursor.return_value.fetchall.return_value = [("single", SINGLE[2], SINGLE[2], True)]
     return conn
