@@ -46,6 +46,16 @@ class Causes(unittest.TestCase):
     def test_same_state_has_distinct_stage_parameter_and_action(self):
         for origin, tag, stage, field, action in (
             ("relations", "view_schema", "source", "source", "filter_schemas"),
+            ("relations", "view_project", "source", "source", "имя схемы"),
+            ("relations", "view_owner", "source", "source", "владельца"),
+            ("relations", "view_dependency", "source", "source", "прямые зависимости"),
+            ("relations", "view_access", "source", "source", "security_invoker"),
+            ("relations", "view_select", "source", "source", "SELECT"),
+            ("relations", "view_unpopulated", "source", "source", "REFRESH"),
+            ("relations", "view_expression", "source", "source", "ONLY"),
+            ("relations", "source_rls", "source", "source", "ENABLE и FORCE на базовых таблицах"),
+            ("load_cols", "source_rls", "source", "source", "RLS источника"),
+            ("relations", "object_changed", "source", "source", "DDL"),
             ("relations", "oracle_key", "target", "target", "key"),
             ("load_cols", "key_unique", "key_cols", "key_cols", "PK или UNIQUE"),
             ("load_cols", "delete_privilege", "target", "target", "DELETE"),

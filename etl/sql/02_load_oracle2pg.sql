@@ -880,6 +880,12 @@ BEGIN
         SELECT FROM etl.oracle_sources WHERE oid = p_config.source
     ) THEN
         RAISE EXCEPTION 'Поток %: изменился источник oracle_fdw', p_config.id;
+    ELSIF p_config.direction = 'pg2oracle' AND EXISTS (
+        SELECT FROM pg_class WHERE oid = p_config.source AND relkind IN ('v','m')
+    ) THEN
+        -- Блокировки отношений не исключают изменения прав на схему
+        -- и членства в ролях во время ожидания записи running.
+        PERFORM etl.validate_local_view(p_config.id, p_config.source);
     END IF;
     -- Окно отсчитываем от начала попытки, даже если ожидание блокировки
     -- или чтение большого снимка перешло на следующий день.
@@ -1512,7 +1518,13 @@ BEGIN
     END IF;
     EXECUTE format('SELECT %I.oracle_close_connections()', v_fdw_schema);
     PERFORM etl.lock_relation(p_config.target, true);
-    PERFORM etl.lock_relation(p_config.source, false);
+    IF p_config.direction = 'pg2oracle' AND EXISTS (
+        SELECT FROM pg_class WHERE oid = p_config.source AND relkind IN ('v','m')
+    ) THEN
+        PERFORM etl.lock_local_view(p_config.source);
+    ELSE
+        PERFORM etl.lock_relation(p_config.source, false);
+    END IF;
     PERFORM etl.validate_relations(p_config);
     p_columns := etl.load_columns(p_config);
     CALL etl.load_step(p_steps, p_tag, 'prepare');

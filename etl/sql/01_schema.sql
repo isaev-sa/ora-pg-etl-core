@@ -268,8 +268,24 @@ BEGIN
            AND (v_rel.relforcerowsecurity OR NOT v_rel.relowner = ANY(v_roles)) THEN
             RAISE EXCEPTION 'Поток %: к % для владельца % применяется RLS', v_rel.id, v_rel.rel, current_user;
         END IF;
-        IF v_rel.relkind = 'v' AND NOT 'SELECT' = ANY(v_rights) THEN
+        IF v_rel.relkind IN ('v','m') AND NOT 'SELECT' = ANY(v_rights) THEN
             RAISE EXCEPTION 'Поток %: владельцу % нужен SELECT на представление %', v_rel.id, current_user, v_rel.rel;
+        END IF;
+        -- Под security_invoker чтение идёт с правами будущего владельца
+        -- ядра. Временное наследование прежней роли после перехода исчезнет.
+        IF v_rel.is_source AND v_rel.direction = 'pg2oracle' AND v_rel.relkind = 'v'
+           AND (SELECT option_value::boolean FROM pg_class c, pg_options_to_table(c.reloptions)
+                WHERE c.oid = v_rel.rel AND option_name = 'security_invoker')
+           AND EXISTS (
+               SELECT FROM pg_rewrite r JOIN pg_depend d
+                   ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass
+               JOIN pg_class t ON t.oid = d.refobjid AND t.oid <> r.ev_class
+               WHERE r.ev_class = v_rel.rel AND r.rulename = '_RETURN' AND NOT EXISTS (
+                   SELECT FROM aclexplode(coalesce(t.relacl, acldefault('r', t.relowner)))
+                   WHERE grantee = ANY(v_roles) AND privilege_type = 'SELECT'
+               )
+           ) THEN
+            RAISE EXCEPTION 'Поток %: владельцу % нужен SELECT на базы security_invoker', v_rel.id, current_user;
         END IF;
         IF v_rel.is_source THEN
             -- Для LOCK TABLE в ACCESS SHARE одних выдач на колонки недостаточно.
@@ -390,6 +406,7 @@ DECLARE
         'etl.confirm_oracle_target(text,oid,text,text,text)',
         'etl.delta_predicate(etl.table_config,timestamp)', 'etl.fdw_names(jsonb)',
         'etl.load_columns(etl.table_config)', 'etl.lock_relation(regclass,boolean)',
+        'etl.lock_local_view(oid)', 'etl.safe_view_expression(oid)', 'etl.validate_local_view(text,oid)',
         'etl.load_step_codes()', 'etl.sample_loads()',
         'etl.oracle_access(oid,oid,oid,integer)', 'etl.oracle_key(text[])',
         'etl.oracle_key_batches(text,text,text,text[])', 'etl.projected_attributes(etl.table_config)',

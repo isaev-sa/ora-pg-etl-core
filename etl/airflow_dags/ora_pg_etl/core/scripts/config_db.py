@@ -298,14 +298,22 @@ def _lookup(cur, name, field):
     return oid, sql.Identifier(schema, table), kind, usage
 
 
-def _relation(cur, name, field):
+def _relation(cur, name, field, *, local_project=None, flow_id=None):
     oid, identifier, kind, usage = _lookup(cur, name, field)
     _require(oid, field, "object_missing")
     _require(usage, field, "schema_usage")
-    _require(kind in ("r", "f", "v"), field, "object_kind")
+    _require(kind in ("r", "f", "v") or (kind == "m" and local_project is not None),
+             field, "object_kind")
     # Разбор удерживает AccessShareLock и для foreign table, где LOCK TABLE
     # недоступен. Проверяем OID после возможного ожидания параллельного DDL.
-    if field == "source" and kind != "f":
+    if local_project is not None and kind in ("v", "m"):
+        _require(identifier.strings[0] == local_project, field, "view_project")
+        # Без предварительной проверки разбор запроса к базе MV с RLS
+        # оборвётся общей ошибкой прав. После ожидания всё проверяется снова.
+        with sql_stage("relations", "source"):
+            cur.execute("SELECT etl.validate_local_view(%s, %s::oid)", (flow_id, oid))
+            cur.execute("SELECT etl.lock_local_view(%s::oid)", (oid,))
+    elif field == "source" and kind != "f":
         try:
             cur.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(identifier))
         except psycopg2.errors.InsufficientPrivilege as exc:
@@ -602,7 +610,10 @@ def _retention(cur, row):
 def _project(cur, table, ids, grant):
     values = asdict(table)
     with sql_stage("source", "source"):
-        values["source"], src = _relation(cur, table.source, "source")
+        values["source"], src = _relation(
+            cur, table.source, "source", flow_id=table.id,
+            local_project=grant.rule.project if table.direction == "pg2oracle" else None,
+        )
     with sql_stage("target", "target"):
         values["target"], dst = _relation(cur, table.target, "target")
     with sql_stage("registration"):

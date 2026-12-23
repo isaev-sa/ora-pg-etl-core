@@ -159,6 +159,8 @@ CATALOG = f"""
     FROM pg_constraint WHERE connamespace='etl'::regnamespace;
     SELECT CASE WHEN proname IN ('sample_loads', 'load_step_codes', 'load_step')
                      OR (prokind='p' AND proargtypes[0]='jsonb'::regtype) THEN 'monitoring_routine'
+                WHEN proname IN ('lock_local_view', 'safe_view_expression', 'validate_local_view')
+                     THEN 'view_routine'
                 WHEN proname IN ('validate_delete_check', 'stage_delete_candidates', 'oracle_key_batches',
                                  'check_oracle_key_plan',
                                  'stage_checked_delta', 'delete_missing') THEN 'check_routine' ELSE 'routine' END,
@@ -267,7 +269,7 @@ def _upgrade(before, setup):
         for name, count in (("version_relation", 4), ("version_column", 14), ("version_constraint", 8),
                             ("version", 1), ("migration", 4), ("check_column", 3), ("check_routine", 6),
                             ("monitoring_relation", 5), ("monitoring_column", 27), ("steps_column", 1),
-                            ("monitoring_constraint", 1), ("monitoring_routine", 16),
+                            ("monitoring_constraint", 1), ("monitoring_routine", 16), ("view_routine", 3),
                             ("check_config", len(before[f"{db}.config"]))):
             key = f"{db}.{name}"
             assert key not in before and len(upgraded[key]) == count, key

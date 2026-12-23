@@ -88,6 +88,9 @@ def _configured(script=SCRIPT, **changes):
 def _added_signatures(previous, revision):
     """Выводит ожидаемые перегрузки из входных типов прежних процедур, независимо от нового SQL."""
     expected = {
+        ("f", "lock_local_view", "oid"),
+        ("f", "safe_view_expression", "oid"),
+        ("f", "validate_local_view", "text, oid"),
         ("f", "load_step_codes", ""),
         ("f", "sample_loads", ""),
         ("p", "load_step", "jsonb, text, text, boolean, timestamp with time zone"),
@@ -767,6 +770,46 @@ class Install(unittest.TestCase):
         self.check_access("etl_runner", runner=owner == "etl_owner")
         self.check_access("public")
 
+    def test_local_views(self):
+        """Оба установщика проверяют закрытый список операций без исполнения выражений."""
+        self.cur.execute(_configured())
+        self.cur.execute("""
+            CREATE ROLE project_owner;
+            CREATE SCHEMA crm AUTHORIZATION project_owner;
+            SET ROLE project_owner;
+            CREATE TABLE crm.items(id integer, amount numeric(9,2), qty integer);
+            CREATE TABLE crm.labels(id integer, label varchar(20));
+            CREATE VIEW crm.good AS SELECT l.id, l.label, sum(i.qty * i.amount), count(*)
+                FROM ONLY crm.items i JOIN ONLY crm.labels l ON i.id=l.id
+                WHERE l.label <> 'draft' GROUP BY l.id, l.label HAVING sum(i.qty*i.amount)>0;
+            CREATE MATERIALIZED VIEW crm.cached AS SELECT id FROM ONLY crm.items;
+            CREATE VIEW crm.nested AS SELECT id FROM ONLY crm.good;
+            CREATE VIEW crm.empty_definition AS SELECT 1 AS id;
+            CREATE VIEW crm.pinned AS SELECT id FROM ONLY crm.items, ONLY pg_catalog.pg_class;
+            CREATE VIEW crm.setting AS SELECT id, set_config('test.view_effect','1',true) FROM ONLY crm.items;
+            CREATE VIEW crm.quoted AS SELECT id AS "{FUNCEXPR :funcid 1}" FROM ONLY crm.items;
+            CREATE FUNCTION crm.other(integer, integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+            CREATE OPERATOR crm.+ (FUNCTION=crm.other, LEFTARG=integer, RIGHTARG=integer);
+            CREATE AGGREGATE crm.sum(integer) (SFUNC=crm.other, STYPE=integer);
+            CREATE VIEW crm.op AS SELECT id OPERATOR(crm.+) qty FROM ONLY crm.items;
+            CREATE VIEW crm.agg AS SELECT crm.sum(id) FROM ONLY crm.items;
+            CREATE MATERIALIZED VIEW crm.fn AS SELECT crm.other(id,qty) FROM ONLY crm.items;
+            GRANT USAGE ON SCHEMA crm TO etl_owner;
+            GRANT SELECT ON ALL TABLES IN SCHEMA crm TO etl_owner;
+            RESET ROLE;
+        """)
+        for install in (self.psql, lambda: self.cur.execute(_configured())):
+            install()
+            self.cur.execute("BEGIN READ ONLY; SET LOCAL ROLE etl_owner")
+            try:
+                self.assertEqual(self.rows("""
+                    SELECT relname FROM pg_class WHERE relnamespace='crm'::regnamespace
+                    AND relkind IN ('v','m') AND etl.safe_view_expression(oid) ORDER BY 1
+                """), [("cached",), ("good",)])
+                self.assertEqual(self.rows("SELECT current_setting('test.view_effect', true)"), [(None,)])
+            finally:
+                self.cur.execute("ROLLBACK")
+
     def test_transfer_cycle(self):
         self.prepare_transfer()
         target = self.login("airflow_fdw")
@@ -895,6 +938,21 @@ class Install(unittest.TestCase):
                     delete_check_mode='by_hash', key_cols=NULL, load_cols=ARRAY['id'] WHERE id='crm__in';
             """, "SELECT на app.src.label"),
             ("""
+                CREATE VIEW app.invoker WITH (security_invoker=true) AS SELECT id,label FROM ONLY app.items;
+                GRANT SELECT ON app.invoker TO etl_owner, airflow_fdw;
+                REVOKE SELECT ON app.items FROM airflow_fdw;
+                GRANT SELECT(id,label,changed_at) ON app.items TO airflow_fdw;
+                UPDATE etl.table_config SET source='app.invoker', profile='State-replace', write_mode='replace',
+                    key_cols=NULL WHERE id='crm__out';
+            """, "SELECT на базы security_invoker"),
+            ("""
+                CREATE MATERIALIZED VIEW app.saved AS SELECT id,label FROM ONLY app.items;
+                GRANT SELECT ON app.saved TO etl_owner;
+                GRANT SELECT(id,label) ON app.saved TO airflow_fdw;
+                UPDATE etl.table_config SET source='app.saved', profile='State-replace', write_mode='replace',
+                    key_cols=NULL WHERE id='crm__out';
+            """, "SELECT на представление app.saved"),
+            ("""
                 CREATE VIEW app.filtered AS SELECT id FROM app.src WHERE label IS NOT NULL;
                 ALTER VIEW app.filtered OWNER TO etl_owner;
                 GRANT SELECT(id) ON app.filtered TO airflow_fdw;
@@ -1007,6 +1065,54 @@ class Install(unittest.TestCase):
                    has_sequence_privilege('app.items_serial_id_seq','USAGE')
         """)
         self.assertEqual(target.fetchone(), (True,) * 4)
+
+    def test_view_runner_change(self):
+        """Смена исполнителя и возврат в split должны сохранить доступность представления."""
+        self.prepare_transfer()
+        self.cur.execute("""
+            CREATE ROLE project_owner;
+            CREATE ROLE new_runner;
+            CREATE ROLE worker LOGIN;
+            GRANT new_runner TO worker;
+            CREATE SCHEMA crm AUTHORIZATION project_owner;
+            SET ROLE project_owner;
+            CREATE TABLE crm.items(id integer, label text);
+            CREATE VIEW crm.export AS SELECT id,label FROM ONLY crm.items;
+            GRANT USAGE ON SCHEMA crm TO etl_owner, airflow_fdw;
+            GRANT SELECT ON crm.export TO etl_owner, airflow_fdw;
+            RESET ROLE;
+            UPDATE etl.table_config SET source='crm.export', profile='State-replace', write_mode='replace',
+                key_cols=NULL WHERE id='crm__out';
+        """)
+        options = dict(etl_runner="new_runner", allow_role_change="true")
+        change = _configured(**options)
+        for single in (False, True):
+            if single:
+                self.cur.execute("GRANT etl_owner TO airflow_fdw WITH INHERIT TRUE, SET FALSE")
+                self.login("airflow_fdw").execute(_configured(**SINGLE, allow_role_change="true"))
+                self.cur.execute("""
+                    REVOKE etl_owner FROM airflow_fdw;
+                    GRANT airflow_fdw TO etl_owner WITH INHERIT TRUE, SET FALSE;
+                """)
+            self.cur.execute("GRANT project_owner TO worker WITH INHERIT FALSE, SET TRUE")
+            before, state = self.snapshot(), self.transfer_state()
+            with self.assertRaisesRegex(psycopg2.Error, "владельца схемы представления"):
+                self.login("etl_admin").execute(change)
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.psql(user="etl_admin", **options)
+            self.assertIn("владельца схемы представления", error.exception.stderr)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.transfer_state(), state)
+            self.cur.execute("REVOKE project_owner FROM worker")
+            self.psql(user="etl_admin", **options)
+            if single:
+                self.cur.execute("REVOKE airflow_fdw FROM etl_owner")
+            self.assertEqual(self.rows(ROLES), [("split", "etl_owner", "new_runner")])
+            self.cur.execute("""
+                SET ROLE etl_owner;
+                SELECT etl.validate_local_view(id, source) FROM etl.table_config WHERE id='crm__out';
+                RESET ROLE;
+            """)
 
     def test_change_runner(self):
         self.psql()

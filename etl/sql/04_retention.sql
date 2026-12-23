@@ -432,6 +432,20 @@ BEGIN
         END IF;
     END LOOP;
     IF v_change THEN
+        -- При смене только исполнителя передача владения не нужна. Но даже
+        -- тогда его логин с SET без INHERIT может сделать ранее разрешённое
+        -- представление недоступным по правилу validate_local_view.
+        IF v_owner <> v_runner AND EXISTS (
+            SELECT FROM etl.table_config f
+            JOIN pg_class c ON c.oid = f.source AND c.relkind IN ('v','m')
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            CROSS JOIN pg_roles a
+            WHERE f.direction = 'pg2oracle' AND NOT a.rolsuper
+              AND pg_has_role(a.oid, v_runner, 'MEMBER')
+              AND pg_has_role(a.oid, n.nspowner, 'MEMBER')
+        ) THEN
+            RAISE EXCEPTION 'Исполнитель % или его логин входит в роль владельца схемы представления', p_runner;
+        END IF;
         UPDATE etl.core_version SET role_mode = CASE WHEN v_owner = v_runner THEN 'single' ELSE 'split' END,
             owner_role = current_user, runner_role = p_runner WHERE singleton;
     END IF;

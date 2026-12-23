@@ -2,11 +2,12 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from access import check_contract as check_access_contract
 from lab import check_log, execute, full_probe, initialize, last_run_id, oracle, pg, prepare, state
-from load_trace import TRACE, source_scan, traced_pg
+from load_trace import TRACE, nodes, source_scan, traced_pg
 
 
 def target(flow):
@@ -59,8 +60,11 @@ with TemporaryDirectory() as folder:
     if message:
         assert "INSERT INTO" in log["error"]
     else:
-        source = "catalog_src" if flow.startswith("in") else flow.replace("out", "catalog", 1)
-        source_scan(trace, log["run_id"], source, len(expected))
+        if flow in (DAILY, CACHED):
+            _view_plan(trace, log, len(expected))
+        else:
+            source = "catalog_src" if flow.startswith("in") else flow.replace("out", "catalog", 1)
+            source_scan(trace, log["run_id"], source, len(expected))
         after = state(flow)
         assert after["updated_at"] != saved["updated_at"]
         assert after == {**saved, "last_run_id": log["run_id"], "updated_at": after["updated_at"]}
@@ -146,6 +150,193 @@ def exercise(flow):
         check_run(flow, snapshot)
 
 
+DAILY = "viewlab__daily"
+CACHED = "viewlab__cached"
+PROJECTION = """
+    SELECT p.id + 1 AS id, p.label
+    FROM ONLY viewlab.items p JOIN ONLY viewlab.sales s ON s.item_id = p.id
+    WHERE p.active GROUP BY p.id, p.label HAVING sum(s.units * s.price) > 10
+"""
+
+
+def _view_plan(trace, log, count):
+    # JOIN может читать каждую сторону многократно. Считаем исполнившиеся
+    # операторы, а число строк сверяем на выходе плана всего снимка.
+    reads = []
+    for match in re.finditer(r"duration: [\d.]+ ms  plan:\n", trace):
+        plan, _ = json.JSONDecoder().raw_decode(trace, match.end())
+        root = plan["Plan"]
+        scanned = {node.get("Relation Name") for node in nodes(root)
+                   if node.get("Actual Loops") and "Scan" in node["Node Type"]}
+        sources = scanned & {"items", "sales", "cached"}
+        if sources:
+            reads.append((plan["Query Text"], sources, root["Actual Rows"], root["Actual Loops"]))
+    assert len(reads) == 1, reads
+    query, sources, rows, loops = reads[0]
+    assert query.startswith(f"CREATE TEMP TABLE etl_snapshot_{log['run_id']} ON COMMIT DROP AS SELECT "), query
+    assert sources == ({"cached"} if log["id"] == CACHED else {"items", "sales"}), reads
+    assert (rows, loops) == (count, 1), reads
+    assert [step["code"] for step in log["steps"]] == [
+        "validate", "target_lock", "relation_lock", "prepare", "read_source",
+        "delete_target", "insert", "verify", "finish",
+    ], log
+
+
+def _view_error(flow, reason, setup="", *, after_delete=False):
+    rows, saved, last = target(flow), state(flow), last_run_id()
+    assert rows and saved
+    # Триггеры откатываются вместе с попыткой, а их сообщения остаются у клиента.
+    output, trace = traced_pg(rf"""
+        SELECT clock_timestamp();
+        BEGIN;
+        {setup}
+        CREATE FUNCTION pg_temp.observe() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE NOTICE 'viewlab DELETE %', TG_WHEN; RETURN NULL; END;
+        $$;
+        CREATE TRIGGER started BEFORE DELETE ON :"dst".catalog_dst
+            FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.observe();
+        CREATE TRIGGER finished AFTER DELETE ON :"dst".catalog_dst
+            FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.observe();
+        SET LOCAL ROLE :"runner";
+        \set VERBOSITY verbose
+        \set ON_ERROR_STOP off
+        CALL etl.load('{flow}');
+        \echo :ERROR
+        \set ON_ERROR_STOP on
+        ROLLBACK;
+    """)
+    started, failed = output.splitlines()
+    assert failed == "true" and reason in trace, trace
+    events = re.findall(r"viewlab DELETE (BEFORE|AFTER)", trace)
+    assert events == (["BEFORE", "AFTER"] if after_delete else []), trace
+    if reason == "ORA-02290":
+        assert "INSERT INTO" in trace, trace
+    assert last_run_id() == last and state(flow) == saved and target(flow) == rows
+
+    # Новый сеанс пишет исходную ошибку только после подтверждённого ROLLBACK.
+    error = trace[trace.index("ERROR:"):].strip()
+    pg(f"""
+        SET ROLE :"runner";
+        CALL etl.log_load_error('{flow}','{started}','error','{error.replace("'", "''")}');
+    """)
+    log = check_log(last, flow, "State-replace", "pg2oracle", (0, 0, 0, 0), reason)
+    assert log["error"] == error and log["steps"] is None, log
+    assert state(flow) == saved and target(flow) == rows
+    print(flow, log["run_id"], "error", reason, "DELETE", events, "preserved", rows, saved)
+
+
+def _other_profiles(flow):
+    for template in ("out_full", "out_state", "out_event"):
+        error = pg(rf"""
+            \set VERBOSITY verbose
+            BEGIN;
+            UPDATE etl.table_config c
+            SET profile=t.profile, load_mode=t.load_mode, write_mode=t.write_mode,
+                key_cols=t.key_cols, watermark_col=t.watermark_col
+            FROM etl.table_config t WHERE c.id='{flow}' AND t.id='{template}';
+            SET LOCAL ROLE :"runner";
+            CALL etl.load('{flow}');
+            ROLLBACK;
+        """, failure=True)
+        assert "etl_source_kind" in error, error
+        print(flow, template, "etl_source_kind")
+
+
+def check_views():
+    """Сверяет два источника одной проекции и отказы CALL на выделенном стенде."""
+    assert not pg(f"SELECT id FROM etl.table_state WHERE id IN ('{DAILY}','{CACHED}');")
+    pg(f"""
+        BEGIN;
+        CREATE SCHEMA viewlab AUTHORIZATION :"app_owner";
+        SET LOCAL ROLE :"app_owner";
+        CREATE TABLE viewlab.items(id int, label text, active boolean);
+        CREATE TABLE viewlab.sales(item_id int, units int, price int);
+        INSERT INTO viewlab.items VALUES (10,'oak',true),(20,NULL,true),(30,'off',false),
+                                         (40,'low',true),(50,'no sales',true);
+        INSERT INTO viewlab.sales VALUES (10,2,3),(10,2,3),(20,3,5),(30,4,8),(40,1,10);
+        CREATE VIEW viewlab.daily AS {PROJECTION};
+        CREATE MATERIALIZED VIEW viewlab.cached AS {PROJECTION};
+        CREATE VIEW viewlab.nested AS SELECT id, label FROM ONLY viewlab.items;
+        GRANT USAGE ON SCHEMA viewlab TO :"owner";
+        GRANT SELECT ON ALL TABLES IN SCHEMA viewlab TO :"owner";
+        SET LOCAL ROLE :"owner";
+        INSERT INTO etl.table_config(id, direction, source, target, profile, load_mode,
+                                     write_mode, delete_check_mode, load_cols)
+        SELECT f.id, c.direction, f.source::regclass, c.target, c.profile, c.load_mode,
+               c.write_mode, c.delete_check_mode, c.load_cols
+        FROM etl.table_config c CROSS JOIN (VALUES ('{DAILY}','viewlab.daily'),
+                                                   ('{CACHED}','viewlab.cached')) f(id,source)
+        WHERE c.id='out';
+        SELECT etl.confirm_oracle_target(id, target, :'ws', :'ora', 'CATALOG_DST')
+        FROM etl.table_config WHERE id IN ('{DAILY}','{CACHED}');
+        COMMIT;
+    """)
+    try:
+        initial, filtered = [[11, "oak"], [21, None]], [[11, "oak"]]
+        seed(DAILY)
+        check_run(DAILY, initial)
+        pg('SET ROLE :"app_owner"; UPDATE viewlab.items SET active=false WHERE id=20;')
+        check_run(DAILY, filtered)
+        check_run(DAILY, filtered)
+        seed(CACHED)
+        check_run(CACHED, initial)
+        refresh = 'SET ROLE :"app_owner"; REFRESH MATERIALIZED VIEW viewlab.cached'
+        pg(refresh + ";")
+        check_run(CACHED, filtered)
+        for flow in (DAILY, CACHED):
+            _other_profiles(flow)
+            _view_error(flow, "etl_oracle_key", 'ALTER FOREIGN TABLE :"dst".catalog_dst ALTER id OPTIONS (DROP key);')
+        pg(refresh + " WITH NO DATA;")
+        _view_error(CACHED, "etl_view_unpopulated")
+        pg(refresh + ";")
+        check_run(CACHED, filtered)
+        # Переполнение int возникает при чтении SELECT до начала очистки Oracle.
+        _view_error(DAILY, "22003", "UPDATE viewlab.sales SET price=2147483647 WHERE item_id=10;")
+        invalid_id = """
+            UPDATE viewlab.items SET id=-2 WHERE id=10;
+            UPDATE viewlab.sales SET item_id=-2 WHERE item_id=10;
+        """
+        _view_error(DAILY, "ORA-02290", invalid_id, after_delete=True)
+        # Для MV неверный ключ должен оказаться в сохранённых строках до CALL.
+        # Откат тестовой транзакции вернёт и прежний снимок PostgreSQL.
+        _view_error(CACHED, "ORA-02290", invalid_id + refresh + "; RESET ROLE;", after_delete=True)
+        # Число записей совпадает. Проверку EXCEPT ALL должна остановить подмена значения.
+        _view_error(CACHED, "не соответствует снимку", """
+            CREATE FUNCTION pg_temp.change_label() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN NEW.label:='changed'; RETURN NEW; END;
+            $$;
+            CREATE TRIGGER change_label BEFORE INSERT ON :"dst".catalog_dst
+                FOR EACH ROW EXECUTE FUNCTION pg_temp.change_label();
+        """, after_delete=True)
+
+        oid_query = f"""SELECT source::oid FROM etl.table_config
+                        WHERE id='{DAILY}' AND source='viewlab.daily'::regclass;"""
+        oid = pg(oid_query)
+        replace = 'SET ROLE :"app_owner"; CREATE OR REPLACE VIEW viewlab.daily AS '
+        pg(replace + "SELECT id,label FROM ONLY viewlab.nested;")
+        assert oid and pg(oid_query) == oid
+        _view_error(DAILY, "etl_view_dependency")
+        pg(replace + PROJECTION.replace("> 10", "> 100") + ";")
+        assert pg(oid_query) == oid
+        check_run(DAILY, [])
+        print("same VIEW oid", oid, "nested rejected, empty snapshot committed")
+        seed(CACHED)
+        pg('SET ROLE :"app_owner"; UPDATE viewlab.items SET active=false; REFRESH MATERIALIZED VIEW viewlab.cached;')
+        check_run(CACHED, [])
+        print("empty populated MV committed")
+    finally:
+        pg(f"""
+            BEGIN;
+            DELETE FROM etl.table_state WHERE id IN ('{DAILY}','{CACHED}');
+            DELETE FROM etl.table_config WHERE id IN ('{DAILY}','{CACHED}');
+            DROP VIEW viewlab.daily, viewlab.nested;
+            DROP MATERIALIZED VIEW viewlab.cached;
+            DROP TABLE viewlab.items, viewlab.sales;
+            DROP SCHEMA viewlab;
+            COMMIT;
+        """)
+
+
 def check_columns():
     """Для одинаковых объектов различает явный список и пересечение без loaded_at."""
     for columns, label in [("ARRAY['id']", None), ("NULL", "birch")]:
@@ -208,7 +399,12 @@ def main():
     """Проверяет снимки, счётчики и повторный init. Любая ошибка прерывает прогон."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--xe", action="store_true", help="дополнительный прогон на XE 21c")
-    setup = prepare(parser.parse_args().xe)
+    parser.add_argument("--views-only", action="store_true", help="только VIEW и MATERIALIZED VIEW без Airflow")
+    args = parser.parse_args()
+    setup = prepare(args.xe, airflow=not args.views_only)
+    if args.views_only:
+        check_views()
+        return
     check_contract()
     check_columns()
     check_date_style()
@@ -232,6 +428,7 @@ def main():
     for flow in ("in_bad", "out_bad", "in_empty", "out_empty"):
         exercise(flow)
     check_init(setup)
+    check_views()
 
 
 if __name__ == "__main__":

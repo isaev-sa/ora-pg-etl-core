@@ -211,7 +211,7 @@ def initialize(setup):
     execute("postgres", "bash", "/docker-entrypoint-initdb.d/01_lab.sh")
 
 
-def _check_installation(xe):
+def _check_installation(xe, *, airflow=True):
     version = oracle("select version_full from product_component_version "
                      "where product like 'Oracle Database%';")
     major = "21" if xe else "19"
@@ -222,13 +222,13 @@ def _check_installation(xe):
         raise AssertionError(f"Ожидается PostgreSQL 17.5, получено {postgres!r}")
     print("Oracle", version)
     setup = "/container-entrypoint-initdb.d" if xe else "/opt/oracle/scripts/setup"
-    verify_mounts(setup)
+    verify_mounts(setup, airflow=airflow)
     return setup
 
 
-def prepare(xe):
-    """Проверяет версию СУБД и применяет текущий SQL даже на сохранённом томе."""
-    setup = _check_installation(xe)
+def prepare(xe, *, airflow=True):
+    """Сверяет версии и монтирования, применяет SQL. Для проб без Airflow проверяет только БД."""
+    setup = _check_installation(xe, airflow=airflow)
     initialize(setup)
     print(pg("SELECT public.oracle_diag();"))
     return setup
