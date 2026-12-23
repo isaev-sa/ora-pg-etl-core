@@ -157,7 +157,12 @@ def _parameters(info):
     # Используем параметры проверенного PostgresHook. В dsn_parameters нет
     # пароля. При TCP повторно используем уже разрешённый адрес, сохраняя
     # исходное имя для TLS. DNS в libpq может блокировать даже async connect.
-    params = info.dsn_parameters
+    params = info.dsn_parameters.copy()
+    # libpq уже учла DSN, service и PGTARGETSESSIONATTRS. read-write
+    # несовместим с READ ONLY при открытии. Явный primary исключает
+    # реплику и повторное наследование read-write из окружения.
+    if params.get("target_session_attrs") == "read-write":
+        params["target_session_attrs"] = "primary"
     descriptor = os.dup(info.socket)
     try:
         peer = socket.socket(fileno=descriptor)
@@ -167,7 +172,11 @@ def _parameters(info):
         raise
     with peer:
         if peer.family in (socket.AF_INET, socket.AF_INET6):
-            params.update(hostaddr=peer.getpeername()[0], host=info.host, port=info.port)
+            address, port = peer.getpeername()[:2]
+            params.update(hostaddr=address, host=info.host, port=port)
+        elif peer.family == socket.AF_UNIX:
+            # В списке узлов могут встречаться и TCP, и локальные сокеты.
+            params.update(hostaddr="", host=info.host, port=info.port or "")
     # Если обработчик журнала остановился между опросами, PostgreSQL
     # освободит неактивный сеанс самостоятельно.
     params.update(password=info.password, application_name="etl_load_observer", connect_timeout=3,

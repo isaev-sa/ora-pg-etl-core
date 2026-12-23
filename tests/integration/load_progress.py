@@ -109,12 +109,13 @@ class ProgressLab:
             assert one(owner, "SELECT count(*) FROM oracle_crm.clients") == 2
         print("Oracle XE", version, "PostgreSQL 17.5", *actual)
 
-    def connect(self, kind="runner", *, application_name=APPLICATION):
+    def connect(self, kind="runner", *, application_name=APPLICATION, target_session_attrs=None):
         """Возвращает открытый сеанс после сверки кластера, БД и логина. При ошибке закрывает."""
         login, key = self.accounts[kind]
         conn = psycopg2.connect(
             host="127.0.0.1", port=self.port, dbname="dwh", user=login, password=self.passwords[key],
             connect_timeout=3, application_name=application_name,
+            target_session_attrs=target_session_attrs,
             options="-c statement_timeout=48000 -c lock_timeout=30000",
         )
         try:
@@ -403,8 +404,10 @@ def _airflow(lab, conn, case):
 
     def verify(cur):
         started = runtime.verify_runner(cur, lab.grant)
+        session = cur.connection if hasattr(cur, "connection") else cur.cursor.connection
+        attrs = session.info.dsn_parameters["target_session_attrs"]
         sessions.append(one(cur, """SELECT pg_backend_pid(), current_setting('application_name'),
-                                           current_setting('transaction_read_only')"""))
+                                           current_setting('transaction_read_only'), pg_is_in_recovery()""") + (attrs,))
         return started
 
     run_load(lambda: conn if not conn.closed else lab.connect(), guard=guard, flow_id=case.flow,
@@ -414,7 +417,8 @@ def _airflow(lab, conn, case):
     assert not guard.pending() and conn.closed
     writer, observer = sessions
     assert writer[0] != observer[0]
-    assert writer[1:] == (APPLICATION, "off") and observer[1:] == ("etl_load_observer", "on")
+    assert writer[1:] == (APPLICATION, "off", False, "read-write")
+    assert observer[1:] == ("etl_load_observer", "on", False, "primary")
 
 
 def _check_log(log, live):
@@ -445,7 +449,9 @@ def _attempt(lab, case, client, pool, owner, admin, gate):
     hold(gate, case.target)
     blocker = gate.connection.get_backend_pid()
     airflow = client == "run_load"
-    with (closing(lab.connect()) as conn,
+    # read-write должен дойти до libpq основного сеанса. Его наследование
+    # блокировало вход наблюдателя ещё до первой проверки прав.
+    with (closing(lab.connect(target_session_attrs="read-write" if airflow else None)) as conn,
           (TestCase().assertLogs(LOGGER, "INFO") if airflow else nullcontext()) as log):
         pid = conn.get_backend_pid()
         started = monotonic()

@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, MagicMock, Mock, call, patch
 
-from psycopg2.extensions import POLL_OK, POLL_READ, POLL_WRITE
+from psycopg2 import OperationalError
+from psycopg2.extensions import POLL_OK, POLL_READ, POLL_WRITE, make_dsn, parse_dsn
 
 from etl.airflow_dags.ora_pg_etl.core import etl_load, load_progress as progress, runtime
 
@@ -149,7 +150,8 @@ class Observer(unittest.TestCase):
         # Отдельно проверяем, что код обращается только к копии дескриптора.
         self.os = self.enterContext(patch.object(progress, "os"))
         self.os.dup.return_value = 51
-        self.socket = self.enterContext(patch.object(progress, "socket", AF_INET=socket.AF_INET))
+        self.socket = self.enterContext(patch.object(progress, "socket", AF_INET=socket.AF_INET,
+                                                     AF_INET6=socket.AF_INET6, AF_UNIX=socket.AF_UNIX))
         peer = self.socket.socket.return_value
         peer.family = socket.AF_INET
         peer.getpeername.return_value = ("192.0.2.1", 5432)
@@ -208,6 +210,12 @@ class Observer(unittest.TestCase):
         self.guard.release.assert_called_once()
 
     def test_long_call_checks_verified_readonly_session_and_confirms_after_commit(self):
+        original = parse_dsn(
+            "postgresql://runner@standby.example.invalid:5440,pg.example.invalid:5432/dwh"
+            "?hostaddr=192.0.2.2,192.0.2.1&sslmode=require&application_name=original"
+            "&options=-c%20lock_timeout%3D30000&target_session_attrs=read-write")
+        self.main.info.dsn_parameters = original.copy()
+
         def emit(*args):
             self.assertFalse(self.main.commit.called)
             self.ready.set()
@@ -220,12 +228,17 @@ class Observer(unittest.TestCase):
             call(progress._CHECK_WAIT, (PID, TX))])
         self.assertEqual(self.open.call_count, 1)
         opts = self.open.call_args.kwargs
+        self.assertEqual(opts["target_session_attrs"], "primary")
+        self.assertEqual(self.main.info.dsn_parameters, original)
         self.assertEqual((opts["async_"], opts["application_name"], opts["password"], opts["sslmode"]),
                          (True, "etl_load_observer", SECRET, "require"))
         self.assertEqual(opts["connect_timeout"], 3)
         self.os.dup.assert_called_once_with(15)
         self.socket.socket.assert_called_once_with(fileno=51)
-        self.assertEqual((opts["host"], opts["hostaddr"]), ("pg.example.invalid", "192.0.2.1"))
+        self.assertEqual((opts["host"], opts["hostaddr"], opts["port"]),
+                         ("pg.example.invalid", "192.0.2.1", 5432))
+        self.assertEqual((opts["user"], opts["dbname"]), ("runner", "dwh"))
+        self.assertTrue(opts["options"].startswith(original["options"] + " "))
         for setting in ("default_transaction_read_only=on", "statement_timeout=1200", "lock_timeout=500",
                         "idle_session_timeout=15s"):
             self.assertIn(setting, opts["options"])
@@ -237,6 +250,44 @@ class Observer(unittest.TestCase):
         self.observer.close.assert_called_once()
         self.observer.commit.assert_not_called()
         self.connect.assert_called_once()
+
+    def test_read_write_observer_uses_ipv6_peer_with_default_port(self):
+        peer = self.socket.socket.return_value
+        peer.family = socket.AF_INET6
+        peer.getpeername.return_value = ("2001:db8::1", 5432, 0, 0)
+        info = self.main.info
+        info.port = None
+        info.dsn_parameters = parse_dsn("host=pg.example.invalid sslmode=verify-full "
+                                        "target_session_attrs=read-write")
+        params = parse_dsn(make_dsn(**progress._parameters(info)))
+        self.assertEqual((params["sslmode"], params["target_session_attrs"]), ("verify-full", "primary"))
+        self.assertEqual((params["host"], params["hostaddr"], params["port"]),
+                         ("pg.example.invalid", "2001:db8::1", "5432"))
+
+    def test_read_write_observer_uses_selected_unix_socket_only(self):
+        self.socket.socket.return_value.family = socket.AF_UNIX
+        info = self.main.info
+        info.host = "/run/postgresql"
+        for port in ("5441", ""):
+            with self.subTest(port=port):
+                info.port = int(port) if port else None
+                original = parse_dsn("host=pg.example.invalid,/run/postgresql hostaddr=192.0.2.1, "
+                                     f"port=5432,{port} target_session_attrs=read-write")
+                info.dsn_parameters = original.copy()
+                params = parse_dsn(make_dsn(**progress._parameters(info)))
+                self.assertEqual(params["target_session_attrs"], "primary")
+                self.assertEqual(info.dsn_parameters, original)
+                self.assertEqual((params["host"], params["hostaddr"], params["port"]), (info.host, "", port))
+                self.assertIn("default_transaction_read_only=on", params["options"])
+
+    def test_other_target_session_attrs_are_preserved(self):
+        self.assertNotIn("target_session_attrs", progress._parameters(self.main.info))
+        for target in ("any", "primary", "read-only", "standby", "prefer-standby"):
+            with self.subTest(target=target):
+                self.main.info.dsn_parameters = parse_dsn(f"target_session_attrs={target}")
+                params = parse_dsn(make_dsn(**progress._parameters(self.main.info)))
+                self.assertEqual(params["target_session_attrs"], target)
+                self.assertIn("default_transaction_read_only=on", params["options"])
 
     def test_rejected_observer_does_not_poll_and_releases_connection(self):
         for fields in [(*FACTS[:i], SECRET, *FACTS[i + 1:]) for i in range(4)] + [FACTS]:
@@ -254,20 +305,42 @@ class Observer(unittest.TestCase):
                 self.observer.close.assert_called_once()
         self.assertEqual(self.main.commit.call_count, 5)
 
-    def test_observation_failure_warns_without_server_text(self):
+    def _wait_for_warning(self):
         warn = progress._warn
 
         def warned():
             warn()
             self.ready.set()
 
+        self.enterContext(patch.object(progress, "_warn", warned))
+
+    def test_observation_failure_warns_without_server_text(self):
+        self._wait_for_warning()
         self.open.side_effect = OSError(SECRET)
-        with patch.object(progress, "_warn", warned), self.assertLogs(progress.__name__, "INFO") as logs:
+        with self.assertLogs(progress.__name__, "INFO") as logs:
             self._load()
         self.assertIn("Прогресс загрузки недоступен", logs.output[0])
         self.assertNotIn(SECRET, str(logs.output))
         self.main.commit.assert_called_once()
         self.guard.release.assert_called_once()
+
+    def test_rejected_async_connection_closes_and_preserves_call_error(self):
+        self._wait_for_warning()
+        self.main.info.dsn_parameters["target_session_attrs"] = "read-write"
+        self.observer.poll.side_effect = OperationalError(SECRET)
+        self.failure = RuntimeError("call")
+        with self.assertLogs(progress.__name__, "INFO") as logs, self.assertRaises(RuntimeError) as raised:
+            self._load()
+        self.assertIs(raised.exception, self.failure)
+        self.assertEqual(self.open.call_args.kwargs["target_session_attrs"], "primary")
+        self.observer.cursor.assert_not_called()
+        self.observer.close.assert_called_once()
+        self.assertIn("Прогресс загрузки недоступен", logs.output[0])
+        self.assertNotIn(SECRET, str(logs.output))
+        self.main.commit.assert_not_called()
+        self.main.rollback.assert_called_once()
+        self.guard.hold.assert_not_called()
+        self.assertEqual(self.journal.cursor.return_value.execute.call_args.args[1][2:4], ("error", "call"))
 
     def _slow_read(self, result):
         """Опрос не успевает вернуть данные до COMMIT либо ROLLBACK."""
