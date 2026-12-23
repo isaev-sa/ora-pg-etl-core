@@ -29,6 +29,7 @@ REPLACE = "CREATE OR REPLACE VIEW crm.secure AS "
 REFRESH = "REFRESH MATERIALIZED VIEW crm.saved"
 EXPECTED = [[31, "ash", "2026-01-07 00:00:00.000000"], [32, "elm", "2026-01-08 00:00:00.000000"]]
 SOURCE_KIND = Issue("source", "source_kind", "source", "P0001")
+SOURCE_ERRORS = {"source_kind": SOURCE_KIND, "view_owner": Issue("source", "view_owner", "source", "P0001")}
 
 
 class Registration:
@@ -71,8 +72,8 @@ class Registration:
             issues = exc.failures.get(table.id)
             assert reason and issues and [i.reason for i in issues] == [reason], (table.id, reason, issues, exc)
             assert issues[0].field == "source", issues
-            if reason == "source_kind":
-                assert exc.failures == {table.id: [SOURCE_KIND]}, exc.failures
+            if reason in SOURCE_ERRORS:
+                assert exc.failures == {table.id: [SOURCE_ERRORS[reason]]}, exc.failures
                 if write:
                     assert isinstance(exc, config_db.RolledBack)
             if reason == "object_changed" and table.profile == "State-full":
@@ -96,8 +97,8 @@ class Registration:
             except psycopg2.Error as exc:
                 cur.connection.rollback()
                 assert reason and exc.diag.constraint_name == "etl_" + reason, (reason, exc)
-                if reason == "source_kind":
-                    assert exc.pgcode == SOURCE_KIND.sqlstate, exc.pgcode
+                if reason in SOURCE_ERRORS:
+                    assert exc.pgcode == SOURCE_ERRORS[reason].sqlstate, exc.pgcode
             else:
                 assert not reason, reason
                 cur.connection.commit()
@@ -272,6 +273,44 @@ def _trust(r, admin):
     print("denials before DELETE, state and target unchanged, invoker checked")
 
 
+def _shared_role(r, admin):
+    # После положительного контроля DELETE снова отслеживаем даже отменённые попытки.
+    admin.execute("ALTER SEQUENCE crm.attempt RESTART")
+    before = _snapshot(admin)
+    assert before[2] is False and _results() == EXPECTED
+    admin.execute("""
+        CREATE ROLE view_group NOLOGIN;
+        CREATE ROLE view_member NOLOGIN;
+        GRANT app_owner TO view_group WITH INHERIT FALSE, SET FALSE;
+        GRANT view_group, etl_runner TO view_member WITH INHERIT FALSE, SET FALSE
+    """)
+    try:
+        admin.execute("""SELECT rolname, rolcanlogin FROM pg_roles WHERE NOT rolsuper
+                         AND pg_has_role(oid, 'etl_runner', 'MEMBER')
+                         AND pg_has_role(oid, 'app_owner', 'MEMBER')""")
+        assert admin.fetchall() == [("view_member", False)]
+        for table in (VIEW, MV):
+            versions = _registration_versions(admin, table.id)
+            r.register(table, "view_owner", write=True)
+            r.load(table, "view_owner")
+            assert _registration_versions(admin, table.id) == versions
+            assert _snapshot(admin) == before and _results() == EXPECTED
+            print("indirect NOLOGIN membership, apply and CALL refused before DELETE", table.id, "view_owner")
+    finally:
+        admin.execute("DROP ROLE view_member, view_group")
+    for table in (VIEW, MV):
+        r.register(table, write=True)
+        admin.execute("ALTER SEQUENCE crm.attempt RESTART")
+        assert one(admin, "SELECT is_called FROM crm.attempt") is False
+        r.load(table)
+        assert one(admin, """SELECT l.status, l.deleted, l.inserted FROM etl.run_log l
+                             JOIN etl.table_state s USING (id)
+                             WHERE id=%s AND l.run_id=s.last_run_id AND l.run_id>%s""",
+                   (table.id, before[1])) == ("ok", 2, 2)
+        assert one(admin, "SELECT is_called FROM crm.attempt") is True and _results() == EXPECTED
+        print("apply, check and CALL restored after NOLOGIN conflict", table.id)
+
+
 def _waiting(r, admin, table, ddl, reason, *, registration):
     # DDL уже держит AccessExclusiveLock. Новое определение ещё не видно
     # в каталогах до окончания ожидания. Наблюдаем конкретную блокировку.
@@ -407,6 +446,8 @@ def main():
             _waiting(r, admin, MV, REFRESH, None, registration=registration)
         assert _results() == EXPECTED and _snapshot(admin)[2] is True
         print("verified DDL and REFRESH waits, DELETE positive control")
+        if lab.mode == "split":
+            _shared_role(r, admin)
         admin.execute("DROP TRIGGER before_delete ON oracle_crm.results")
         for table in (VIEW, MV):
             with lab.cur(auto=False) as owner:

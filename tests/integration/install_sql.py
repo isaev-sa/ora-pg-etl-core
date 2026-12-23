@@ -778,6 +778,7 @@ class Install(unittest.TestCase):
             CREATE SCHEMA crm AUTHORIZATION project_owner;
             SET ROLE project_owner;
             CREATE TABLE crm.items(id integer, amount numeric(9,2), qty integer);
+            INSERT INTO crm.items VALUES (1, 12.50, 2);
             CREATE TABLE crm.labels(id integer, label varchar(20));
             CREATE VIEW crm.good AS SELECT l.id, l.label, sum(i.qty * i.amount), count(*)
                 FROM ONLY crm.items i JOIN ONLY crm.labels l ON i.id=l.id
@@ -798,17 +799,23 @@ class Install(unittest.TestCase):
             GRANT SELECT ON ALL TABLES IN SCHEMA crm TO etl_owner;
             RESET ROLE;
         """)
-        for install in (self.psql, lambda: self.cur.execute(_configured())):
+        marker = "SELECT current_setting('test.view_effect', true)"
+        # До первого set_config параметр неизвестен, после ROLLBACK в том же сеансе он пуст.
+        for install, initial in ((self.psql, None), (lambda: self.cur.execute(_configured()), "")):
             install()
             self.cur.execute("BEGIN READ ONLY; SET LOCAL ROLE etl_owner")
             try:
+                self.assertEqual(self.rows(marker), [(initial,)])
                 self.assertEqual(self.rows("""
                     SELECT relname FROM pg_class WHERE relnamespace='crm'::regnamespace
                     AND relkind IN ('v','m') AND etl.safe_view_expression(oid) ORDER BY 1
                 """), [("cached",), ("good",)])
-                self.assertEqual(self.rows("SELECT current_setting('test.view_effect', true)"), [(None,)])
+                self.assertEqual(self.rows(marker), [(initial,)])
+                self.assertEqual(self.rows("SELECT * FROM crm.setting"), [(1, "1")])
+                self.assertEqual(self.rows(marker), [("1",)])
             finally:
                 self.cur.execute("ROLLBACK")
+            self.assertEqual(self.rows(marker), [("",)])
 
     def test_transfer_cycle(self):
         self.prepare_transfer()
