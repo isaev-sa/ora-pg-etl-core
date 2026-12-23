@@ -9,9 +9,14 @@ import re
 
 from . import runtime
 from .etl_reconcile import marker
+from .scripts.project_config import rejection_messages
 
 _DAG = "ora_pg_etl_sync"
 _UNCERTAIN = {"applying", "unknown"}
+
+
+class _WriterBusy(runtime.ConfigError):
+    """Блокировка занята другим писателем, результат получен от metastore."""
 
 
 @contextmanager
@@ -24,9 +29,37 @@ def _writer():
     # create_session() повторно использует сеанс потока. Фиксация Variable
     # в нём не должна снимать блокировку, поэтому соединение выделенное.
     with settings.engine.begin() as connection:
-        if not connection.execute(text("SELECT pg_try_advisory_xact_lock(4543564, -11)")).scalar():
-            raise runtime.ConfigError("Уже выполняется сверка регистрации")
+        acquired = connection.execute(text("SELECT pg_try_advisory_xact_lock(4543564, -11)")).scalar()
+        if acquired is False:
+            raise _WriterBusy("Уже выполняется сверка регистрации")
+        if acquired is not True:
+            raise runtime.ConfigError("Не удалось подтвердить блокировку регистрации")
         yield
+
+
+def _report_cycle(operation, status, stage, detail):
+    prefix = "ETL_SYNC" if operation == "sync" else "ETL_ADMIN"
+    result = dict(project="metadata", postgres="metadata", status=status,
+                  messages=[f"цикл — {operation} / {stage} — {detail}"])
+    print(prefix, json.dumps(result, ensure_ascii=False), flush=True)
+
+
+@contextmanager
+def _cycle(operation):
+    # Занятость отдельной группы допускает завершение sync. Отказ всего
+    # цикла всегда прерывает задачу, даже если причина тоже busy.
+    try:
+        with _writer():
+            yield
+    except _WriterBusy:
+        _report_cycle(operation, "busy", "registration",
+                      "Уже выполняется сверка регистрации в metastore. Дождитесь её завершения.")
+        raise
+    except Exception:
+        _report_cycle(operation, "failed", "registration",
+                      "Проверьте доступ к метаданным Airflow и результат регистрации перед повтором.")
+        # manage вызывают и напрямую, без обработчика задачи Airflow.
+        raise runtime.ConfigError("Ошибка цикла регистрации") from None
 
 
 def _running(rows):
@@ -188,7 +221,8 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
     """Применяет выбранные группы либо выполняет ручную сверку.
 
     Возвращает результаты каждой логической БД. Сбой одной группы не откатывает
-    остальные. При недоступной блокировке писателя прекращает весь цикл.
+    остальные. При недоступной блокировке писателя выводит общий отказ
+    и прерывает весь цикл исключением.
     """
     if operation not in ("sync", "check", "apply"):
         raise runtime.ConfigError("Неизвестная операция регистрации")
@@ -204,7 +238,7 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
                                           ensure_ascii=False), flush=True)
         results.append(result)
 
-    with _writer():
+    with _cycle(operation):
         # У DagModel общая пауза для всех сред. Возврат к прежней среде
         # не должен оживить её старый допуск после включения DAG в другой.
         for env in runtime.ENVIRONMENTS:
@@ -218,11 +252,13 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
         corrupt = set()
         known = runtime.records(snapshot.env, corrupt=corrupt)
         if operation == "sync":
-            broken = {p.project for p in snapshot.projects if p.errors}
-            for name in sorted(broken):
+            broken = {p.project: p for p in snapshot.projects if p.errors}
+            for name, item in sorted(broken.items()):
                 safe = name if re.fullmatch(r"[A-Za-z0-9_.-]+", name) else "metadata"
-                add(safe, database.GroupResult("metadata", "failed",
-                                               ("группа — sync / policy — проверьте YAML и политику проекта",)))
+                reports = rejection_messages(item, operation) or (
+                    ("metadata", ("группа — sync / policy — проверьте YAML и политику проекта",)),)
+                for database_name, messages in reports:
+                    add(safe, database.GroupResult(database_name, "failed", messages))
             live = {f.table.id for f in snapshot.flows}
             for old in known.values():
                 if old.flow_id not in live:
@@ -259,15 +295,22 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
 
 
 def _run(root, run_id):
-    from .admin import _connect, _database
+    from .admin import _connect, _database, _dependency_message
 
     try:
         snapshot = runtime.parse_projects(root)
         runtime._check_run(snapshot.binding, _DAG, "sync", run_id, ())
-        results = manage(snapshot, _database("check"), _connect)
+        try:
+            database = _database("check")
+        except (ImportError, ValueError):
+            _report_cycle("sync", "failed", "dependencies", _dependency_message(managed=True))
+            raise
     except Exception:
-        # Включая исключения драйвера metastore и ошибки импорта зависимостей.
         raise runtime.ConfigError("Проверьте среду, версию DagRun, политику, зависимости и доступ к метаданным") from None
+    try:
+        results = manage(snapshot, database, _connect)
+    except Exception:
+        raise runtime.ConfigError("Цикл регистрации прерван. Проверьте журнал задачи") from None
     if any(not item.ok and item.status != "busy" for item in results):
         raise runtime.ConfigError("Синхронизация неполна. Проверьте статусы проектов")
 

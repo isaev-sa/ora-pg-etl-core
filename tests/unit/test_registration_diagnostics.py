@@ -17,7 +17,7 @@ import psycopg2
 from psycopg2 import sql
 
 from etl.airflow_dags.ora_pg_etl.core import admin, runtime, sync
-from etl.airflow_dags.ora_pg_etl.core.scripts import apply_config, check_db, config_db, project_db
+from etl.airflow_dags.ora_pg_etl.core.scripts import apply_config, check_db, config_db, generate_ddl, project_db
 from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import PolicyError
 from etl.airflow_dags.ora_pg_etl.core.scripts.config import TableConfig
 from etl.airflow_dags.ora_pg_etl.core.scripts.diagnostics import Issue, message, sql_issue
@@ -255,13 +255,13 @@ class Tasks(unittest.TestCase):
             self.assertEqual(self.memory.get(new.flow_id), old)
             self.memory[new.flow_id] = new
 
-    def failure(self, operation):
+    def failure(self, operation, **scope):
         output = StringIO()
         if operation == "sync":
             func, expected = sync._run, runtime.ConfigError
         else:
             func, expected = admin._run, admin._Rejected
-            self.run.return_value = runtime.Run("run", "manual", dict(operation=operation, project="crm"))
+            self.run.return_value = runtime.Run("run", "manual", dict(operation=operation, project="crm", **scope))
         with redirect_stdout(output), redirect_stderr(output):
             try:
                 func(ROOT, "run")
@@ -278,6 +278,53 @@ class Tasks(unittest.TestCase):
         self.assertEqual((data["project"], data["postgres"]), ("crm", "dwh"))
         self.assertTrue(all(isinstance(m, str) for m in data["messages"]))
         return data
+
+    def test_history_ddl_counts_service_columns_and_reports_the_validated_id(self):
+        for profile, write, delete, limit in (("History-diff", "diff_append", "by_hash", 1597),
+                                              ("History-generation", "generation", "generation", 1598)):
+            table = TableConfig(KEY, "oracle_crm.clients", "crm.clients", profile, "full", write, delete,
+                                "oracle2pg", row_hash=profile == "History-diff")
+            flow = replace(self.flow, table=table)
+            project = replace(self.snapshot.projects[0], flows=(flow,))
+            target = sql.Identifier("crm", "clients")
+            columns = {f"c{i}": "integer" for i in range(limit)}
+            with (self.subTest(profile=profile),
+                  patch.object(runtime, "parse_projects", return_value=replace(self.snapshot, projects=(project,))),
+                  patch.object(generate_ddl, "transaction", return_value=nullcontext()),
+                  patch.object(generate_ddl, "ddl_columns", return_value=(target, columns)) as projection,
+                  patch.object(sql.Identifier, "as_string", lambda ident, cur: ".".join(ident.strings))):
+                self.run.return_value = runtime.Run("run", "manual", dict(
+                    operation="generate_ddl", project="crm", flow_id=KEY))
+                with redirect_stdout(StringIO()) as stream:
+                    admin._run(ROOT, "run")
+                report = json.loads(stream.getvalue().removeprefix("ETL_ADMIN "))
+                self.assertEqual(report["status"], "ok")
+                ddl, = report["messages"]
+                self.assertTrue(ddl.startswith("CREATE TABLE crm.clients ("))
+                self.assertEqual(ddl.count(" integer"), limit)
+                self.assertIn('"load_id" bigint', ddl)
+                self.assertIn('"loaded_at" timestamptz', ddl)
+                self.assertEqual('"row_hash" text' in ddl, profile == "History-diff")
+
+                columns[MARKER] = "integer"
+                line, = self.failure("generate_ddl", flow_id=KEY)["messages"]
+                self.assertTrue(line.startswith(f"{KEY} — generate_ddl / load_cols — "), line)
+                self.assertIn("1600", line)
+                result, = project_db.run_groups("generate_ddl", [flow], self.snapshot.policy, Mock(),
+                                                project="crm", flow_id=KEY)
+                self.assertEqual((result.status, result.failed_ids), ("failed", (KEY,)))
+                # Прямой вызов может получить запись в обход парсера YAML.
+                invalid = replace(table, id=f"crm__{MARKER} !")
+                rejected, = project_db.run_groups("generate_ddl", [replace(flow, table=invalid)],
+                                                  self.snapshot.policy, Mock(), project="crm", flow_id=invalid.id)
+                self.assertNotIn(MARKER, repr(rejected))
+                self.assertEqual((rejected.status, rejected.failed_ids), ("failed", ()))
+                self.assertTrue(rejected.messages[0].startswith("группа — generate_ddl / load_cols — "))
+                projection.side_effect = config_db.DatabaseError(MARKER)
+                unknown, = self.failure("generate_ddl", flow_id=KEY)["messages"]
+                self.assertIn("группа — generate_ddl / objects — причина не установлена", unknown)
+                self.assertNotIn("1600", unknown)
+                self.transition.assert_not_called()
 
     def test_backend_log_traceback_and_warnings_stay_private(self):
         previous = logging.root.manager.disable

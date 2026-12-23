@@ -400,6 +400,21 @@ DAG и задач должны быть однозначны во всей по�
 выделить один поток. Отрицательный ручной `check` в таком случае отзывает
 допуск всей выбранной группы.
 
+Если проект исключён ещё при разборе, sync показывает `failed`, admin —
+`unavailable`. В сообщениях перечислены установленные причины по полным ID.
+Блокировка охватывает весь проект, включая остальные потоки. Проверьте также
+отключённых соседей, которые используют тот же приёмник. У общей цели может
+быть только один владелец retention. Для сверки удалений по ключу и
+`History-generation` нужны отдельные цели. При отказе политики проверьте
+разрешения проекта вместе с доверенной командой. Если логическую БД подтвердить
+нельзя, поле `postgres` содержит `metadata`.
+
+Слово «цикл» при `project=metadata` и `postgres=metadata` относится ко всей
+операции. При `busy` в metastore второй писатель завершает задачу с ошибкой
+до работы с ETL-БД. Дождитесь завершения текущей сверки и следующего sync
+либо повторите ручную операцию. При `failed` проверьте указанный этап.
+Ошибка `dependencies` требует проверки окружения служебного Python.
+
 Ниже показаны независимые примеры для вымышленных потоков.
 
 ```text
@@ -407,7 +422,16 @@ ETL_ADMIN {"project":"crm","postgres":"dwh","status":"failed","messages":["crm__
 ETL_SYNC {"project":"crm","postgres":"dwh","status":"rolled_back","messages":["crm__orders — apply / delete_check — key_cols — проверьте передачу всех частей ключа в Oracle query при поиске по порции ключей (SQLSTATE P0001)."]}
 ETL_ADMIN {"project":"crm","postgres":"dwh","status":"failed","messages":["группа — check / registration — регистрация уже зафиксирована (COMMIT), сверка не пройдена. Допуск не выдан. Устраните причину и повторите check.","crm__orders — check / pushdown — валидатор не поддерживает WITH в определении VIEW. Используйте простой SELECT."]}
 ETL_ADMIN {"project":"crm","postgres":"dwh","status":"failed","messages":["crm__clients — check / registration — поле retention_interval отличается от конфигурации. Сверьте YAML и регистрацию."]}
+ETL_SYNC {"project":"crm","postgres":"dwh","status":"failed","messages":["crm__clients — sync / retention — несколько владельцев retention. Оставьте одного владельца общей цели.","crm__older — sync / retention — несколько владельцев retention. Оставьте одного владельца общей цели."]}
+ETL_ADMIN {"project":"crm","postgres":"dwh","status":"unavailable","message":"crm/etl/config — проверьте integrations.base.yaml, envs/dev.yaml и политику","messages":["crm__orders — preview / policy — политика не разрешает поток. Сверьте направление, объекты и маршрут проекта."]}
+ETL_ADMIN {"project":"metadata","postgres":"metadata","status":"busy","messages":["цикл — check / registration — Уже выполняется сверка регистрации в metastore. Дождитесь её завершения."]}
+ETL_SYNC {"project":"metadata","postgres":"metadata","status":"failed","messages":["цикл — sync / dependencies — Проверьте psycopg2-binary>=2.9.9,<3 и pglast>=7,<8"]}
+ETL_ADMIN {"project":"crm","postgres":"dwh","status":"failed","messages":["crm__history — generate_ddl / load_cols — сократите load_cols. Вместе со служебными полями допустимо не более 1600 колонок."]}
 ```
+
+Для `generate_ddl` учитывайте две служебные колонки в `History-generation`
+и три в `History-diff`. Остаются соответственно 1598 и 1597 колонок проекции.
+Успешная операция возвращает проект DDL без выполнения.
 
 1. `preview` читает объекты и состояние. Сверьте перечисленные поля с YAML.
    Запись в БД, пауза и смена поколения не выполняются. Полную передачу

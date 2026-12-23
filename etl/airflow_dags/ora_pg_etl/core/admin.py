@@ -10,6 +10,7 @@ import sys
 import warnings
 
 from . import reconcile, runtime
+from .scripts.project_config import rejection_messages
 
 _DAG = "ora_pg_etl_admin"
 _TASK = "admin"
@@ -85,6 +86,13 @@ def _database(operation):
     return project_db
 
 
+def _dependency_message(*, managed):
+    message = "Проверьте psycopg2-binary>=2.9.9,<3"
+    if managed:
+        message += " и pglast>=7,<8"
+    return message
+
+
 def _execute(dags_root, run_id):
     snapshot = runtime.parse_projects(dags_root)
     run = runtime._check_run(snapshot.binding, _DAG, _TASK, run_id, _FIELDS)
@@ -95,8 +103,11 @@ def _execute(dags_root, run_id):
         if item.errors:
             name = item.project if re.fullmatch(r"[A-Za-z0-9_.-]+", item.project) else "metadata"
             reason = _unavailable(item, snapshot.env)
-            _report(project=name, postgres="metadata", status="unavailable", message=reason,
-                    messages=[f"группа — {operation} / policy — {reason}"])
+            reports = rejection_messages(item, operation) or (
+                ("metadata", (f"группа — {operation} / policy — {reason}",)),)
+            for database_name, messages in reports:
+                _report(project=name, postgres=database_name, status="unavailable",
+                        message=reason, messages=messages)
     selected = [f for f in snapshot.flows if f.project == project and flow_id in (None, f.table.id)
                 and postgres in (None, f.postgres)]
     if not selected:
@@ -129,9 +140,7 @@ def _execute(dags_root, run_id):
     try:
         database = _database("check" if managed else operation)
     except (ImportError, ValueError):
-        message = "Проверьте psycopg2-binary>=2.9.9,<3"
-        if managed:
-            message += " и pglast>=7,<8"
+        message = _dependency_message(managed=managed)
         for name in dict.fromkeys(f.postgres for f in selected):
             _report(project=project, postgres=name, status="failed", messages=[f"группа — {operation} / dependencies — {message}"])
         raise _Rejected("Нет зависимостей административной операции") from None
@@ -146,7 +155,10 @@ def _execute(dags_root, run_id):
         # Ручное применение использует те же паузы и подтверждения, что и sync.
         from .sync import manage
 
-        groups = manage(snapshot, database, _connect, operation=operation, **scope)
+        try:
+            groups = manage(snapshot, database, _connect, operation=operation, **scope)
+        except Exception:
+            raise _Rejected("Цикл регистрации прерван. Проверьте журнал задачи") from None
     else:
         groups = database.run_groups(operation, snapshot.flows, snapshot.policy, _connect, **scope)
     for group in groups:

@@ -4,6 +4,8 @@ from psycopg2 import sql
 
 from .config import TableConfig
 from .config_db import DatabaseError, ddl_columns, group_rule, transaction
+from .diagnostics import Issue
+from .project_config import diagnostic_id
 
 
 def generate_ddl(table: TableConfig, *, connect, grant) -> str:
@@ -32,6 +34,8 @@ def generate_ddl(table: TableConfig, *, connect, grant) -> str:
         if table.write_mode == "diff_append":
             definitions.append(sql.SQL('"row_hash" text NOT NULL'))
         if table.write_mode in ("generation", "diff_append") and len(definitions) > 1600:
-            raise DatabaseError("load_cols — вместе со служебными полями допустимо не более 1600 колонок")
+            issue = Issue("load_cols", "ddl_column_limit", "load_cols")
+            key = diagnostic_id(rule.project, table.id)
+            raise DatabaseError(issue, failures={key: [issue]} if key else None)
         return sql.SQL("CREATE TABLE {} (\n    {}\n);").format(
             target, sql.SQL(",\n    ").join(definitions)).as_string(cur)

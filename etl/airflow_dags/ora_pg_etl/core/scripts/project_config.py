@@ -10,6 +10,7 @@ from yaml.nodes import MappingNode, Node, SequenceNode
 
 from . import config, access_policy as access
 from .config import ConfigError, Planning, TableConfig
+from .diagnostics import Issue, message
 
 
 ENVIRONMENTS = ("DEV", "STAGE", "PROD")
@@ -35,6 +36,37 @@ class ProjectIntegration:
     def retention_task_id(self) -> str:
         """Имя задачи в общем DAG очистки при наличии правила хранения."""
         return f"clean_{self.table.id}"
+
+
+@dataclass(frozen=True)
+class _Rejection:
+    postgres: str
+    flow_id: str | None
+    issue: Issue
+
+
+class _ConnectionRejected(ConfigError):
+    """Отказ до построения ProjectIntegration. Текст ошибки нужен только offline."""
+
+    def __init__(self, detail, rejections):
+        super().__init__(detail)
+        self.rejections = rejections
+
+
+def confirmed_database(policy, project, env, postgres):
+    """Возвращает логическое имя только из правила этой среды и проекта."""
+    return next((rule.postgres for rule in policy
+                 if (rule.project, rule.env, rule.postgres) == (project, env, postgres)), "metadata")
+
+
+def diagnostic_id(project, flow_id):
+    """Проверяет полный ID для журнала даже при отказе до валидации DAG."""
+    prefix = f"{project}__"
+    if isinstance(flow_id, str) and _NAME.fullmatch(flow_id) and flow_id.startswith(prefix):
+        short = flow_id.removeprefix(prefix)
+        if short and len(f"DAG:{project}_load_{short}") <= 250:
+            return flow_id
+    return None
 
 
 def _paths(project: str, env: str, directory: Path) -> tuple[Path, Path]:
@@ -155,7 +187,10 @@ def _connections(
                 access.connection_rule(policy, project=project, env=env, postgres=name,
                                        conn_id=runner, admin_conn_id=admin, role_mode=role_mode)
             except access.PolicyError as exc:
-                raise ConfigError(f"{where}: {exc}") from None
+                database = confirmed_database(policy, project, env, name)
+                reasons = tuple(_Rejection(database, diagnostic_id(project, key), Issue("policy", "policy_connection"))
+                                for key in users.get(name, (None,)))
+                raise _ConnectionRejected(f"{where}: {exc}", reasons) from None
         result[name] = runner, admin, role_mode
     return result
 
@@ -216,21 +251,18 @@ def load_project(project: str, env: str, config_dir: str | Path, *, policy=None)
         raise ConfigError(f"{context}: config_dir: требуется путь") from None
     try:
         return _load(project, env, directory, policy)
+    except _ConnectionRejected as exc:
+        raise _ConnectionRejected(f"{context}: {exc}", exc.rejections) from None
     except ConfigError as exc:
         raise ConfigError(f"{context}: {exc}") from None
 
 
-def name_conflicts(flows: Iterable[ProjectIntegration]) -> dict[str, tuple[str, ...]]:
-    """Возвращает сообщения для всех проектов с совпадением id или dag_id.
-
-    Передавайте все записи поставки, включая выключенные. Один и тот же
-    поток в разных средах одного проекта занимает имя один раз.
-    """
+def conflicting_names(flows):
+    """Возвращает пары из записи с конфликтом имён и пояснения только для offline."""
     owners = defaultdict(list)
     for flow in flows:
         owners["id", flow.table.id].append(flow)
         owners["dag_id", flow.dag_id].append(flow)
-    errors = defaultdict(list)
     for (field, name), entries in owners.items():
         ids = {(flow.project, flow.table.id) for flow in entries}
         if field == "dag_id" and name in SERVICE_DAGS:
@@ -240,11 +272,53 @@ def name_conflicts(flows: Iterable[ProjectIntegration]) -> dict[str, tuple[str, 
         else:
             continue
         for flow in entries:
-            errors[flow.project].append(
+            yield flow, (
                 f"проект {flow.project}, среда {flow.env}: {flow.project}/etl/config/integrations.base.yaml: "
                 f"поток {flow.table.id}: {field} {name}: {issue}"
             )
+
+
+def name_conflicts(flows: Iterable[ProjectIntegration]) -> dict[str, tuple[str, ...]]:
+    """Возвращает сообщения для всех проектов с совпадением id или dag_id.
+
+    Передавайте все записи поставки, включая выключенные. Один и тот же
+    поток в разных средах одного проекта занимает имя один раз.
+    """
+    errors = defaultdict(list)
+    for flow, detail in conflicting_names(flows):
+        errors[flow.project].append(detail)
     return {project: tuple(messages) for project, messages in errors.items()}
+
+
+def target_conflicts(flows, *, grants=None):
+    """Для одной физической цели выдаёт поток, код отказа и пояснение offline.
+
+    При разборе проекта проверяет также направление. При прямом запросе
+    run_groups проверяет владельцев по переданным допускам.
+    """
+    owners = [flow for flow in flows if flow.table.retention_col is not None]
+    if grants is None:
+        conflict = len(owners) > 1
+        incompatible = any(f.table.direction != "oracle2pg" for f in flows)
+    else:
+        incompatible = False
+        try:
+            access.verify_retention(grants[f.table.id] for f in flows)
+            conflict = False
+        except access.PolicyError:
+            conflict = True
+    if conflict:
+        for flow in owners:
+            yield flow, Issue("retention", "retention_owners"), "несколько владельцев retention"
+    if owners and (incompatible or any(f.table.write_mode != "upsert" for f in flows)):
+        for flow in flows:
+            yield flow, Issue("retention", "retention_incompatible"), "несовместимая цель retention"
+    if len(flows) > 1 and any(f.table.checks_keys for f in flows):
+        for flow in flows:
+            yield flow, Issue("delete_check", "delete_shared"), "сверка удалений требует отдельной цели"
+    if len(flows) > 1 and any(f.table.profile == "History-generation" for f in flows):
+        for flow in flows:
+            yield flow, Issue("target", "history_shared"), "History-generation требует отдельной цели"
 
 
 @dataclass(frozen=True)
@@ -255,6 +329,15 @@ class Project:
     config_dir: Path
     flows: tuple[ProjectIntegration, ...]
     errors: tuple[str, ...] = ()
+    rejections: tuple[_Rejection, ...] = ()
+
+
+def rejection_messages(item: Project, operation: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Группирует подтверждённые причины для служебных DAG. Без них возвращает пустой кортеж."""
+    groups = defaultdict(list)
+    for reason in item.rejections:
+        groups[reason.postgres].append(message(operation, reason.issue, reason.flow_id))
+    return tuple((name, tuple(messages)) for name, messages in groups.items())
 
 
 def grant_for(policy, flow: ProjectIntegration, direction=None) -> access.Grant:
@@ -288,6 +371,7 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
     if env not in ENVIRONMENTS:
         raise ConfigError("Неизвестная среда")
     issues = defaultdict(list)
+    rejections = defaultdict(list)
     if only is not None:
         names = {only}
     else:
@@ -313,6 +397,8 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
             rows = load_project(name, env, root / name / "etl/config", policy=policy)
         except ConfigError as exc:
             issues[name].append(str(exc))
+            if isinstance(exc, _ConnectionRejected):
+                rejections[name].extend(exc.rejections)
             continue
         grants = []
         for flow in rows:
@@ -321,26 +407,18 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
             except access.PolicyError as exc:
                 # ID уже проверен в _rows. Значения Connection и YAML не выводим.
                 issues[name].append(f"{flow.table.id}: {exc}")
+                rejections[name].append(_Rejection(flow.postgres, flow.table.id, Issue("policy", "policy_flow")))
         if issues[name]:
             continue
         entries[name] = rows
         for flow, grant in zip(rows, grants):
             targets[grant.rule.identity, grant.target].append(flow)
-    for key, errors in name_conflicts(f for group in entries.values() for f in group).items():
-        issues[key].extend(errors)
+    for flow, detail in conflicting_names(f for group in entries.values() for f in group):
+        issues[flow.project].append(detail)
+        rejections[flow.project].append(_Rejection(flow.postgres, flow.table.id, Issue("policy", "policy_names")))
     for group in targets.values():
-        owners = [f for f in group if f.table.retention_col is not None]
-        if len(owners) > 1:
-            for flow in owners:
-                issues[flow.project].append(f"{flow.table.id}: несколько владельцев retention")
-        if owners and any(f.table.direction != "oracle2pg" or f.table.write_mode != "upsert" for f in group):
-            for flow in group:
-                issues[flow.project].append(f"{flow.table.id}: несовместимая цель retention")
-        if len(group) > 1 and any(f.table.checks_keys for f in group):
-            for flow in group:
-                issues[flow.project].append(f"{flow.table.id}: сверка удалений требует отдельной цели")
-        if len(group) > 1 and any(f.table.profile == "History-generation" for f in group):
-            for flow in group:
-                issues[flow.project].append(f"{flow.table.id}: History-generation требует отдельной цели")
+        for flow, issue, detail in target_conflicts(group):
+            issues[flow.project].append(f"{flow.table.id}: {detail}")
+            rejections[flow.project].append(_Rejection(flow.postgres, flow.table.id, issue))
     return tuple(Project(name, root / name / "etl/config", () if issues[name] else entries[name],
-                         tuple(issues[name])) for name in sorted(names))
+                         tuple(issues[name]), tuple(rejections[name])) for name in sorted(names))

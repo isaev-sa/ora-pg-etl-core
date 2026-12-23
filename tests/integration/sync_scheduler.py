@@ -1,6 +1,7 @@
 """Диагностика служебных DAG на отдельной копии XE с запущенным scheduler."""
 
 import argparse
+from datetime import datetime
 import inspect
 from io import StringIO
 import json
@@ -154,29 +155,113 @@ def _key_failures():
     assert meta("SELECT is_paused FROM dag WHERE dag_id='crm_load_sd_keys'") == "t"
 
 
+def _stale_probe():
+    # Отдельный процесс читает фактическую TI и вызывает только функцию
+    # фабрики. Не запускаем TI повторно и не меняем её состояние.
+    import sys
+    from unittest.mock import patch
+
+    from airflow.exceptions import AirflowFailException
+    from airflow.models import TaskInstance
+    from airflow.providers.postgres.hooks.postgres import PostgresHook
+    from airflow.utils.session import create_session
+    from ora_pg_etl.core import factory
+
+    dag, run, flow, reason = sys.argv[1:]
+    with create_session() as session:
+        ti = session.query(TaskInstance).filter_by(dag_id=dag, run_id=run, task_id="load", state="failed").one()
+        # Логирование Hook может быть отключено. Даже попытка обращения к БД
+        # должна провалить пробу независимо от текста журнала.
+        with (patch.object(PostgresHook, "get_conn", side_effect=AssertionError) as hook,
+              patch.object(factory, "run_load", side_effect=AssertionError) as load):
+            try:
+                factory._execute_load(project="crm", flow_id=flow, config_dir="/opt/airflow/dags/crm/etl/config", ti=ti)
+            except AirflowFailException as exc:
+                assert str(exc) == reason
+            else:
+                raise AssertionError("Ожидался отказ из-за смены привязки")
+            hook.assert_not_called()
+            load.assert_not_called()
+    print("STALE VERIFIED")
+
+
+def _stale_evidence(flow, dag, queued, original, current):
+    reason = "Среда или версия поставки не совпадает с исходным DagRun"
+    output = _task_log(dag, queued, "load")
+    _assert_private(output)
+    assert any(line.endswith(f"AirflowFailException: {reason}") for line in output.splitlines())
+    assert "Using connection ID" not in output and "CALL" not in output
+    assert "Недоступна подтверждённая версия потока" not in output
+    label, start, end = json.loads(meta(f"""
+        SELECT json_build_array(task_display_name, start_date, end_date)
+        FROM task_instance WHERE dag_id='{dag}' AND run_id='{queued}' AND task_id='load'
+          AND try_number=1 AND state='failed'"""))
+    assert label == original != current
+    start, end = datetime.fromisoformat(start), datetime.fromisoformat(end)
+    assert start <= end
+    assert not meta(f"""SELECT 1 FROM variable WHERE starts_with(key,'etl_reconcile_')
+                        AND val::json->>'flow_id'='{flow}' AND val::json->>'run_id'='{queued}'""")
+
+    # В etl.run_log нет идентификатора Airflow. На новом потоке с суточным
+    # cron возможна только первая плановая загрузка. При max_active_runs=1
+    # её интервал не должен пересекаться со старой попыткой даже частично.
+    rows = pg(f"""SELECT json_build_array(run_id,started_at,finished_at,status,jsonb_array_length(steps))
+                  FROM etl.run_log WHERE id='{flow}';""").splitlines()
+    assert len(rows) <= 1
+    if rows:
+        number, first, last, status, steps = json.loads(rows[0])
+        assert status == "ok" and steps > 0
+        first, last = datetime.fromisoformat(first), datetime.fromisoformat(last)
+        assert last < start or end < first
+        # COMMIT виден в dwh чуть раньше, чем Airflow запишет успех задачи.
+        scheduled_task = f"""
+            SELECT json_build_array(t.run_id,t.task_display_name,t.start_date,t.end_date)
+            FROM task_instance t JOIN dag_run d USING (dag_id,run_id)
+            WHERE t.dag_id='{dag}' AND t.task_id='load' AND d.run_type='scheduled'
+              AND t.state='success' AND t.try_number=1"""
+        scheduled, name, before, after = json.loads(wait("scheduled task", lambda: meta(scheduled_task)))
+        assert name == current and scheduled != queued
+        assert datetime.fromisoformat(before) <= first <= last <= datetime.fromisoformat(after)
+        log("scheduled load", run=scheduled, pg_run=number)
+
+    stderr = StringIO()
+    try:
+        result = execute("airflow", "python", "-", dag, queued, flow, reason,
+                         sql=inspect.getsource(_stale_probe) + "\n_stale_probe()", stderr_log=stderr)
+    except AssertionError:
+        raise AssertionError("Ошибка независимой проверки привязки") from None
+    _assert_private(result)
+    _assert_private(stderr.getvalue())
+    assert "STALE VERIFIED" in result
+    log("stale task blocked", run=queued, reason=reason, scheduled_loads=len(rows))
+
+
 def _stale_run(rows):
     # Задача в очереди сохраняет поколение до изменения YAML. Проверяем её
     # отказ отдельно от возможного первого планового запуска после снятия паузы.
     flow, dag = "crm__sd_keys", "crm_load_sd_keys"
     generation = version(flow)
-    parsed(dag, expected=probe("crm_labels")[dag])
+    original = parsed(dag, expected=probe("crm_labels")[dag])
     queued = trigger(dag, queued=True)
-    assert meta(f"SELECT state FROM dag_run WHERE run_id='{queued}'") == "queued"
+    assert meta(f"""SELECT t.task_display_name FROM task_instance t JOIN dag_run d USING (dag_id,run_id)
+                    WHERE t.dag_id='{dag}' AND t.run_id='{queued}' AND t.task_id='load'
+                      AND d.run_type='manual' AND d.state='queued'""") == original
     write(CRM, [row | {"safety_lag": "8 minutes"} if row["id"] == flow else row for row in rows])
     labels = probe("crm_labels")
     for service in (ADMIN, SYNC):
         parsed(service, expected=labels[service])
     _admin("apply", flow, "committed")
-    assert record(flow)["generation"] != generation
+    registration = record(flow)
+    assert registration["phase"] == "ready" and registration["generation"] != generation
+    current = parsed(dag, expected=probe("crm_labels")[dag])
+    assert current != original
     assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
     pause(dag, False)
     try:
         finished(dag, queued, "failed")
-        output = _task_log(dag, queued, "load")
-        assert "версия" in output and "Using connection ID" not in output
-        log("stale task blocked", run=queued)
     finally:
         pause(dag)
+    _stale_evidence(flow, dag, queued, original, current)
 
 
 def _post_commit():
