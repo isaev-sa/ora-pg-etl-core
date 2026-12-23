@@ -298,7 +298,31 @@ def _lookup(cur, name, field):
     return oid, sql.Identifier(schema, table), kind, usage
 
 
-def _relation(cur, name, field, *, local_project=None, flow_id=None):
+def _lock_local_view(cur, table, oid, identifier, project):
+    with sql_stage("relations", "source"):
+        modes = table.profile, table.load_mode, table.write_mode, table.delete_check_mode
+        if modes != ("State-replace", "full", "replace", "none"):
+            # Как в CALL, ядро отклоняет тип источника до разбора представления
+            # и проверки цели. Передаём входной профиль, даже если ID уже занят.
+            source = dict(id=table.id, source=oid, profile=table.profile, load_mode=table.load_mode,
+                          write_mode=table.write_mode, delete_check_mode=table.delete_check_mode)
+            cur.execute("""
+                SELECT etl.validate_pg2oracle(c)
+                FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+                WHERE c.source = to_regclass(%s)
+            """, (Json(source), table.source))
+            _require(cur.fetchone(), "source", "object_changed")
+            # При расхождении с правилами ядра разбирать источник небезопасно.
+            raise DatabaseError(Issue("source", "db_error", "source"))
+
+        _require(identifier.strings[0] == project, "source", "view_project")
+        # Без предварительной проверки разбор запроса к базе MV с RLS
+        # оборвётся общей ошибкой прав. После ожидания всё проверяется снова.
+        cur.execute("SELECT etl.validate_local_view(%s, %s::oid)", (table.id, oid))
+        cur.execute("SELECT etl.lock_local_view(%s::oid)", (oid,))
+
+
+def _relation(cur, name, field, *, local_project=None, table=None):
     oid, identifier, kind, usage = _lookup(cur, name, field)
     _require(oid, field, "object_missing")
     _require(usage, field, "schema_usage")
@@ -307,12 +331,7 @@ def _relation(cur, name, field, *, local_project=None, flow_id=None):
     # Разбор удерживает AccessShareLock и для foreign table, где LOCK TABLE
     # недоступен. Проверяем OID после возможного ожидания параллельного DDL.
     if local_project is not None and kind in ("v", "m"):
-        _require(identifier.strings[0] == local_project, field, "view_project")
-        # Без предварительной проверки разбор запроса к базе MV с RLS
-        # оборвётся общей ошибкой прав. После ожидания всё проверяется снова.
-        with sql_stage("relations", "source"):
-            cur.execute("SELECT etl.validate_local_view(%s, %s::oid)", (flow_id, oid))
-            cur.execute("SELECT etl.lock_local_view(%s::oid)", (oid,))
+        _lock_local_view(cur, table, oid, identifier, local_project)
     elif field == "source" and kind != "f":
         try:
             cur.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(identifier))
@@ -611,7 +630,7 @@ def _project(cur, table, ids, grant):
     values = asdict(table)
     with sql_stage("source", "source"):
         values["source"], src = _relation(
-            cur, table.source, "source", flow_id=table.id,
+            cur, table.source, "source", table=table,
             local_project=grant.rule.project if table.direction == "pg2oracle" else None,
         )
     with sql_stage("target", "target"):

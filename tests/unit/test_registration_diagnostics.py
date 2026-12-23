@@ -14,10 +14,12 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import psycopg2
+from psycopg2 import sql
 
 from etl.airflow_dags.ora_pg_etl.core import admin, runtime, sync
 from etl.airflow_dags.ora_pg_etl.core.scripts import apply_config, check_db, config_db, project_db
 from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import PolicyError
+from etl.airflow_dags.ora_pg_etl.core.scripts.config import TableConfig
 from etl.airflow_dags.ora_pg_etl.core.scripts.diagnostics import Issue, message, sql_issue
 
 
@@ -43,6 +45,38 @@ class DriverFailure(psycopg2.Error):
 
 
 class Causes(unittest.TestCase):
+    def test_rejected_view_stops_before_parse_and_preserves_sql_diagnostics(self):
+        table = TableConfig("crm__export", "crm.export", "oracle_crm.results", "State-full",
+                            "full", "upsert", "none", "pg2oracle", key_cols=("id",))
+        grant = SimpleNamespace(rule=SimpleNamespace(project="crm"))
+        identifier = sql.Identifier("crm", "export")
+        for kind in ("v", "m"):
+            for failure, expected in (
+                (DriverFailure("P0001", "etl_source_kind"), Issue("source", "source_kind", "source", "P0001")),
+                (DriverFailure("42501"), Issue("relations", "db_error", None, "42501")),
+                (None, Issue("source", "object_changed", "source")),
+            ):
+                with self.subTest(kind=kind, issue=expected):
+                    def execute(query, params):
+                        # При прежнем порядке проверок VIEW без ONLY скрывал запрет по типу.
+                        if "etl.validate_local_view" in query:
+                            raise DriverFailure("P0001", "etl_view_expression")
+                        self.assertIn("etl.validate_pg2oracle", query)
+                        self.assertIn("WHERE c.source = to_regclass(%s)", " ".join(query.split()))
+                        self.assertEqual((params[0].adapted["source"], params[1]), (42, table.source))
+                        if failure:
+                            raise failure
+
+                    cur = MagicMock()
+                    cur.execute.side_effect = execute
+                    # При подмене OID между поиском и валидацией нет строки и SQLSTATE.
+                    cur.fetchone.return_value = None
+                    with (patch.object(config_db, "_lookup", return_value=(42, identifier, kind, True)),
+                          self.assertRaises(config_db.DatabaseError) as caught):
+                        config_db._project(cur, table, [table.id], grant)
+                    self.assertEqual(caught.exception.issue, expected)
+                    cur.execute.assert_called_once()
+
     def test_same_state_has_distinct_stage_parameter_and_action(self):
         for origin, tag, stage, field, action in (
             ("relations", "view_schema", "source", "source", "filter_schemas"),
