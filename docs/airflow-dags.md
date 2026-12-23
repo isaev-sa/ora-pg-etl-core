@@ -426,10 +426,17 @@ ETL_SYNC {"project":"crm","postgres":"dwh","status":"failed","messages":["crm__c
 ETL_ADMIN {"project":"crm","postgres":"dwh","status":"unavailable","message":"crm/etl/config — проверьте integrations.base.yaml, envs/dev.yaml и политику","messages":["crm__orders — preview / policy — политика не разрешает поток. Сверьте направление, объекты и маршрут проекта."]}
 ETL_ADMIN {"project":"metadata","postgres":"metadata","status":"busy","messages":["цикл — check / registration — Уже выполняется сверка регистрации в metastore. Дождитесь её завершения."]}
 ETL_SYNC {"project":"metadata","postgres":"metadata","status":"failed","messages":["цикл — sync / dependencies — Проверьте psycopg2-binary>=2.9.9,<3 и pglast>=7,<8"]}
+ETL_ADMIN {"project":"crm","postgres":"dwh","status":"failed","messages":["crm__clients — generate_ddl / source — привязка Oracle не соответствует разрешению проекта. Сверьте объект и маршрут FDW."]}
 ETL_ADMIN {"project":"crm","postgres":"dwh","status":"failed","messages":["crm__history — generate_ddl / load_cols — сократите load_cols. Вместе со служебными полями допустимо не более 1600 колонок."]}
 ```
 
-Для `generate_ddl` учитывайте две служебные колонки в `History-generation`
+При отказе `generate_ddl` по полному ID проверьте указанный объект или поле
+проекции. На этапе `source` проверяется и привязка Oracle. Ошибки периода
+сверки относятся к `delete_check`, периода хранения — к `retention`.
+При потере сеанса или неподтверждённом завершении транзакции чтения
+сообщение относится ко всей группе. Проверьте подключение и повторите запрос.
+
+При расчёте ширины таблицы учитывайте две служебные колонки в `History-generation`
 и три в `History-diff`. Остаются соответственно 1598 и 1597 колонок проекции.
 Успешная операция возвращает проект DDL без выполнения.
 

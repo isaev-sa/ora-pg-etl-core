@@ -484,11 +484,27 @@ def _check_primary_key(cur, src, keys):
     # Разбор ORDER BY требует стандартного порядка B-tree для каждого
     # типа ключа. PREPARE без EXECUTE не планирует чтение удалённых строк.
     names = sql.SQL(", ").join(map(sql.Identifier, keys))
+    cur.execute(sql.SQL("PREPARE etl_ddl_key AS SELECT FROM {} ORDER BY {}").format(src, names))
+    cur.execute("DEALLOCATE etl_ddl_key")
+
+
+def _ddl_period(cur, stage, mode, interval):
+    # Оба периода проверяет одна функция. При сверке удалений её метки
+    # относятся к delete_check, как и в etl.validate_delete_check.
     try:
-        cur.execute(sql.SQL("PREPARE etl_ddl_key AS SELECT FROM {} ORDER BY {}").format(src, names))
-        cur.execute("DEALLOCATE etl_ddl_key")
+        cur.execute("SELECT etl.retention_bound(%s, %s::interval, statement_timestamp())", (mode, interval))
     except psycopg2.Error as exc:
-        raise DatabaseError(sql_issue(exc, "key_cols", "key_cols")) from None
+        if lost_session(exc):
+            raise
+        issue = sql_issue(exc, "retention")
+        if issue.reason not in {"retention_mode", "retention_interval", "retention_calendar"}:
+            issue = Issue(stage, "db_error", sqlstate=issue.sqlstate)
+        elif stage == "delete_check":
+            if issue.reason == "retention_mode":
+                issue = Issue(stage, "delete_period_mode", "delete_check_period_mode", issue.sqlstate)
+            else:
+                issue = Issue(stage, "delete_interval", "delete_check_interval", issue.sqlstate)
+        raise DatabaseError(issue) from None
 
 
 def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict[str, str]]:
@@ -499,32 +515,41 @@ def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict
     """
     if table.direction != "oracle2pg":
         raise DatabaseError("Генератор поддерживает только oracle2pg, DDL для pg2oracle недоступен")
-    source, src = _relation(cur, table.source, "source")
-    cur.execute("SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = %s)", (source,))
-    _require(cur.fetchone()[0], "source", "fdw_route")
+    with sql_stage("source", "source"):
+        source, src = _relation(cur, table.source, "source")
+        cur.execute("SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid = %s)", (source,))
+        _require(cur.fetchone()[0], "source", "fdw_route")
     row = asdict(table)
     row["source"] = source
-    target, dst, kind, _ = _lookup(cur, table.target, "target")
-    _binding(cur, row, src, dst, grant)
+    with sql_stage("target", "target"):
+        target, dst, kind, _ = _lookup(cur, table.target, "target")
+    with sql_stage("source", "source"):
+        try:
+            _binding(cur, row, src, dst, grant)
+        except PolicyError:
+            raise DatabaseError(Issue("source", "catalog_binding", "source")) from None
     _require(kind in (None, "r"), "target", "target_kind")
 
     # Пока цели нет, пересечение источника с самим собой сохраняет порядок
     # источника и использует тот же перечень исключений, что и etl.load.
     cols = table.load_cols
     if cols is None:
-        cur.execute("""
-            SELECT a.attname FROM jsonb_populate_record(NULL::etl.table_config, %s) c
-            CROSS JOIN LATERAL etl.projected_attributes(c) a ORDER BY a.attnum
-        """, (Json(dict(source=source, target=target or source)),))
-        cols = tuple(name for name, in cur)
+        with sql_stage("load_cols", "load_cols"):
+            cur.execute("""
+                SELECT a.attname FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+                CROSS JOIN LATERAL etl.projected_attributes(c) a ORDER BY a.attnum
+            """, (Json(dict(source=source, target=target or source)),))
+            cols = tuple(name for name, in cur)
         # В READ COMMITTED между поиском и пересечением цель могли
         # переименовать и заменить. Не печатаем поля чужого OID.
-        if _lookup(cur, table.target, "target")[0] != target:
-            raise DatabaseError(Issue("target", "object_changed"))
+        with sql_stage("target", "target"):
+            if _lookup(cur, table.target, "target")[0] != target:
+                raise DatabaseError(Issue("target", "object_changed"))
     _require(cols, "load_cols", "load_cols")
     _require(set(table.key_cols or ()).issubset(cols), "key_cols", "key_cols")
 
-    attrs = _source_columns(cur, source, src)
+    with sql_stage("load_cols", "load_cols"):
+        attrs = _source_columns(cur, source, src)
     for name in cols:
         _require(name in attrs, "load_cols", "load_cols")
         # Представление допускает такие псевдонимы, а локальная таблица уже
@@ -537,20 +562,20 @@ def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict
     for name in _reads(row, cols, attrs):
         _require(attrs[name].read, "source", "select")
     if table.write_mode == "upsert":
-        _check_primary_key(cur, src, table.key_cols)
+        with sql_stage("key_cols", "key_cols"):
+            _check_primary_key(cur, src, table.key_cols)
     if table.delete_check_col is not None:
         name = table.delete_check_col
         _require(name in cols and attrs[name].retention, "delete_check", "delete_col", "delete_check_col")
-        cur.execute("SELECT etl.retention_bound(%s, %s::interval, statement_timestamp())",
-                    (table.delete_check_period_mode, table.delete_check_interval))
+        _ddl_period(cur, "delete_check", table.delete_check_period_mode, table.delete_check_interval)
     if table.retention_col is not None:
         name = table.retention_col
         _require(name in cols and attrs[name].retention, "retention", "retention_col", "retention_col")
-        cur.execute("SELECT etl.retention_bound(%s, %s::interval, statement_timestamp())",
-                    (table.retention_mode, table.retention_interval))
-    cur.execute("SELECT isfinite(lag) AND lag >= interval '0' FROM (SELECT %s::interval lag) s",
-                (table.safety_lag,))
-    _require(cur.fetchone()[0] is not False, "safety_lag", "safety_lag")
+        _ddl_period(cur, "retention", table.retention_mode, table.retention_interval)
+    with sql_stage("safety_lag", "safety_lag"):
+        cur.execute("SELECT isfinite(lag) AND lag >= interval '0' FROM (SELECT %s::interval lag) s",
+                    (table.safety_lag,))
+        _require(cur.fetchone()[0] is not False, "safety_lag", "safety_lag")
     return dst, {name: attrs[name].typ for name in cols}
 
 

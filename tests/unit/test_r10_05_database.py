@@ -2,19 +2,24 @@
 
 from dataclasses import replace
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+
+import psycopg2
 
 from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import PolicyError, load_policy
 from etl.airflow_dags.ora_pg_etl.core.scripts.apply_config import apply
 from etl.airflow_dags.ora_pg_etl.core.scripts.config_db import DatabaseError, transaction
+from etl.airflow_dags.ora_pg_etl.core.scripts.diagnostics import Issue, message
 from etl.airflow_dags.ora_pg_etl.core.scripts.generate_ddl import generate_ddl
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import grant_for, load_project
-from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import read_session, run_groups
+from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import GroupResult, read_session, run_groups
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests/fixtures/r10"
@@ -22,6 +27,151 @@ POLICY = load_policy(FIXTURES / "03/policy.json")
 FLOWS = tuple(f for name in ("crm", "billing")
               for f in load_project(name, "DEV", FIXTURES / "02/shared" / name / "etl/config"))
 CRM, RESULTS, BILLING, PAYMENTS, BALANCES = FLOWS
+
+
+class DdlFailure(psycopg2.Error):
+    pgcode = diag = None
+
+    def __init__(self, state, constraint=None):
+        super().__init__("private SQL")
+        self.pgcode = state
+        self.diag = SimpleNamespace(constraint_name=constraint, context="private context")
+
+
+class TestDdlColumns(unittest.TestCase):
+    def _run(self, query=None, failure=None, occurrence=1, *, flow_id=CRM.table.id,
+             end=None, lag=True, columns=("id", "updated_at"), watermark=CRM.table.watermark_col):
+        from etl.airflow_dags.ora_pg_etl.core.scripts import config_db
+
+        table = replace(CRM.table, id=flow_id, watermark_col=watermark, delete_check_mode="by_key_period",
+                        delete_check_col="updated_at", delete_check_interval="2 months")
+        connection = MagicMock()
+        cur = connection.cursor.return_value.__enter__.return_value
+        source = (1, "oracle_crm", "clients", "f", True)
+        target = (2, "crm", "clients", "r", True)
+        cur.fetchone.side_effect = [source, (1,), (True,), target, target, (32,), (lag,)]
+        cur.fetchall.side_effect = [[(True,)], [(1, "oracle_crm", "clients", "crm_read", "R10_CRM", "CLIENTS")]]
+        cur.__iter__.side_effect = [iter((name,) for name in columns),
+                                    iter([("id", "integer", True, False, False),
+                                          ("updated_at", "timestamp", True, True, True)])]
+
+        def execute(statement, params=None):
+            nonlocal occurrence
+            if query and query in str(statement):
+                occurrence -= 1
+                if not occurrence:
+                    raise failure
+
+        cur.execute.side_effect = execute
+        if end:
+            getattr(connection, end).side_effect = DdlFailure("08006")
+        with (patch.object(config_db, "_open_registration", return_value=(connection, "runner")),
+              patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner"),
+              patch.object(config_db.sql.Identifier, "as_string", lambda name, cur: ".".join(name.strings))):
+            result, = run_groups("generate_ddl", [replace(CRM, table=table)], POLICY, Mock(),
+                                 project="crm", flow_id=table.id)
+        if query:
+            self.assertEqual(occurrence, 0, query)
+            state = failure.pgcode
+            if isinstance(state, str) and re.fullmatch("[0-9A-Z]{5}", state):
+                self.assertTrue(result.messages[0].endswith(f" (SQLSTATE {state})."), result)
+            else:
+                self.assertNotIn("SQLSTATE", repr(result))
+        self.assertNotIn("private", repr(result))
+        connection.close.assert_called_once_with()
+        if end == "commit":
+            connection.commit.assert_called_once_with()
+            connection.rollback.assert_not_called()
+        else:
+            connection.rollback.assert_called_once_with()
+            connection.commit.assert_not_called()
+        return result
+
+    def _expected(self, issue, *, group=False, status="failed"):
+        key = None if group else CRM.table.id
+        return GroupResult("dwh", status, (message("generate_ddl", issue, key),), () if group else (key,))
+
+    def test_sql_failure_reports_only_the_confirmed_stage_and_id(self):
+        for query, occurrence, stage in (
+            ("parse_ident", 1, "source"), ("etl.oracle_sources", 1, "source"),
+            ("parse_ident", 2, "target"), ("pg_foreign_server", 1, "source"),
+            ("etl.projected_attributes", 1, "load_cols"), ("parse_ident", 3, "target"),
+            ("information_schema.columns", 1, "load_cols"), ("max_index_keys", 1, "key_cols"),
+            ("PREPARE etl_ddl_key", 1, "key_cols"), ("isfinite(lag)", 1, "safety_lag"),
+        ):
+            with self.subTest(query=query, occurrence=occurrence):
+                # Ни один из этих запросов не вызывает проверку уникальности ядра.
+                result = self._run(query, DdlFailure("P0001", "etl_key_unique"), occurrence)
+                self.assertEqual(result, self._expected(Issue(stage, "db_error", sqlstate="P0001")))
+
+    def test_empty_projection_missing_key_and_negative_lag(self):
+        for args, stage in ((dict(columns=()), "load_cols"), (dict(columns=("updated_at",)), "key_cols"),
+                            (dict(lag=False), "safety_lag")):
+            with self.subTest(stage=stage):
+                self.assertEqual(self._run(**args), self._expected(Issue(stage, stage)))
+
+    def test_integer_watermark_reports_flow_id(self):
+        self.assertEqual(self._run(watermark="id"), self._expected(Issue("watermark_col", "watermark_col")))
+
+    def test_period_failure_depends_on_the_caller(self):
+        # Оба запроса вызывают retention_bound, в том числе для сверки удалений.
+        for tag, field, deletion, delete_field in (
+            ("retention_mode", "retention_mode", "delete_period_mode", "delete_check_period_mode"),
+            ("retention_interval", "retention_interval", "delete_interval", "delete_check_interval"),
+            ("retention_calendar", "retention_interval", "delete_interval", "delete_check_interval"),
+        ):
+            for occurrence, issue in (
+                (1, Issue("delete_check", deletion, delete_field, "P0001")),
+                (2, Issue("retention", tag, field, "P0001")),
+            ):
+                with self.subTest(tag=tag, occurrence=occurrence):
+                    result = self._run("etl.retention_bound", DdlFailure("P0001", "etl_" + tag), occurrence)
+                    self.assertEqual(result, self._expected(issue))
+
+    def test_period_ignores_unrelated_tags_and_preserves_sqlstate(self):
+        for occurrence, stage in ((1, "delete_check"), (2, "retention")):
+            for state, tag in (("P0001", "etl_retention_select"), ("22015", "etl_retention_calendar")):
+                with self.subTest(stage=stage, state=state):
+                    result = self._run("etl.retention_bound", DdlFailure(state, tag), occurrence)
+                    self.assertEqual(result, self._expected(Issue(stage, "db_error", sqlstate=state)))
+
+    def test_lost_session_applies_to_group(self):
+        for query in ("PREPARE etl_ddl_key", "etl.retention_bound"):
+            with self.subTest(query=query):
+                result = self._run(query, DdlFailure("08006"))
+                self.assertEqual(result, self._expected(Issue("session", "session", sqlstate="08006"), group=True))
+
+    def test_key_failure_without_valid_sqlstate_distinguishes_lost_session(self):
+        for failure, lost in (
+            (psycopg2.InterfaceError("private session"), True),
+            (psycopg2.OperationalError("private session"), True),
+            (DdlFailure(None), False),
+            (DdlFailure("private-state"), False),
+        ):
+            with self.subTest(error=type(failure).__name__, has_code=failure.pgcode is not None):
+                result = self._run("PREPARE etl_ddl_key", failure)
+                issue = Issue("session", "session") if lost else Issue("key_cols", "db_error")
+                self.assertEqual(result, self._expected(issue, group=lost))
+
+    def test_unknown_end_supersedes_ddl_and_projection_failure(self):
+        for end, reason, args in (
+            ("commit", "unknown_read_end", {}),
+            ("rollback", "unknown_read_rollback", dict(columns=())),
+        ):
+            with self.subTest(end=end):
+                issue = Issue("transaction", reason, sqlstate="08006")
+                self.assertEqual(self._run(end=end, **args), self._expected(issue, group=True, status="unknown"))
+
+    def test_missing_policy_rejects_group_before_connection(self):
+        connect = Mock()
+        result, = run_groups("generate_ddl", [CRM], (), connect, project="crm", flow_id=CRM.table.id)
+        line = message("generate_ddl", Issue("policy", "policy"))
+        self.assertEqual(result, GroupResult("metadata", "rejected", (line,)))
+        connect.assert_not_called()
+
+    def test_source_failure_hides_invalid_id_passed_outside_yaml(self):
+        result = self._run("parse_ident", DdlFailure("42501"), flow_id="crm__private !")
+        self.assertEqual(result, self._expected(Issue("source", "db_error", sqlstate="42501"), group=True))
 
 
 class TestGroups(unittest.TestCase):
