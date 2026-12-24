@@ -213,7 +213,11 @@ def candidate(flow, policy, route=None):
     grant = config.grant_for(policy, flow)
     rule = grant.rule
     fact = None
-    if route is None and grant.direction == "pg2oracle":
+    if route and route.get("mode") == "current_fdw":
+        route = None
+    if rule.current_fdw:
+        route = grant.local_route()
+    elif route is None and grant.direction == "pg2oracle":
         fact = next(b for b in rule.writes if b.relation == grant.target)
     elif route is not None:
         fact = access.Binding(tuple(route["relation"]), route["server"], route["schema"], route["table"])
@@ -239,7 +243,14 @@ def candidate(flow, policy, route=None):
 
 def _decode(row, env):
     record = Record(**json.loads(row.val))
-    if record.route is not None:
+    if isinstance(record.route, dict) and record.route.get("mode") == "current_fdw":
+        route = record.route
+        if (set(route) != {"mode", "source", "target", "direction"}
+                or route["direction"] not in {"oracle2pg", "pg2oracle"}
+                or not all(isinstance(route[k], list) and len(route[k]) == 2
+                           and all(isinstance(p, str) and p for p in route[k]) for k in ("source", "target"))):
+            raise ConfigError("Повреждены имена объектов регистрации")
+    elif record.route is not None:
         route = record.route
         if (not isinstance(route, dict) or not isinstance(route.get("relation"), list)
                 or len(route["relation"]) != 2 or not all(isinstance(part, str) for part in route["relation"])
@@ -464,7 +475,8 @@ def verify_registered_route(cursor, route):
 
     cursor.execute("""
         SELECT registered_route = %s::pg_catalog.jsonb
-           AND registered_route = etl.flow_route(source, target, direction)
+           AND (registered_route->>'mode' = 'current_fdw'
+                OR registered_route = etl.flow_route(source, target, direction))
         FROM etl.table_config WHERE id = %s
     """, (Json(route.confirmed), route.flow.table.id))
     if cursor.fetchone() != (True,):

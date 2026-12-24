@@ -25,7 +25,7 @@ def _lock(cur, tables):
     for key in sorted(t.id for t in tables):
         acquire("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
     cur.execute("""
-        SELECT target::oid FROM etl.table_config WHERE id = ANY(%s)
+        SELECT (etl.resolve_flow_relations(c)).target::oid FROM etl.table_config c WHERE id = ANY(%s)
         UNION
         -- to_regclass до проверки прав скрывает причину отказа при отсутствии USAGE.
         SELECT c.oid FROM unnest(%s::text[]) t
@@ -74,7 +74,7 @@ def _plan(cur, tables, grants, *, dry_run):
             issues.append(Issue("state", "state_binding", "target"))
         before = (previous.get(key) or {}).get("registered_route")
         after = row.get("registered_route")
-        if before and after and any(before[k] != after[k] for k in (
+        if before and after and not grants[key].rule.current_fdw and any(before.get(k) != after.get(k) for k in (
                 "oid", "relation", "server", "server_oid", "system", "pdb", "endpoint", "schema", "table")):
             field = "source" if row["direction"] == "oracle2pg" else "target"
             issues.append(Issue("state", "state_binding", field))
@@ -154,17 +154,22 @@ def _confirm(cur, projects, grants):
     for key, project in projects.items():
         grant = grants[key]
         target = project.row["target"]
-        confirm = grant.direction == "pg2oracle"
+        confirm = grant.direction == "pg2oracle" and not grant.rule.current_fdw
         with sql_stage("binding", "target" if confirm else None, flow_id=key):
             if confirm:
                 cur.execute("SELECT etl.confirm_oracle_target(%s, %s::oid, %s, %s, %s)",
                             (key, *expected_binding(grant, target)))
             else:
                 cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
+                if grant.direction == "pg2oracle":
+                    cur.execute("SELECT etl.certify_oracle_write_peer(%s::oid)", (target,))
     for key, project in projects.items():
         if grants[key].direction == "pg2oracle":
             with sql_stage("oracle_bulk_delete", "target", flow_id=key):
-                cur.execute("SELECT etl.check_oracle_write_exclusivity(c) FROM etl.table_config c WHERE id=%s", (key,))
+                cur.execute("""
+                    SELECT etl.check_oracle_write_exclusivity(etl.resolve_flow_relations(c))
+                    FROM etl.table_config c WHERE id = %s
+                """, (key,))
         issue = binding_issue(cur, grants[key], project.row)
         if issue:
             raise DatabaseError(issue, failures={key: [issue]})

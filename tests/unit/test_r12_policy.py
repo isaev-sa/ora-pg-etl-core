@@ -77,6 +77,20 @@ class Policy(unittest.TestCase):
         rows = json.loads((DAGS / "ora_pg_etl/policy.json").read_bytes())
         self.crm, self.billing = (r for r in rows if r["env"] == "DEV" and r["postgres"] == "dwh")
 
+    def test_omitted_routes_use_yaml_names(self):
+        row = {k: v for k, v in self.crm.items() if k not in ("reads", "writes")}
+        kwargs = dict(project="crm", postgres="dwh", env="DEV", conn_id=row["conn_id"],
+                      flow_id="crm__export", direction="pg2oracle",
+                      source="crm.results", target="oracle_crm.results")
+        grant = access.authorize(_parse(row), **kwargs)
+        self.assertEqual(grant.local_route(), {
+            "mode": "current_fdw", "direction": "pg2oracle",
+            "source": ["crm", "results"], "target": ["oracle_crm", "results"]})
+        with self.assertRaises(access.PolicyError):
+            access.authorize(_parse(dict(row, reads=[], writes=[])), **kwargs)
+        with self.assertRaises(access.PolicyError):
+            access.authorize(_parse(row), **dict(kwargs, target="billing.results"))
+
     def test_strict_fields_and_hash(self):
         for field in self.crm:
             with self.subTest(missing=field), self.assertRaises(access.PolicyError):
