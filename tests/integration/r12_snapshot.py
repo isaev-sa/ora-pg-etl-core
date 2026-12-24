@@ -86,6 +86,11 @@ CORE = """
     SELECT 'identity', refobjid, refobjsubid, deptype FROM pg_depend
     WHERE classid='pg_class'::regclass AND objid='etl.run_log_run_id_seq'::regclass;
     SELECT 'number', last_value, is_called FROM etl.run_log_run_id_seq;
+    -- Сравниваем журнал и до миграции 004, когда steps ещё нет. Все измерения
+    -- новых запусков остаются в снимке, как и xmin каждой исходной строки.
+    SELECT 'run_log', xmin, CASE WHEN to_jsonb(t)->'steps' = 'null'::jsonb
+                                THEN to_jsonb(t) - 'steps' ELSE to_jsonb(t) END
+    FROM etl.run_log t;
     SELECT 'history', xmin, row_to_json(h) FROM billing.history h;
     SELECT 'generation', xmin, row_to_json(g) FROM billing.generation g;
     SELECT 'outside', xmin, row_to_json(t) FROM unrelated.sample t;
@@ -94,7 +99,7 @@ CORE = """
     FROM pg_proc WHERE pronamespace='unrelated'::regnamespace;
 """
 TABLES = ("oracle_policy", "oracle_bindings", "table_config", "table_state", "row_state",
-          "run_log", "core_version", "schema_migrations")
+          "core_version", "schema_migrations")
 
 
 # Смена владельца меняет и записи ACL. Независимо от порядка выдач и

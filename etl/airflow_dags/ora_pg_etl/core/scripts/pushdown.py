@@ -10,8 +10,48 @@ from pglast.enums import A_Expr_Kind, BoolExprType
 from pglast.error import Error
 
 
+# Текст и действие выбираем по коду. В плане и определении VIEW встречаются
+# литералы, имена колонок и фактическая граница из состояния потока.
+PUSHDOWN_MESSAGES = {
+    "pushdown_skipped": "план не проверялся из-за ошибки объекта. Исправьте её и повторите check.",
+    "pushdown_dependency": "не определён единственный объект Oracle. Проверьте зависимости и опцию table.",
+    "pushdown_identifier": "имя Oracle может быть усечено. Проверьте длину идентификаторов.",
+    "pushdown_query": "нет текста SELECT. Проверьте определение VIEW и поле Oracle query в плане.",
+    "pushdown_view_with": "валидатор не поддерживает WITH в определении VIEW. Используйте простой SELECT.",
+    "pushdown_select": "валидатору нужен простой SELECT из одного источника. Сверьте VIEW и Oracle query.",
+    "pushdown_relation": "источник в FROM не подтверждён. Сверьте зависимость VIEW и опции foreign table.",
+    "pushdown_cast": "неизвестны тип или точность преобразования. Проверьте приведения типов в условиях.",
+    "pushdown_column_cast": "возможна потеря значения колонки. Проверьте приведение её типа в условии.",
+    "pushdown_column": "ожидается ссылка на колонку источника. Проверьте выражения в условиях и проекции.",
+    "pushdown_column_name": "неизвестная колонка или псевдоним. Сверьте имена с источником.",
+    "pushdown_literal": "в сравнении ожидается литерал. Проверьте наличие параметров и NULL.",
+    "pushdown_date": "неверная дата в условии. Проверьте литерал timestamp.",
+    "pushdown_string_cast": "неподдерживаемое преобразование строки. Проверьте тип и формат литерала.",
+    "pushdown_literal_type": "неподдерживаемый тип литерала. Проверьте типы в условиях.",
+    "pushdown_number_cast": "возможна потеря числового значения. Проверьте точность и диапазон приведения.",
+    "pushdown_condition": "условие не поддерживается. Используйте сравнения, IS NULL и логические операции.",
+    "pushdown_view_watermark": "не определено поле watermark. Проверьте проекцию VIEW и watermark_col.",
+    "pushdown_delta": "не распознана граница дельты. Проверьте watermark_col и условие etl.delta_predicate.",
+    "pushdown_plan": "неверная структура плана. Проверьте формат JSON в EXPLAIN.",
+    "pushdown_scan_count": "ожидается один Foreign Scan. Проверьте число удалённых чтений в плане.",
+    "pushdown_scan": "Foreign Scan другого источника или операции. Сверьте источник и план чтения.",
+    "pushdown_ambiguous": "неоднозначные имена колонок Oracle. Сверьте регистр имён в foreign table.",
+    "pushdown_watermark": "граница watermark не подтверждена. Сверьте условие дельты с WHERE в Oracle query.",
+    "pushdown_filter": "фильтр VIEW не подтверждён. Сверьте его с WHERE в Oracle query.",
+    "pushdown_watermark_filter": "граница watermark и фильтр VIEW не подтверждены. Сверьте WHERE в Oracle query.",
+    "pushdown_extra": "в Oracle query обнаружены лишние условия. Сверьте WHERE с фильтром и границей дельты.",
+    "pushdown_parse": "не удалось разобрать план или условие. Проверьте формат EXPLAIN и выражения в SELECT.",
+    "pushdown_unknown": "передача условий не подтверждена. Сверьте источник и поле Oracle query в плане.",
+}
+
+
 class Unconfirmed(ValueError):
-    """Условие не доказано. Тексты запросов и статические литералы не выводим."""
+    """Передаёт код отказа верификации и имя параметра без фрагментов запроса."""
+
+    def __init__(self, reason: str, field: str = "source"):
+        self.reason = reason if reason in PUSHDOWN_MESSAGES else "pushdown_unknown"
+        self.field = field if field in ("source", "watermark_col") else None
+        super().__init__(PUSHDOWN_MESSAGES[self.reason])
 
 
 @dataclass(frozen=True)
@@ -37,7 +77,7 @@ def _oracle_sql(query):
         raw = query[token.start:token.end + 1]
         name = raw[1:-1].replace('""', '"') if raw.startswith('"') else raw.upper()
         if len(name.encode()) > 63:
-            raise Unconfirmed("имя Oracle может быть усечено при разборе")
+            raise Unconfirmed("pushdown_identifier")
         parts.extend((query[pos:token.start], raw if raw.startswith('"') else f'"{name}"'))
         pos = token.end + 1
     return "".join(parts) + query[pos:]
@@ -45,18 +85,20 @@ def _oracle_sql(query):
 
 def _select(query, source, *, oracle):
     if not isinstance(query, str) or not query:
-        raise Unconfirmed("нет текста SELECT")
+        raise Unconfirmed("pushdown_query")
     stmt = parse_sql(_oracle_sql(query) if oracle else query)
     if len(stmt) != 1 or not isinstance(stmt[0].stmt, ast.SelectStmt):
-        raise Unconfirmed("ожидается один SELECT")
+        raise Unconfirmed("pushdown_select")
     stmt = stmt[0].stmt
+    if not oracle and stmt.withClause:
+        raise Unconfirmed("pushdown_view_with")
     if (any(getattr(stmt, k) for k in stmt if k not in ("targetList", "fromClause", "whereClause"))
             or len(stmt.fromClause or ()) != 1 or not isinstance(stmt.fromClause[0], ast.RangeVar)):
-        raise Unconfirmed("ожидается простой SELECT из одной foreign table")
+        raise Unconfirmed("pushdown_select")
     rel, = stmt.fromClause
     expected = (source.owner, source.table) if oracle else (source.schema, source.relation)
     if rel.catalogname or (rel.schemaname, rel.relname) != expected or (rel.alias and rel.alias.colnames):
-        raise Unconfirmed("FROM не соответствует зависимости или опциям foreign table")
+        raise Unconfirmed("pushdown_relation")
     return stmt, rel.alias.aliasname if rel.alias else rel.relname
 
 
@@ -64,7 +106,7 @@ def _type(node):
     typ = node.typeName
     names = [part.sval for part in typ.names]
     if typ.typmods or typ.arrayBounds or names[:-1] not in ([], ["pg_catalog"]):
-        raise Unconfirmed("преобразование с неизвестной точностью или типом")
+        raise Unconfirmed("pushdown_cast")
     return names[-1]
 
 
@@ -79,13 +121,13 @@ def _column(node, alias, columns):
         name, typ = _column(node.arg, alias, columns)
         dest = _type(node)
         if dest != typ and dest not in _WIDEN.get(typ, ()):
-            raise Unconfirmed("не доказано сохранение значения колонки при приведении")
+            raise Unconfirmed("pushdown_column_cast")
         return name, dest
     if not isinstance(node, ast.ColumnRef) or not all(isinstance(f, ast.String) for f in node.fields):
-        raise Unconfirmed("ожидается ссылка на колонку источника")
+        raise Unconfirmed("pushdown_column")
     *prefix, name = [part.sval for part in node.fields]
     if prefix not in ([], [alias]) or name not in columns:
-        raise Unconfirmed("неизвестная колонка или псевдоним источника")
+        raise Unconfirmed("pushdown_column_name")
     return columns[name]
 
 
@@ -94,7 +136,7 @@ def _literal(node):
     if isinstance(node, ast.TypeCast):
         typ, node = _type(node), node.arg
     if not isinstance(node, ast.A_Const) or node.isnull:
-        raise Unconfirmed("ожидается непустой литерал без параметров")
+        raise Unconfirmed("pushdown_literal")
     val = node.val
     if isinstance(val, ast.String):
         if typ == "timestamp":
@@ -103,21 +145,21 @@ def _literal(node):
                 try:
                     return "timestamp", datetime.fromisoformat(value)
                 except ValueError:
-                    raise Unconfirmed("неверная дата в литерале") from None
+                    raise Unconfirmed("pushdown_date") from None
         if typ in (None, "text", "varchar"):
             return "text", val.sval
         if typ not in ("int2", "int4", "int8", "numeric") or not re.fullmatch(
                 r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", val.sval):
-            raise Unconfirmed("неподдерживаемое преобразование строки")
+            raise Unconfirmed("pushdown_string_cast")
         number = Decimal(val.sval)
     elif isinstance(val, (ast.Integer, ast.Float)):
         number = Decimal(val.ival if isinstance(val, ast.Integer) else val.fval)
     else:
-        raise Unconfirmed("неподдерживаемый тип литерала")
+        raise Unconfirmed("pushdown_literal_type")
     if typ not in (None, "numeric"):
         bits = {"int2": 16, "int4": 32, "int8": 64}.get(typ)
         if not bits or number != number.to_integral_value() or not -(2**(bits-1)) <= number < 2**(bits-1):
-            raise Unconfirmed("не доказано сохранение значения числового литерала")
+            raise Unconfirmed("pushdown_number_cast")
     return "number", number
 
 
@@ -136,7 +178,7 @@ def _condition(node, alias, columns):
         if isinstance(left, ast.A_Const) or (isinstance(left, ast.TypeCast) and isinstance(left.arg, ast.A_Const)):
             left, right, op = right, left, _REVERSE[op]
         return op, _column(left, alias, columns)[0], _literal(right)
-    raise Unconfirmed("условие вне поддерживаемых сравнений, IS NULL и логических операций")
+    raise Unconfirmed("pushdown_condition")
 
 
 def _terms(node, alias, columns):
@@ -165,17 +207,17 @@ def _expected(source, delta):
         matches = [t.val for t in view.targetList if t.name == name or
                    (not t.name and isinstance(t.val, ast.ColumnRef) and t.val.fields[-1].sval == name)]
         if len(matches) != 1:
-            raise Unconfirmed("не определено поле watermark в проекции view")
+            raise Unconfirmed("pushdown_view_watermark", "watermark_col")
         name, _ = _column(matches[0], alias, local)
     value = _literal(predicate.rexpr)
     if (name not in source.columns or predicate.name[0].sval != ">" or value[0] != "timestamp"):
-        raise Unconfirmed("не распознана граница etl.delta_predicate")
+        raise Unconfirmed("pushdown_delta", "watermark_col")
     return business, (">", name, value)
 
 
 def _scans(node):
     if not isinstance(node, dict) or not isinstance(node.get("Node Type"), str):
-        raise Unconfirmed("неверная структура узла EXPLAIN")
+        raise Unconfirmed("pushdown_plan")
     if node["Node Type"] == "Foreign Scan":
         yield node
     for child in node.get("Plans", []):
@@ -184,32 +226,32 @@ def _scans(node):
 
 def _verify(plan, source, delta):
     if not isinstance(plan, list) or len(plan) != 1:
-        raise Unconfirmed("ожидается один план EXPLAIN")
+        raise Unconfirmed("pushdown_plan")
     scans = list(_scans(plan[0]["Plan"]))
     if len(scans) != 1:
-        raise Unconfirmed(f"ожидается один Foreign Scan, получено {len(scans)}")
+        raise Unconfirmed("pushdown_scan_count")
     node, = scans
     if (node.get("Relation Name") != source.relation or node.get("Schema", source.schema) != source.schema
             or node.get("Operation", "Select") != "Select"):
-        raise Unconfirmed("Foreign Scan другого источника или операции")
+        raise Unconfirmed("pushdown_scan")
     business, watermark = _expected(source, delta)
     query, alias = _select(node.get("Oracle query"), source, oracle=True)
     # По §14 имена соответствуют 1:1. Обычное имя в PostgreSQL хранится
     # строчными буквами, в Oracle прописными. Смешанный регистр сохраняется.
     names = {k.upper() if re.fullmatch("[a-z_][a-z0-9_$]*", k) else k: k for k in source.columns}
     if len(names) != len(source.columns):
-        raise Unconfirmed("неоднозначные имена колонок Oracle")
+        raise Unconfirmed("pushdown_ambiguous")
     columns = {key: (name, source.columns[name]) for key, name in names.items()}
     remote = _terms(query.whereClause, alias, columns)
-    missing = []
+    missing_filter = not business.issubset(remote)
     if watermark and watermark not in remote:
-        missing.append(f"watermark {watermark[1]!r} > {watermark[2][1].isoformat(' ')}")
-    if not business.issubset(remote):
-        missing.append("статический фильтр view")
-    if missing:
-        raise Unconfirmed("в WHERE не подтверждены " + ", ".join(missing))
+        if missing_filter:
+            raise Unconfirmed("pushdown_watermark_filter")
+        raise Unconfirmed("pushdown_watermark", "watermark_col")
+    if missing_filter:
+        raise Unconfirmed("pushdown_filter")
     if remote != business | ({watermark} if watermark else set()):
-        raise Unconfirmed("лишние условия в WHERE")
+        raise Unconfirmed("pushdown_extra")
 
 
 def verify_pushdown(plan: list, source: Source, delta: str = "") -> None:
@@ -221,4 +263,4 @@ def verify_pushdown(plan: list, source: Source, delta: str = "") -> None:
     try:
         _verify(plan, source, delta)
     except (Error, InvalidOperation, AttributeError, IndexError, KeyError, TypeError, RecursionError):
-        raise Unconfirmed("не удалось разобрать план, SELECT или литерал") from None
+        raise Unconfirmed("pushdown_parse") from None

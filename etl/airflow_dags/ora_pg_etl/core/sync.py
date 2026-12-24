@@ -5,12 +5,18 @@ from contextlib import contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 
 from . import runtime
 from .etl_reconcile import marker
+from .scripts.project_config import rejection_messages
 
 _DAG = "ora_pg_etl_sync"
 _UNCERTAIN = {"applying", "unknown"}
+
+
+class _WriterBusy(runtime.ConfigError):
+    """Блокировка занята другим писателем, результат получен от metastore."""
 
 
 @contextmanager
@@ -23,9 +29,37 @@ def _writer():
     # create_session() повторно использует сеанс потока. Фиксация Variable
     # в нём не должна снимать блокировку, поэтому соединение выделенное.
     with settings.engine.begin() as connection:
-        if not connection.execute(text("SELECT pg_try_advisory_xact_lock(4543564, -11)")).scalar():
-            raise runtime.ConfigError("Уже выполняется сверка регистрации")
+        acquired = connection.execute(text("SELECT pg_try_advisory_xact_lock(4543564, -11)")).scalar()
+        if acquired is False:
+            raise _WriterBusy("Уже выполняется сверка регистрации")
+        if acquired is not True:
+            raise runtime.ConfigError("Не удалось подтвердить блокировку регистрации")
         yield
+
+
+def _report_cycle(operation, status, stage, detail):
+    prefix = "ETL_SYNC" if operation == "sync" else "ETL_ADMIN"
+    result = dict(project="metadata", postgres="metadata", status=status,
+                  messages=[f"цикл — {operation} / {stage} — {detail}"])
+    print(prefix, json.dumps(result, ensure_ascii=False), flush=True)
+
+
+@contextmanager
+def _cycle(operation):
+    # Занятость отдельной группы допускает завершение sync. Отказ всего
+    # цикла всегда прерывает задачу, даже если причина тоже busy.
+    try:
+        with _writer():
+            yield
+    except _WriterBusy:
+        _report_cycle(operation, "busy", "registration",
+                      "Уже выполняется сверка регистрации в metastore. Дождитесь её завершения.")
+        raise
+    except Exception:
+        _report_cycle(operation, "failed", "registration",
+                      "Проверьте доступ к метаданным Airflow и результат регистрации перед повтором.")
+        # manage вызывают и напрямую, без обработчика задачи Airflow.
+        raise runtime.ConfigError("Ошибка цикла регистрации") from None
 
 
 def _running(rows):
@@ -74,8 +108,9 @@ def _process(snapshot, flows, known, database, connect, operation):
     project = flows[0].project
     wanted = [runtime.candidate(f, snapshot.policy) for f in flows]
 
-    def report(status, message):
-        return database.GroupResult(group, status, (message,))
+    def report(status, message, *, flow_id=None, stage="registration"):
+        scope = flow_id or "группа"
+        return database.GroupResult(group, status, (f"{scope} — {operation} / {stage} — {message}",))
 
     def perform(action, rows):
         result, = database.run_groups(action, snapshot.flows, snapshot.policy, connect,
@@ -90,10 +125,10 @@ def _process(snapshot, flows, known, database, connect, operation):
         # Если сохранился только признак сверки, по новому YAML нельзя
         # установить, в какой БД выполнялась исходная попытка.
         if old is None and operation != "check" and marker(new.env, new.flow_id):
-            return report("rejected", f"{new.flow_id} — восстановите исходную регистрацию для сверки")
+            return report("rejected", "восстановите исходную регистрацию для сверки", flow_id=new.flow_id)
         if old and (old.project != new.project or old.database != new.database):
             runtime.transition([(old, replace(old, phase=old.phase if old.phase in _UNCERTAIN else "blocked"))])
-            return report("rejected", f"{new.flow_id} — смена проекта или БД требует отдельной миграции")
+            return report("rejected", "смена проекта или БД требует отдельной миграции", flow_id=new.flow_id)
         if old and old.phase in _UNCERTAIN:
             uncertain.append(old)
         phase = "ready" if flow.table.enabled else "disabled"
@@ -130,8 +165,10 @@ def _process(snapshot, flows, known, database, connect, operation):
     if uncertain and operation == "sync":
         runtime.transition([(old, old if old in uncertain else new) for old, new in changes])
         # При потере результата COMMIT даже совпавшие поля требуют участия оператора.
-        perform("check", uncertain)
-        return report("unknown", "Требуется ручная сверка регистрации через admin")
+        checked = perform("check", uncertain)
+        held = tuple(f"{r.flow_id} — sync / transaction — требуется ручная сверка регистрации через admin"
+                     for r in uncertain)
+        return database.GroupResult(group, "unknown", held + (() if checked.ok else checked.messages))
 
     rows = [new for old, new in changes]
     verifying = operation == "sync" and all(
@@ -153,7 +190,7 @@ def _process(snapshot, flows, known, database, connect, operation):
         else:
             runtime.transition(changes)
     if _running(rows) or any(marker(r.env, r.flow_id) for r in rows):
-        return report("busy", "Дождитесь завершения операции или сверки загрузки")
+        return report("busy", "Дождитесь завершения операции или сверки загрузки", stage="transaction")
     _fresh(snapshot, rows)
     if operation != "check" and not verifying:
         rows = _status(rows, "applying")
@@ -164,6 +201,12 @@ def _process(snapshot, flows, known, database, connect, operation):
         rows = _status(rows, "verify")
     checked = perform("check", rows)
     if not checked.ok:
+        # Только verify означает подтверждённую фиксацию, в том числе при
+        # повторной сверке в следующем цикле. Ручной check не пишет в ETL.
+        if operation != "check":
+            note = ("группа — check / registration — регистрация уже зафиксирована (COMMIT), сверка не пройдена. "
+                    "Допуск не выдан. Устраните причину и повторите check.")
+            return replace(checked, messages=(note, *checked.messages))
         return checked
     _fresh(snapshot, rows)
     enabled = {f.table.id for f in flows if f.table.enabled}
@@ -171,20 +214,31 @@ def _process(snapshot, flows, known, database, connect, operation):
     previous = [old for old, new in changes] if operation == "check" else rows
     runtime.transition(zip(previous, approved))
     return report("ok" if operation == "check" else "committed",
-                  "Регистрация проверена, загрузки на паузе: " + ", ".join(r.flow_id for r in rows))
+                  "Регистрация проверена, загрузки на паузе — " + ", ".join(r.flow_id for r in rows))
 
 
 def manage(snapshot, database, connect, *, operation="sync", project=None, flow_id=None, postgres=None):
     """Применяет выбранные группы либо выполняет ручную сверку.
 
     Возвращает результаты каждой логической БД. Сбой одной группы не откатывает
-    остальные. При недоступной блокировке писателя прекращает весь цикл.
+    остальные. При недоступной блокировке писателя выводит общий отказ
+    и прерывает весь цикл исключением.
     """
     if operation not in ("sync", "check", "apply"):
         raise runtime.ConfigError("Неизвестная операция регистрации")
     groups = defaultdict(list)
     results = []
-    with _writer():
+
+    def add(name, result):
+        # Один и тот же безопасный отчёт для журнала и вызывающего кода.
+        # Повторный вывод вне JSON терял проект и разрывал сообщения группы.
+        if operation == "sync":
+            print("ETL_SYNC", json.dumps(dict(project=name, postgres=result.postgres,
+                                              status=result.status, messages=result.messages),
+                                          ensure_ascii=False), flush=True)
+        results.append(result)
+
+    with _cycle(operation):
         # У DagModel общая пауза для всех сред. Возврат к прежней среде
         # не должен оживить её старый допуск после включения DAG в другой.
         for env in runtime.ENVIRONMENTS:
@@ -198,9 +252,13 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
         corrupt = set()
         known = runtime.records(snapshot.env, corrupt=corrupt)
         if operation == "sync":
-            broken = {p.project for p in snapshot.projects if p.errors}
-            for name in sorted(broken):
-                results.append(database.GroupResult(name, "failed", (f"Проверьте YAML и политику {name}",)))
+            broken = {p.project: p for p in snapshot.projects if p.errors}
+            for name, item in sorted(broken.items()):
+                safe = name if re.fullmatch(r"[A-Za-z0-9_.-]+", name) else "metadata"
+                reports = rejection_messages(item, operation) or (
+                    ("metadata", ("группа — sync / policy — проверьте YAML и политику проекта",)),)
+                for database_name, messages in reports:
+                    add(safe, database.GroupResult(database_name, "failed", messages))
             live = {f.table.id for f in snapshot.flows}
             for old in known.values():
                 if old.flow_id not in live:
@@ -209,11 +267,13 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
                         phase = old.phase
                     try:
                         runtime.transition([(old, replace(old, phase=phase))])
-                    except Exception as exc:
-                        results.append(database.GroupResult(old.project, "failed", (
-                            f"Не удалось заблокировать {old.flow_id} ({type(exc).__name__})",)))
-            for key in sorted(corrupt - {runtime.record_key(snapshot.env, fid) for fid in live}):
-                results.append(database.GroupResult("metadata", "failed", (f"Повреждена Variable {key}",)))
+                    except Exception:
+                        add("metadata", database.GroupResult("metadata", "failed", (
+                            "группа — sync / registration — не удалось заблокировать прежний допуск. "
+                            "Проверьте записи допуска и состояние DAG",)))
+            if corrupt - {runtime.record_key(snapshot.env, fid) for fid in live}:
+                add("metadata", database.GroupResult("metadata", "failed", (
+                    "группа — sync / registration — повреждена Variable. Проверьте записи допуска",)))
         for flow in snapshot.flows:
             if ((project is None or project == flow.project)
                     and (flow_id is None or flow_id == flow.table.id)
@@ -224,27 +284,33 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
                 damaged = [f.table.id for f in flows if runtime.record_key(snapshot.env, f.table.id) in corrupt]
                 if damaged:
                     result = database.GroupResult(group, "failed", (
-                        f"Повреждена запись допуска {', '.join(damaged)}. Нужна ручная проверка",))
+                        f"{', '.join(damaged)} — {operation} / registration — проверьте повреждённую запись допуска",))
                 else:
                     result = _process(snapshot, flows, known, database, connect, operation)
-            except Exception as exc:
-                result = database.GroupResult(group, "failed", (f"Сбой сверки ({type(exc).__name__})",))
-            if operation == "sync":
-                print("ETL_SYNC", json.dumps(dict(project=name, postgres=group, status=result.status,
-                                                messages=result.messages), ensure_ascii=False), flush=True)
-            results.append(result)
+            except Exception:
+                result = database.GroupResult(group, "failed", (
+                    f"группа — {operation} / registration — проверьте конфигурацию, метаданные и исход операции",))
+            add(name, result)
     return tuple(results)
 
 
 def _run(root, run_id):
-    from .admin import _connect, _database
+    from .admin import _connect, _database, _dependency_message
 
-    snapshot = runtime.parse_projects(root)
-    runtime._check_run(snapshot.binding, _DAG, "sync", run_id, ())
-    results = manage(snapshot, _database("check"), _connect)
-    for item in results:
-        if not item.ok:
-            print("ETL_SYNC", item.postgres, item.status, *item.messages)
+    try:
+        snapshot = runtime.parse_projects(root)
+        runtime._check_run(snapshot.binding, _DAG, "sync", run_id, ())
+        try:
+            database = _database("check")
+        except (ImportError, ValueError):
+            _report_cycle("sync", "failed", "dependencies", _dependency_message(managed=True))
+            raise
+    except Exception:
+        raise runtime.ConfigError("Проверьте среду, версию DagRun, политику, зависимости и доступ к метаданным") from None
+    try:
+        results = manage(snapshot, database, _connect)
+    except Exception:
+        raise runtime.ConfigError("Цикл регистрации прерван. Проверьте журнал задачи") from None
     if any(not item.ok and item.status != "busy" for item in results):
         raise runtime.ConfigError("Синхронизация неполна. Проверьте статусы проектов")
 

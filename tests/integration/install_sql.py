@@ -27,6 +27,12 @@ VERSION = "SELECT release_version, schema_revision FROM etl.core_version"
 ROLES = "SELECT role_mode, owner_role, runner_role FROM etl.core_version"
 SPLIT = [("split", "etl_owner", "etl_runner")]
 SINGLE = dict(single_user_mode="true", etl_owner="airflow_fdw", etl_runner="airflow_fdw")
+MONITORING = {"load_activity", "load_activity_pkey", "active_loads", "load_progress", "load_step_history"}
+STEP_OVERLOADS = {
+    "append_events", "append_history_diff", "append_history_generation", "begin_load", "finish_load",
+    "prepare_upsert", "replace_snapshot", "stage_checked_delta", "stage_history", "stage_snapshot",
+    "stage_source", "upsert_oracle", "upsert_pg",
+}
 R11 = "6b2241b2d5a5f1ad37bba2db12a46c96737eea75"
 LISTS = dict(read_servers='["read"]', write_servers='["write"]', filter_schemas='[]')
 
@@ -79,6 +85,32 @@ def _configured(script=SCRIPT, **changes):
     return script
 
 
+def _added_signatures(previous, revision):
+    """Выводит ожидаемые перегрузки из входных типов прежних процедур, независимо от нового SQL."""
+    expected = {
+        ("f", "lock_local_view", "oid"),
+        ("f", "safe_view_expression", "oid"),
+        ("f", "validate_local_view", "text, oid"),
+        ("f", "load_step_codes", ""),
+        ("f", "sample_loads", ""),
+        ("p", "load_step", "jsonb, text, text, boolean, timestamp with time zone"),
+    }
+    if revision < 2:
+        # При переходе с Р11, 0.1.0 и 0.2.0 впервые появляется и исходная stage_checked_delta.
+        expected.update({
+            ("f", "check_oracle_key_plan", "text, integer"),
+            ("f", "oracle_key_batches", "text, text, text, text[]"),
+            ("f", "validate_delete_check", "etl.table_config"),
+            ("p", "delete_missing", "etl.table_config, bigint, text, text, text, text"),
+            ("p", "stage_checked_delta", "etl.table_config, bigint, text, text, text, text"),
+            ("p", "stage_delete_candidates", "etl.table_config, bigint, timestamp with time zone"),
+        })
+    for kind, name, args in previous | expected:
+        if kind == "p" and name in STEP_OVERLOADS:
+            expected.add((kind, name, f"jsonb, text, {args}"))
+    return expected
+
+
 class Install(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory())) / "sql"
@@ -121,7 +153,8 @@ class Install(unittest.TestCase):
         queries = (
             "SELECT oid, nspowner, nspacl FROM pg_namespace WHERE nspname='etl'",
             "SELECT oid, relname, relowner, relacl FROM pg_class WHERE relnamespace='etl'::regnamespace ORDER BY oid",
-            "SELECT oid, proowner, proacl FROM pg_proc WHERE pronamespace='etl'::regnamespace ORDER BY oid",
+            "SELECT oid, proowner, proacl, prokind, proname, oidvectortypes(proargtypes) "
+            "FROM pg_proc WHERE pronamespace='etl'::regnamespace ORDER BY oid",
             "SELECT last_value, is_called FROM etl.run_log_run_id_seq",
             "SELECT xmin, * FROM etl.table_config",
             "SELECT xmin, * FROM etl.table_state",
@@ -308,6 +341,9 @@ class Install(unittest.TestCase):
             GRANT ALL ON SCHEMA etl TO etl_runner, PUBLIC;
             GRANT USAGE ON SCHEMA etl TO etl_runner WITH GRANT OPTION;
             GRANT SELECT(id) ON etl.table_config TO etl_runner, PUBLIC;
+            GRANT SELECT ON etl.load_activity, etl.active_loads, etl.load_progress, etl.load_step_history
+                TO etl_runner, PUBLIC;
+            GRANT SELECT(steps) ON etl.run_log TO etl_runner, PUBLIC;
             GRANT ALL ON etl.run_log, etl.run_log_run_id_seq TO etl_runner, PUBLIC;
             GRANT USAGE ON TYPE etl.load_result, etl.table_config TO etl_runner, PUBLIC;
             GRANT EXECUTE ON ALL ROUTINES IN SCHEMA etl TO etl_runner, PUBLIC;
@@ -327,6 +363,7 @@ class Install(unittest.TestCase):
         for grant, error in (
             ("GRANT CREATE ON SCHEMA etl TO indirect", "права на схему"),
             ("GRANT SELECT(id) ON etl.table_config TO indirect", "доступ к etl.table_config"),
+            ("GRANT SELECT(steps) ON etl.run_log TO indirect", "доступ к etl.run_log"),
             ("GRANT SELECT ON etl.core_version TO indirect", "доступ к таблицам версий"),
             ("GRANT MAINTAIN ON etl.run_log TO indirect", "доступ к etl.run_log"),
             ("GRANT USAGE ON etl.run_log_run_id_seq TO indirect", "последовательности"),
@@ -345,6 +382,37 @@ class Install(unittest.TestCase):
                     self.cur.execute(_configured())
                 self.cur.execute("ROLLBACK")
                 self.assertEqual(self.snapshot(), before)
+
+    def test_monitoring_privileges(self):
+        """Чужое право из настроек владельца не должно незаметно открыть мониторинг при обновлении."""
+        old = subprocess.check_output(["git", "show", "v0.5.1:etl/sql/install.sql"], cwd=ROOT, text=True)
+        self.cur.execute(_configured(old))
+        self.cur.execute("""
+            CREATE ROLE reader;
+            GRANT USAGE ON SCHEMA etl TO reader;
+            GRANT SELECT(id) ON etl.run_log TO reader;
+            INSERT INTO etl.run_log(id, status) VALUES ('crm__old','ok');
+        """)
+        before = self.snapshot()
+        for access in ("SELECT ON TABLES", "EXECUTE ON FUNCTIONS"):
+            with self.subTest(access=access):
+                setting = "ALTER DEFAULT PRIVILEGES FOR ROLE etl_owner IN SCHEMA etl"
+                self.cur.execute(f"{setting} GRANT {access} TO reader")
+                with self.assertRaisesRegex(psycopg2.Error, "мониторинга"):
+                    self.cur.execute(_configured())
+                self.assertEqual(self.snapshot(), before)
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    self.psql()
+                self.assertIn("мониторинга", caught.exception.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.cur.execute(f"{setting} REVOKE {access} FROM reader")
+        self.psql()
+        self.assertEqual(self.rows("""
+            SELECT has_column_privilege('reader','etl.run_log','id','SELECT'),
+                   has_column_privilege('reader','etl.run_log','steps','SELECT'),
+                   has_table_privilege('reader','etl.load_step_history','SELECT'),
+                   has_function_privilege('reader','etl.sample_loads()','EXECUTE')
+        """), [(True, False, False, False)])
 
     def test_inherited_admin_option(self):
         self.psql()
@@ -648,13 +716,22 @@ class Install(unittest.TestCase):
         self.psql(user="etl_admin")
         self.assertEqual(self.rows(ROLES), SPLIT)
         self.assertEqual(self.rows("SELECT release_version FROM etl.schema_migrations ORDER BY revision"),
-                         [("0.3.0",), ("0.3.0",), (RELEASE,)])
+                         [("0.3.0",), ("0.3.0",), (RELEASE,), (RELEASE,)])
+        self.assertEqual(self.rows("SELECT count(*), count(steps) FROM etl.run_log"), [(2, 0)])
+        self.assertEqual(self.rows("TABLE etl.load_step_history"), [])
+        self.cur.execute("""
+            INSERT INTO etl.run_log(id, status, steps) VALUES
+                ('crm__in','ok','[{"n":1,"code":"validate","start_us":1700000000000000,"end_us":1700000000000123},
+                                  {"n":2,"code":"finish","start_us":1700000000000123,"end_us":1700000000000500}]');
+        """)
 
     def transfer_state(self):
         # Роли сверяем отдельно. Сохраняем и отличаем OID от имён объектов.
         queries = (
             "SELECT oid FROM pg_namespace WHERE nspname='etl'",
             "SELECT oid, relname FROM pg_class WHERE relnamespace='etl'::regnamespace ORDER BY oid",
+            "SELECT oid, oid::regprocedure AS signature FROM pg_proc "
+            "WHERE pronamespace='etl'::regnamespace ORDER BY oid",
             "SELECT oid, typname FROM pg_type WHERE typnamespace='etl'::regnamespace ORDER BY oid",
             "SELECT oid, xmin, * FROM pg_foreign_server ORDER BY oid",
             "SELECT oid, xmin, umuser, umserver FROM pg_user_mapping ORDER BY oid",
@@ -672,6 +749,11 @@ class Install(unittest.TestCase):
     def check_transfer(self, owner, state):
         self.assertEqual(self.transfer_state(), state)
         self.assertEqual(self.rows("""
+            SELECT run_id, step_no, step_name, duration = interval '1 microsecond' *
+                   CASE step_no WHEN 1 THEN 123 ELSE 377 END
+            FROM etl.load_step_history ORDER BY run_id, step_no
+        """), [(3, 1, "validate", True), (3, 2, "finish", True)])
+        self.assertEqual(self.rows("""
             SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='etl'
             UNION SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relnamespace='etl'::regnamespace
             UNION SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE pronamespace='etl'::regnamespace
@@ -687,6 +769,53 @@ class Install(unittest.TestCase):
         self.check_access(owner, owner=True)
         self.check_access("etl_runner", runner=owner == "etl_owner")
         self.check_access("public")
+
+    def test_local_views(self):
+        """Оба установщика проверяют закрытый список операций без исполнения выражений."""
+        self.cur.execute(_configured())
+        self.cur.execute("""
+            CREATE ROLE project_owner;
+            CREATE SCHEMA crm AUTHORIZATION project_owner;
+            SET ROLE project_owner;
+            CREATE TABLE crm.items(id integer, amount numeric(9,2), qty integer);
+            INSERT INTO crm.items VALUES (1, 12.50, 2);
+            CREATE TABLE crm.labels(id integer, label varchar(20));
+            CREATE VIEW crm.good AS SELECT l.id, l.label, sum(i.qty * i.amount), count(*)
+                FROM ONLY crm.items i JOIN ONLY crm.labels l ON i.id=l.id
+                WHERE l.label <> 'draft' GROUP BY l.id, l.label HAVING sum(i.qty*i.amount)>0;
+            CREATE MATERIALIZED VIEW crm.cached AS SELECT id FROM ONLY crm.items;
+            CREATE VIEW crm.nested AS SELECT id FROM ONLY crm.good;
+            CREATE VIEW crm.empty_definition AS SELECT 1 AS id;
+            CREATE VIEW crm.pinned AS SELECT id FROM ONLY crm.items, ONLY pg_catalog.pg_class;
+            CREATE VIEW crm.setting AS SELECT id, set_config('test.view_effect','1',true) FROM ONLY crm.items;
+            CREATE VIEW crm.quoted AS SELECT id AS "{FUNCEXPR :funcid 1}" FROM ONLY crm.items;
+            CREATE FUNCTION crm.other(integer, integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+            CREATE OPERATOR crm.+ (FUNCTION=crm.other, LEFTARG=integer, RIGHTARG=integer);
+            CREATE AGGREGATE crm.sum(integer) (SFUNC=crm.other, STYPE=integer);
+            CREATE VIEW crm.op AS SELECT id OPERATOR(crm.+) qty FROM ONLY crm.items;
+            CREATE VIEW crm.agg AS SELECT crm.sum(id) FROM ONLY crm.items;
+            CREATE MATERIALIZED VIEW crm.fn AS SELECT crm.other(id,qty) FROM ONLY crm.items;
+            GRANT USAGE ON SCHEMA crm TO etl_owner;
+            GRANT SELECT ON ALL TABLES IN SCHEMA crm TO etl_owner;
+            RESET ROLE;
+        """)
+        marker = "SELECT current_setting('test.view_effect', true)"
+        # До первого set_config параметр неизвестен, после ROLLBACK в том же сеансе он пуст.
+        for install, initial in ((self.psql, None), (lambda: self.cur.execute(_configured()), "")):
+            install()
+            self.cur.execute("BEGIN READ ONLY; SET LOCAL ROLE etl_owner")
+            try:
+                self.assertEqual(self.rows(marker), [(initial,)])
+                self.assertEqual(self.rows("""
+                    SELECT relname FROM pg_class WHERE relnamespace='crm'::regnamespace
+                    AND relkind IN ('v','m') AND etl.safe_view_expression(oid) ORDER BY 1
+                """), [("cached",), ("good",)])
+                self.assertEqual(self.rows(marker), [(initial,)])
+                self.assertEqual(self.rows("SELECT * FROM crm.setting"), [(1, "1")])
+                self.assertEqual(self.rows(marker), [("1",)])
+            finally:
+                self.cur.execute("ROLLBACK")
+            self.assertEqual(self.rows(marker), [("",)])
 
     def test_transfer_cycle(self):
         self.prepare_transfer()
@@ -816,6 +945,21 @@ class Install(unittest.TestCase):
                     delete_check_mode='by_hash', key_cols=NULL, load_cols=ARRAY['id'] WHERE id='crm__in';
             """, "SELECT на app.src.label"),
             ("""
+                CREATE VIEW app.invoker WITH (security_invoker=true) AS SELECT id,label FROM ONLY app.items;
+                GRANT SELECT ON app.invoker TO etl_owner, airflow_fdw;
+                REVOKE SELECT ON app.items FROM airflow_fdw;
+                GRANT SELECT(id,label,changed_at) ON app.items TO airflow_fdw;
+                UPDATE etl.table_config SET source='app.invoker', profile='State-replace', write_mode='replace',
+                    key_cols=NULL WHERE id='crm__out';
+            """, "SELECT на базы security_invoker"),
+            ("""
+                CREATE MATERIALIZED VIEW app.saved AS SELECT id,label FROM ONLY app.items;
+                GRANT SELECT ON app.saved TO etl_owner;
+                GRANT SELECT(id,label) ON app.saved TO airflow_fdw;
+                UPDATE etl.table_config SET source='app.saved', profile='State-replace', write_mode='replace',
+                    key_cols=NULL WHERE id='crm__out';
+            """, "SELECT на представление app.saved"),
+            ("""
                 CREATE VIEW app.filtered AS SELECT id FROM app.src WHERE label IS NOT NULL;
                 ALTER VIEW app.filtered OWNER TO etl_owner;
                 GRANT SELECT(id) ON app.filtered TO airflow_fdw;
@@ -868,6 +1012,9 @@ class Install(unittest.TestCase):
             ('CREATE COLLATION etl.surprise FROM "C"', "Неизвестный объект"),
             ("CREATE FUNCTION etl.oracle_key(int) RETURNS int LANGUAGE sql AS 'SELECT 1'", "Неизвестный объект"),
             ("ALTER FUNCTION etl.oracle_key(text[]) OWNER TO postgres", "неожиданный владелец"),
+            ("ALTER FUNCTION etl.sample_loads() OWNER TO postgres", "неожиданный владелец"),
+            ("ALTER VIEW etl.load_step_history OWNER TO postgres", "перечень"),
+            ("ALTER TABLE etl.load_activity OWNER TO postgres", "Несовместимая структура"),
             ("ALTER TABLE etl.row_state OWNER TO postgres", "Несовместимая структура"),
             ("GRANT SELECT ON etl.run_log TO etl_runner", "доступ к etl.run_log"),
             ("UPDATE etl.core_version SET owner_role='reader'", "Прежние роли"),
@@ -926,6 +1073,54 @@ class Install(unittest.TestCase):
         """)
         self.assertEqual(target.fetchone(), (True,) * 4)
 
+    def test_view_runner_change(self):
+        """Смена исполнителя и возврат в split должны сохранить доступность представления."""
+        self.prepare_transfer()
+        self.cur.execute("""
+            CREATE ROLE project_owner;
+            CREATE ROLE new_runner;
+            CREATE ROLE worker LOGIN;
+            GRANT new_runner TO worker;
+            CREATE SCHEMA crm AUTHORIZATION project_owner;
+            SET ROLE project_owner;
+            CREATE TABLE crm.items(id integer, label text);
+            CREATE VIEW crm.export AS SELECT id,label FROM ONLY crm.items;
+            GRANT USAGE ON SCHEMA crm TO etl_owner, airflow_fdw;
+            GRANT SELECT ON crm.export TO etl_owner, airflow_fdw;
+            RESET ROLE;
+            UPDATE etl.table_config SET source='crm.export', profile='State-replace', write_mode='replace',
+                key_cols=NULL WHERE id='crm__out';
+        """)
+        options = dict(etl_runner="new_runner", allow_role_change="true")
+        change = _configured(**options)
+        for single in (False, True):
+            if single:
+                self.cur.execute("GRANT etl_owner TO airflow_fdw WITH INHERIT TRUE, SET FALSE")
+                self.login("airflow_fdw").execute(_configured(**SINGLE, allow_role_change="true"))
+                self.cur.execute("""
+                    REVOKE etl_owner FROM airflow_fdw;
+                    GRANT airflow_fdw TO etl_owner WITH INHERIT TRUE, SET FALSE;
+                """)
+            self.cur.execute("GRANT project_owner TO worker WITH INHERIT FALSE, SET TRUE")
+            before, state = self.snapshot(), self.transfer_state()
+            with self.assertRaisesRegex(psycopg2.Error, "владельца схемы представления"):
+                self.login("etl_admin").execute(change)
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.psql(user="etl_admin", **options)
+            self.assertIn("владельца схемы представления", error.exception.stderr)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.transfer_state(), state)
+            self.cur.execute("REVOKE project_owner FROM worker")
+            self.psql(user="etl_admin", **options)
+            if single:
+                self.cur.execute("REVOKE airflow_fdw FROM etl_owner")
+            self.assertEqual(self.rows(ROLES), [("split", "etl_owner", "new_runner")])
+            self.cur.execute("""
+                SET ROLE etl_owner;
+                SELECT etl.validate_local_view(id, source) FROM etl.table_config WHERE id='crm__out';
+                RESET ROLE;
+            """)
+
     def test_change_runner(self):
         self.psql()
         self.cur.execute("CREATE ROLE new_runner; GRANT SELECT ON etl.run_log TO new_runner")
@@ -954,8 +1149,35 @@ class Install(unittest.TestCase):
     def test_upgrade_from_fourth_release(self):
         self.upgrade("0.4.0", revision=3)
 
-    def test_upgrade_from_previous_release(self):
+    def test_upgrade_from_fifth_release(self):
         self.upgrade("0.5.0", revision=3)
+
+    def test_upgrade_from_previous_release(self):
+        self.upgrade("0.5.1", revision=3)
+
+    def test_upgrade_single(self):
+        old = subprocess.check_output(["git", "show", "v0.5.1:etl/sql/install.sql"], cwd=ROOT, text=True)
+        self.cur.execute("CREATE ROLE airflow_fdw LOGIN; GRANT CREATE ON DATABASE postgres TO airflow_fdw")
+        login = self.login("airflow_fdw")
+        login.execute(_configured(old, **SINGLE))
+        self.assertEqual(self.rows(VERSION), [("0.5.1", 3)])
+        login.execute("""
+            INSERT INTO etl.run_log(id, status) VALUES ('crm__old','ok');
+            CALL etl.log_load_error('crm__old', clock_timestamp(), 'unknown', 'test');
+        """)
+        before = self.snapshot(versioned=False, definitions=False)
+        history = "SELECT xmin, * FROM etl.schema_migrations ORDER BY revision"
+        old_rows = self.rows(history)
+        self.psql(user="airflow_fdw", **SINGLE)
+        self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
+        self.assertEqual(self.rows(ROLES), [("single", "airflow_fdw", "airflow_fdw")])
+        self.assertEqual(self.rows(history)[:3], old_rows)
+        self.check_upgrade(before)
+        self.check_access("airflow_fdw", owner=True)
+        self.check_access("public")
+        installed = self.snapshot()
+        login.execute(_configured(**SINGLE))
+        self.assertEqual(self.snapshot(), installed)
 
     def test_preserve_original_roles(self):
         old = subprocess.check_output(["git", "show", "v0.3.0:etl/sql/install.sql"], cwd=ROOT, text=True)
@@ -1019,13 +1241,7 @@ class Install(unittest.TestCase):
         self.assertEqual(self.rows(f"SELECT revision, release_version FROM etl.schema_migrations "
                                    f"WHERE revision > {revision} ORDER BY 1"),
                          [(i, RELEASE) for i in range(revision + 1, REVISION + 1)])
-        after = self.snapshot(versioned=False, definitions=False)
-        if revision == 1:
-            self.assertEqual(after[4], [(*before[4][0], None, None, "rolling")])
-            after[4] = before[4]
-        self.assertTrue(set(before[2]).issubset(after[2]))  # OID и права прежних подпрограмм
-        after[2] = before[2]
-        self.assertEqual(after, before)
+        self.check_upgrade(before, revision=revision)
         installed = self.snapshot()
         self.psql()
         self.assertEqual(self.snapshot(), installed)
@@ -1033,19 +1249,34 @@ class Install(unittest.TestCase):
             self.cur.execute(_configured(old))
         self.assertEqual(self.snapshot(), installed)
 
+    def check_upgrade(self, before, *, revision=3):
+        """Разрешает только ожидаемые дополнения, сверяет xmin, данные, старые OID и ACL."""
+        after = self.snapshot(versioned=False, definitions=False)
+        expected = MONITORING.copy()
+        if revision == 0:
+            expected.update({"core_version", "core_version_pkey", "schema_migrations", "schema_migrations_pkey"})
+        if revision < 2:
+            self.assertEqual(after[4], [(*row, None, None, "rolling") for row in before[4]])
+            after[4] = before[4]
+        additions = {row[1] for row in set(after[1]) - set(before[1])}
+        self.assertEqual(additions, expected)
+        after[1] = [row for row in after[1] if row[1] not in additions]
+        old_oids = {row[0] for row in before[2]}
+        signatures = {row[3:] for row in before[2]}
+        added = {row[3:] for row in after[2] if row[0] not in old_oids}
+        self.assertEqual(added, _added_signatures(signatures, revision))
+        after[2] = [row for row in after[2] if row[0] in old_oids]
+        self.assertEqual(after[7], [(*row, None) for row in before[7]])
+        self.assertEqual(self.rows("TABLE etl.load_step_history"), [])
+        self.assertEqual(self.rows("TABLE etl.load_activity"), [])
+        after[7] = before[7]
+        self.assertEqual(before, after)
+
     def test_unversioned_r11(self):
         self.install_r11()
-        # При обновлении разрешена замена кода с сохранением OID и прав.
         before = self.snapshot(versioned=False, definitions=False)
         self.psql(quoted=True)
-        after = self.snapshot(versioned=False, definitions=False)
-        # В Р11 добавились только две таблицы и их первичные ключи.
-        additions = {row[1] for row in set(after[1]) - set(before[1])}
-        self.assertEqual(additions, {"core_version", "core_version_pkey", "schema_migrations", "schema_migrations_pkey"})
-        after[1] = [row for row in after[1] if row[1] not in additions]
-        self.assertTrue(set(before[2]).issubset(after[2]))
-        after[2] = before[2]
-        self.assertEqual(before, after)
+        self.check_upgrade(before, revision=0)
         self.assertEqual(self.rows(VERSION), [(RELEASE, REVISION)])
         self.assertEqual(self.rows(ROLES), SPLIT)
         snapshot = self.snapshot()
@@ -1108,6 +1339,11 @@ class Install(unittest.TestCase):
             ("UPDATE etl.schema_migrations SET checksum=repeat('0',64)", "контрольную сумму"),
             ("DROP TABLE etl.core_version", "Повреждены таблицы"),
             ("ALTER TABLE etl.row_state DROP COLUMN last_seen_load", "Несовместимая структура"),
+            ("ALTER TABLE etl.run_log ALTER steps SET DEFAULT '[]'", "Несовместимая структура"),
+            ("ALTER TABLE etl.run_log ALTER steps SET NOT NULL", "Несовместимая структура"),
+            ("ALTER TABLE etl.load_activity DROP CONSTRAINT load_activity_pkey", "Несовместимая структура"),
+            ("INSERT INTO etl.load_activity VALUES (true)", "должна быть пустой"),
+            ("CREATE ROLE viewer; GRANT SELECT(step_name) ON etl.load_progress TO viewer", "мониторинга"),
             ("ALTER TABLE etl.table_config ALTER enabled SET DEFAULT false", "Несовместимая структура"),
             ("ALTER TABLE etl.oracle_bindings ALTER target DROP NOT NULL", "Несовместимая структура"),
         ):
@@ -1191,9 +1427,8 @@ class Install(unittest.TestCase):
         self.assertEqual(self.snapshot(), after)
 
     def test_failed_upgrade(self):
-        self.psql()
+        self.install_r11()
         self.cur.execute("""
-            DROP TABLE etl.core_version, etl.schema_migrations;
             ALTER TABLE etl.oracle_policy ADD CONSTRAINT distinct_fdw_servers
                 CHECK (NOT read_servers && write_servers);
             ALTER TYPE etl.load_result ADD ATTRIBUTE extra text;

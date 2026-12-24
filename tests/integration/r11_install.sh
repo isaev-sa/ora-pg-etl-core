@@ -40,7 +40,9 @@ SELECT xmin, * FROM etl.oracle_bindings;
 SELECT xmin, * FROM etl.table_config;
 TABLE etl.table_state;
 TABLE etl.row_state;
-TABLE etl.run_log;
+-- У старого тома ещё нет steps. NULL от миграции эквивалентен отсутствию колонки.
+SELECT xmin, CASE WHEN to_jsonb(l)->'steps' = 'null'::jsonb THEN to_jsonb(l) - 'steps' ELSE to_jsonb(l) END
+FROM etl.run_log l ORDER BY run_id;
 SELECT last_value, is_called FROM etl.run_log_run_id_seq;
 SQL
 }
@@ -133,7 +135,9 @@ install_etl "${single[@]}"
 
 # Воспроизводим том без отметки о версии со старым ограничением. Проверяем откат
 # миграции и смену списков без замены таблиц и без потери подтверждения.
-query -c 'DROP TABLE etl.core_version, etl.schema_migrations;
+query -c 'DROP VIEW etl.load_progress, etl.active_loads, etl.load_step_history;
+    DROP TABLE etl.core_version, etl.schema_migrations, etl.load_activity;
+    ALTER TABLE etl.run_log DROP COLUMN steps;
     ALTER TABLE etl.oracle_policy ADD CONSTRAINT old_distinct CHECK (NOT read_servers && write_servers)'
 expect_rejection 'Несовместимые ограничения' install_etl "${single[@]}"
 [[ $(query -c "SELECT to_regclass('etl.core_version') IS NULL AND to_regclass('etl.schema_migrations') IS NULL") == t ]]
@@ -145,8 +149,10 @@ expect_rejection 'JSON-массив' install_etl "${shared[@]}" -v 'filter_schem
 [[ $(query -c "SELECT to_regclass('etl.core_version') IS NULL AND to_regclass('etl.schema_migrations') IS NULL") == t ]]
 flows_before=$(snapshot_flows)
 install_etl "${shared[@]}"
-[[ $(query -c 'SELECT release_version,schema_revision,role_mode,owner_role,runner_role FROM etl.core_version') == '0.5.1|3|split|etl_owner|etl_runner' ]]
-[[ $(query -c 'SELECT revision,release_version,length(checksum) FROM etl.schema_migrations ORDER BY revision') == $'1|0.5.1|64\n2|0.5.1|64\n3|0.5.1|64' ]]
+[[ $(query -c 'SELECT release_version,schema_revision,role_mode,owner_role,runner_role FROM etl.core_version') == '0.6.0|4|split|etl_owner|etl_runner' ]]
+[[ $(query -c 'SELECT revision,release_version,length(checksum) FROM etl.schema_migrations ORDER BY revision') == $'1|0.6.0|64\n2|0.6.0|64\n3|0.6.0|64\n4|0.6.0|64' ]]
+[[ $(query -c 'SELECT count(*), count(steps), (SELECT count(*) FROM etl.load_step_history),
+    (SELECT count(*) FROM etl.load_activity) FROM etl.run_log') == '1|0|0|0' ]]
 [[ $(query -c "$legacy") == 0 && $(query -c "$visible") == '1|1' ]]
 [[ $(snapshot_flows) == "$flows_before" ]]
 both="SET ROLE etl_owner; SELECT EXISTS (SELECT FROM etl.oracle_sources WHERE oid='crm.dst'::regclass),

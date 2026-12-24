@@ -98,7 +98,7 @@ BEGIN
         END IF;
         IF NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = v_schema AND relname = 'core_version'
                        AND relkind = 'r' AND relowner = v_schema_owner) THEN
-            RAISE EXCEPTION 'Передача схемы etl разрешена только после обновления до ревизии 3 с прежними ролями';
+            RAISE EXCEPTION 'Передача схемы etl разрешена только после обновления с прежними ролями';
         END IF;
     END IF;
     -- Администратор может подготовить схему для NOLOGIN без CREATE на БД.
@@ -127,6 +127,7 @@ $prepare$))
 \ir migrations/001_initial.sql
 \ir migrations/002_delete_check.sql
 \ir migrations/003_role_mode.sql
+\ir migrations/004_load_steps.sql
 
 -- Во время передачи has_*_privilege видит также временные права прежнего
 -- владельца. Проверяем выдачи, которые останутся после снятия членства.
@@ -267,8 +268,24 @@ BEGIN
            AND (v_rel.relforcerowsecurity OR NOT v_rel.relowner = ANY(v_roles)) THEN
             RAISE EXCEPTION 'Поток %: к % для владельца % применяется RLS', v_rel.id, v_rel.rel, current_user;
         END IF;
-        IF v_rel.relkind = 'v' AND NOT 'SELECT' = ANY(v_rights) THEN
+        IF v_rel.relkind IN ('v','m') AND NOT 'SELECT' = ANY(v_rights) THEN
             RAISE EXCEPTION 'Поток %: владельцу % нужен SELECT на представление %', v_rel.id, current_user, v_rel.rel;
+        END IF;
+        -- Под security_invoker чтение идёт с правами будущего владельца
+        -- ядра. Временное наследование прежней роли после перехода исчезнет.
+        IF v_rel.is_source AND v_rel.direction = 'pg2oracle' AND v_rel.relkind = 'v'
+           AND (SELECT option_value::boolean FROM pg_class c, pg_options_to_table(c.reloptions)
+                WHERE c.oid = v_rel.rel AND option_name = 'security_invoker')
+           AND EXISTS (
+               SELECT FROM pg_rewrite r JOIN pg_depend d
+                   ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass
+               JOIN pg_class t ON t.oid = d.refobjid AND t.oid <> r.ev_class
+               WHERE r.ev_class = v_rel.rel AND r.rulename = '_RETURN' AND NOT EXISTS (
+                   SELECT FROM aclexplode(coalesce(t.relacl, acldefault('r', t.relowner)))
+                   WHERE grantee = ANY(v_roles) AND privilege_type = 'SELECT'
+               )
+           ) THEN
+            RAISE EXCEPTION 'Поток %: владельцу % нужен SELECT на базы security_invoker', v_rel.id, current_user;
         END IF;
         IF v_rel.is_source THEN
             -- Для LOCK TABLE в ACCESS SHARE одних выдач на колонки недостаточно.
@@ -347,7 +364,31 @@ BEGIN
 END;
 $access$;
 
--- Передаём только проверенные объекты ревизии 3. Имена со всеми входными
+-- Один список для передачи владения и проверки прав в 04. На новой БД
+-- сигнатуры разрешаются только после создания всех перегрузок в 02 и 03.
+CREATE FUNCTION pg_temp.etl_step_procedures() RETURNS regprocedure[]
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $steps$
+BEGIN
+    RETURN ARRAY[
+        'etl.load_step(jsonb,text,text,boolean,timestamptz)',
+        'etl.append_events(jsonb,text,etl.table_config,text,bigint,etl.table_state)',
+        'etl.append_history_diff(jsonb,text,etl.table_config,text,bigint,etl.table_state)',
+        'etl.append_history_generation(jsonb,text,etl.table_config,text,bigint,etl.table_state)',
+        'etl.begin_load(jsonb,text,etl.table_config,timestamptz)',
+        'etl.finish_load(jsonb,text,text,bigint,etl.load_result)',
+        'etl.prepare_upsert(jsonb,text,etl.table_config,text,bigint,etl.table_state)',
+        'etl.replace_snapshot(jsonb,text,etl.table_config,text,bigint)',
+        'etl.stage_checked_delta(jsonb,text,etl.table_config,bigint,text,text,text,text)',
+        'etl.stage_history(jsonb,text,etl.table_config,text,bigint,etl.table_state)',
+        'etl.stage_snapshot(jsonb,text,etl.table_config,text,bigint)',
+        'etl.stage_source(jsonb,text,etl.table_config,text,bigint,etl.table_state)',
+        'etl.upsert_oracle(jsonb,text,etl.table_config,text,bigint,etl.table_state)',
+        'etl.upsert_pg(jsonb,text,etl.table_config,text,bigint,etl.table_state)'
+    ]::regprocedure[];
+END;
+$steps$;
+
+-- Передаём только проверенные объекты ревизии 4. Имена со всеми входными
 -- типами исключают подмену подпрограммы одноимённой перегрузкой.
 CREATE PROCEDURE pg_temp.etl_transfer(p_previous oid, p_previous_runner text) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $transfer$
@@ -356,14 +397,17 @@ DECLARE
     v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
     v_runner oid := (SELECT oid FROM pg_roles WHERE rolname = p_previous_runner);
     v_tables name[] := ARRAY['core_version','schema_migrations','table_config','table_state','row_state',
-                             'run_log','oracle_policy','oracle_bindings'];
-    v_views name[] := ARRAY['oracle_sources','oracle_routes','oracle_targets'];
+                             'run_log','oracle_policy','oracle_bindings','load_activity'];
+    v_views name[] := ARRAY['oracle_sources','oracle_routes','oracle_targets',
+                            'active_loads','load_progress','load_step_history'];
     v_types name[] := v_tables || v_views || 'load_result'::name;
     v_functions regprocedure[] := ARRAY[
         'etl.check_oracle_key_plan(text,integer)', 'etl.check_oracle_values(text,text)',
         'etl.confirm_oracle_target(text,oid,text,text,text)',
         'etl.delta_predicate(etl.table_config,timestamp)', 'etl.fdw_names(jsonb)',
         'etl.load_columns(etl.table_config)', 'etl.lock_relation(regclass,boolean)',
+        'etl.lock_local_view(oid)', 'etl.safe_view_expression(oid)', 'etl.validate_local_view(text,oid)',
+        'etl.load_step_codes()', 'etl.sample_loads()',
         'etl.oracle_access(oid,oid,oid,integer)', 'etl.oracle_key(text[])',
         'etl.oracle_key_batches(text,text,text,text[])', 'etl.projected_attributes(etl.table_config)',
         'etl.retention_batch(text,timestamptz,text)', 'etl.retention_bound(text,interval,timestamptz)',
@@ -389,7 +433,7 @@ DECLARE
         'etl.stage_source(etl.table_config,text,bigint,etl.table_state)',
         'etl.upsert_oracle(etl.table_config,text,bigint,etl.table_state)',
         'etl.upsert_pg(etl.table_config,text,bigint,etl.table_state)'
-    ]::regprocedure[];
+    ]::regprocedure[] || pg_temp.etl_step_procedures();
     v_name name;
     v_proc regprocedure;
 BEGIN
@@ -498,8 +542,8 @@ $transfer$;
 CREATE PROCEDURE pg_temp.etl_migrate(p_runner text, p_allow_role_change boolean) LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.5.1';
-    v_target_revision constant integer := 3;
+    v_target_release constant text := '0.6.0';
+    v_target_revision constant integer := 4;
     v_release text;
     v_revision integer := 0;
     v_step integer;
@@ -684,7 +728,8 @@ BEGIN
         ('row_state', 'id text NOT NULL, row_hash text NOT NULL, first_seen_load bigint, last_seen_load bigint', 'id, row_hash'),
         ('run_log', 'run_id bigint NOT NULL, id text, profile text, direction text, started_at timestamp with time zone, ' ||
          'finished_at timestamp with time zone, inserted bigint, updated bigint, deleted bigint, ' ||
-         'new_versions bigint, status text, error text', 'run_id'),
+         'new_versions bigint, status text, error text, steps jsonb', 'run_id'),
+        ('load_activity', 'singleton boolean NOT NULL', 'singleton'),
         ('core_version', 'singleton boolean NOT NULL DEFAULT true, release_version text NOT NULL, ' ||
          'schema_revision integer NOT NULL, installed_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(), ' ||
          'role_mode text NOT NULL, owner_role text NOT NULL, runner_role text NOT NULL', 'singleton'),
@@ -705,6 +750,9 @@ BEGIN
     LIMIT 1;
     IF v_bad_table IS NOT NULL THEN
         RAISE EXCEPTION 'Несовместимая структура etl.%', v_bad_table;
+    END IF;
+    IF EXISTS (SELECT FROM ONLY etl.load_activity) THEN
+        RAISE EXCEPTION 'Служебная таблица etl.load_activity должна быть пустой';
     END IF;
     IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'etl.oracle_bindings'::regclass
                    AND contype = 'f' AND confrelid = 'etl.table_config'::regclass

@@ -9,8 +9,9 @@ from psycopg2.extras import Json
 from .config import TableConfig
 from .config_db import (
     Busy, DatabaseError, binding_matches, check_objects, differences,
-    expected_binding, group_rule, registered, transaction,
+    expected_binding, group_rule, registered, sql_stage, transaction,
 )
+from .diagnostics import Issue
 
 
 def _lock(cur, tables):
@@ -24,33 +25,29 @@ def _lock(cur, tables):
             cur.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0))",
                         (flow_id,))
             if cur.fetchone() != (True,):
-                raise Busy(f"{flow_id} — операция ещё выполняется")
+                issue = Issue("transaction", "busy")
+                raise Busy(issue, failures={flow_id: [issue]})
         cur.execute("LOCK TABLE etl.table_config IN ACCESS EXCLUSIVE MODE NOWAIT")
         cur.execute("LOCK TABLE etl.table_state, etl.row_state IN SHARE MODE NOWAIT")
-    except psycopg2.errors.LockNotAvailable:
-        raise Busy("Конфигурация или состояние заняты. Повторите после завершения операции.") from None
+    except psycopg2.errors.LockNotAvailable as exc:
+        raise Busy(Issue("transaction", "busy", sqlstate=exc.pgcode)) from None
 
 
-def _state_error(previous, row):
+def _state_errors(previous, row):
     if previous is None:
-        return "есть состояние без конфигурации"
+        return [Issue("state", "orphan_state")]
     protected = ("source", "target", "direction", "profile", "watermark_col")
     changed = [key for key in protected if row[key] != previous[key]]
     old_keys = previous["key_cols"] or []
     if (not all(isinstance(k, str) for k in old_keys)
             or set(old_keys) != set(row["key_cols"] or [])):
         changed.append("key_cols")
-    if changed:
-        return "есть состояние, нельзя менять " + ", ".join(changed)
-    return None
+    return [Issue("state", "state_change", field) for field in changed]
 
 
-def _display(value):
-    return "NULL" if value is None else repr(value)
-
-
-def _plan(cur, tables, grants):
-    projects, errors = check_objects(cur, tables, grants=grants)
+def _plan(cur, tables, grants, *, dry_run):
+    projects, failures = check_objects(cur, tables, grants=grants)
+    errors = {key: [issue] for key, issue in failures.items()}
     previous = registered(cur, projects)
     # Начинаем с выбранных id. У осиротевшего состояния строки config нет.
     cur.execute("""
@@ -60,17 +57,18 @@ def _plan(cur, tables, grants):
     """, (list(projects),))
     for key, in cur.fetchall():
         row = projects[key].row
-        reason = _state_error(previous.get(key), row)
+        issues = _state_errors(previous.get(key), row)
         # ALTER FOREIGN TABLE меняет удалённый объект без смены OID.
         # Без прежней привязки перенос watermark тоже нельзя обосновать.
-        if (not reason and row["direction"] == "pg2oracle"
+        if (not issues and row["direction"] == "pg2oracle"
                 and not binding_matches(cur, grants[key], row["target"])):
-            reason = "есть состояние, нельзя менять подтверждение приёмника Oracle"
-        if reason:
-            errors[key] = f"{key} — {reason}. Используйте новый id или отдельную миграцию."
+            issues.append(Issue("state", "state_binding", "target"))
+        if issues:
+            errors.setdefault(key, []).extend(issues)
     if errors:
-        raise DatabaseError("\n".join(errors.values()))
+        raise DatabaseError(Issue("registration", "db_error"), failures=errors)
 
+    operation = "preview" if dry_run else "apply"
     changes, report = [], []
     for table in tables:
         key = table.id
@@ -85,19 +83,17 @@ def _plan(cur, tables, grants):
             status = "отключение"
         else:
             status = "изменение"
-        report.append(f"{key} — {status}")
+        details = [status]
         if not binding_matches(cur, grants[key], project.row["target"]):
-            report.append("  Требуется обновление подтверждения маршрута Oracle")
-        # Не выводим произвольные значения из ранее зарегистрированной строки.
-        for field, (_, after) in diff.items():
-            value = _display(after)
-            if field in ("source", "target"):
-                value = f"{getattr(table, field)} (OID {value})"
-            report.append(f"  {field}  {value}")
-        if old and "load_cols" in diff:
-            report.append("  Изменение load_cols может потребовать дозагрузки данных.")
+            details.append("Требуется обновление подтверждения маршрута Oracle")
+        # Имена полей заданы TableConfig. Значения могут содержать имена
+        # объектов, литералы и другие сведения, которых в журнале быть не должно.
         if diff:
+            details.append("Изменённые поля — " + ", ".join(diff))
+            if old and "load_cols" in diff:
+                details.append("Изменение load_cols может потребовать дозагрузки данных")
             changes.append(project)
+        report.append(f"{key} — {operation} / registration — " + ". ".join(details) + ".")
     return projects, changes, report
 
 
@@ -113,18 +109,25 @@ def _write(cur, changes):
         ON CONFLICT (id) DO UPDATE SET {assignments}
     """).format(columns=columns, assignments=assignments)
     for project in changes:
-        try:
+        key = project.row["id"]
+        with sql_stage("registration", flow_id=key):
             cur.execute(statement, (Json(project.row),))
-        except psycopg2.Error as exc:
-            raise DatabaseError(f"{project.row['id']} — ошибка записи etl.table_config "
-                                f"(SQLSTATE {exc.pgcode}).") from None
         if cur.rowcount != 1:
-            raise DatabaseError(f"{project.row['id']} — запись не выполнена")
+            issue = Issue("registration", "write_failed")
+            raise DatabaseError(issue, failures={key: [issue]})
     actual = registered(cur, (project.row["id"] for project in changes))
     for project in changes:
         key = project.row["id"]
-        if differences(project, actual.get(key)):
-            raise DatabaseError(f"{key} — фактические поля отличаются от проекта после записи")
+        if key not in actual:
+            # Без строки сравнение полей невозможно, даже если INSERT вернул 1.
+            issue = Issue("registration", "registration_missing")
+            raise DatabaseError(issue, failures={key: [issue]})
+        diff = differences(project, actual[key])
+        if diff:
+            issues = [Issue("registration", "write_mismatch", name) for name in names if name in diff]
+            if not issues:
+                issues = [Issue("registration", "write_mismatch")]
+            raise DatabaseError(issues[0], failures={key: issues})
 
 
 def _confirm(cur, projects, grants):
@@ -133,14 +136,18 @@ def _confirm(cur, projects, grants):
     for key, project in projects.items():
         grant = grants[key]
         target = project.row["target"]
-        if grant.direction == "pg2oracle":
-            cur.execute("SELECT etl.confirm_oracle_target(%s, %s::oid, %s, %s, %s)",
-                        (key, *expected_binding(grant, target)))
-        else:
-            cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
+        confirm = grant.direction == "pg2oracle"
+        with sql_stage("binding", "target" if confirm else None, flow_id=key):
+            if confirm:
+                cur.execute("SELECT etl.confirm_oracle_target(%s, %s::oid, %s, %s, %s)",
+                            (key, *expected_binding(grant, target)))
+            else:
+                cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
     for key, project in projects.items():
         if not binding_matches(cur, grants[key], project.row["target"]):
-            raise DatabaseError(f"{key} — маршрут не подтверждён после записи")
+            reason = "binding_mismatch" if grants[key].direction == "pg2oracle" else "binding_unexpected"
+            issue = Issue("registration", reason)
+            raise DatabaseError(issue, failures={key: [issue]})
 
 
 def apply(tables: list[TableConfig], *, dry_run: bool, connect, grants) -> list[str]:
@@ -153,7 +160,7 @@ def apply(tables: list[TableConfig], *, dry_run: bool, connect, grants) -> list[
     with transaction(readonly=dry_run, connect=connect, rule=rule) as cur:
         if not dry_run:
             _lock(cur, tables)
-        projects, changes, report = _plan(cur, tables, grants)
+        projects, changes, report = _plan(cur, tables, grants, dry_run=dry_run)
         if not dry_run:
             if changes:
                 _write(cur, changes)

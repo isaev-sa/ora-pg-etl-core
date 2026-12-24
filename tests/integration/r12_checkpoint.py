@@ -1,4 +1,4 @@
-"""Первый запуск 0.5.1 на одноразовой копии после r12_lab.py, без рабочих подключений."""
+"""Первый запуск 0.6.0 на одноразовой копии после r12_lab.py, без рабочих подключений."""
 
 import argparse
 from datetime import datetime, timezone
@@ -119,12 +119,14 @@ def check_core(mode, db="dwh"):
     """, database=db).splitlines()
     owners = "airflow_fdw|airflow_fdw|airflow_fdw" if mode == "single" else "etl_owner|etl_runner|etl_owner"
     calls = "f|" if mode == "single" else "t|load,log_load_error,retention,retention_batch"
-    assert facts[:3] == [f"0.5.1|3|{mode}|{owners}", "{1,2,3}", calls], facts
+    assert facts[:3] == [f"0.6.0|4|{mode}|{owners}", "{1,2,3,4}", calls], facts
+    assert pg("SELECT count(*) FROM etl.load_activity;", database=db) == "0"
     rights = pg(RIGHTS, database=db)
     assert permitted(mode, rights), rights
     runner = "r10_crm" if db == "dwh" else "r10_analytics"
     with login(runner, db) as cursor:
-        for table in ("core_version", "schema_migrations", "table_config", "table_state", "row_state", "run_log"):
+        for table in ("core_version", "schema_migrations", "table_config", "table_state", "row_state", "run_log",
+                      "load_activity", "active_loads", "load_progress", "load_step_history"):
             try:
                 cursor.execute(f"SELECT * FROM etl.{table} LIMIT 0")
             except psycopg2.errors.InsufficientPrivilege:
@@ -230,6 +232,13 @@ def load_clients(rows, inserted, *, first):
         actual = check_clients(rows)
         assert after["last_run_id"] == result["run_id"]
         assert after["last_watermark"] == f"2026-01-{rows[-1][0]:02}T00:00:00", after
+        history = pg(f"""
+            SELECT step_no, step_name, step_status FROM etl.load_step_history
+            WHERE run_id={result['run_id']} ORDER BY step_no;
+        """).splitlines()
+        assert result["steps"] and history == [
+            f"{n}|{step['code']}|completed" for n, step in enumerate(result["steps"], 1)
+        ], history
         log("проверена загрузка", dag_run=number, target=actual, state=after, run=result)
     finally:
         pause(DAG)

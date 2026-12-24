@@ -309,6 +309,8 @@ def check_load(project, flow_id, config_dir, *, run_id) -> Route:
 
 # При передаче схемы прежний логин может остаться тем же. В split
 # исключаем доступ к владельцу через SET, наследование и выдачу ролей.
+# CURRENT_TIMESTAMP даёт xact_start без отдельного запроса или чтения
+# статистики в транзакции загрузки. Права на наблюдение могут отсутствовать.
 _EXECUTOR_SQL = """
     SELECT CASE %s
         WHEN 'single' THEN n.nspowner = l.oid
@@ -325,7 +327,7 @@ _EXECUTOR_SQL = """
                OR pg_catalog.has_schema_privilege(a.oid, n.oid, 'CREATE')
         )
     END AND pg_catalog.has_schema_privilege(l.oid, n.oid, 'USAGE')
-        AND pg_catalog.has_function_privilege(l.oid, p.oid, 'EXECUTE')
+        AND pg_catalog.has_function_privilege(l.oid, p.oid, 'EXECUTE'), CURRENT_TIMESTAMP
     FROM pg_catalog.pg_namespace n
     JOIN pg_catalog.pg_roles l ON l.rolname = current_user
     JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid AND p.proowner = n.nspowner
@@ -341,12 +343,17 @@ _SINGLE_SQL = """
 
 
 def verify_runner(cursor, grant):
-    """Сверяет БД, логин и роль перед загрузкой, очисткой и отдельной записью ошибки."""
+    """Сверяет БД, логин и роль, возвращает начало проверенной транзакции.
+
+    При расхождении вызывает PolicyError. В autocommit время относится только
+    к проверке прав. Для наблюдения за CALL оно пригодно в общей транзакции.
+    """
     cursor.execute(access.SESSION_SQL)
     facts = cursor.fetchone()
     access.verify_session(grant.rule, facts, admin=False)
     cursor.execute(_EXECUTOR_SQL, (grant.rule.role_mode,))
-    if cursor.fetchone() != (True,):
+    permissions = cursor.fetchone()
+    if not permissions or len(permissions) != 2 or permissions[0] is not True:
         raise access.PolicyError("Режим или права исполнителя не совпадают с регистрацией")
     if grant.rule.role_mode == "single":
         # После перехода в split владелец может сохраниться. Таблицу версий
@@ -354,6 +361,7 @@ def verify_runner(cursor, grant):
         cursor.execute(_SINGLE_SQL)
         if cursor.fetchall() != [("single", facts[2], facts[2], True)]:
             raise access.PolicyError("Регистрация single не соответствует версии ядра")
+    return permissions[1]
 
 
 def lock_runner(cursor, flow_id):

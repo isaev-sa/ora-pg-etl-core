@@ -53,6 +53,7 @@ class InstallSQL(unittest.TestCase):
         for name, checksum in (
             ("001_initial.sql", "43b2d5abc9e8e1e70f0ed6ec8f9333f4412aac3872906df11f43758ff36165dd"),
             ("002_delete_check.sql", "129118ddddf90264ff1ee3623bfc97bad07f450e5206795bbc30b1fc167777f8"),
+            ("003_role_mode.sql", "e906411c8072c85ac417b747ee9eb56575ce093ae340bc22e2acc68a707ee6ab"),
         ):
             with self.subTest(migration=name):
                 source = (installer.SQL / "migrations" / name).read_text(encoding="utf-8")
