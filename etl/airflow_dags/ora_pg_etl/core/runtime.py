@@ -1,6 +1,6 @@
 """Привязка запуска к YAML, версии кода и подтверждению в метаданных Airflow."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 import os
@@ -59,6 +59,7 @@ class Route:
     flow: ProjectIntegration
     grant: access.Grant
     dag_run: Run
+    confirmed: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -75,9 +76,111 @@ class Snapshot:
 
     @property
     def binding(self):
-        """Привязка административной операции к проверяемому набору."""
-        return Binding(self.env, digest([self.code, [asdict(r) for r in self.policy],
-                                         [asdict(f) for f in self.flows]]))
+        """Состав запуска хранится в исходных TaskInstance и не зависит от dag_hash."""
+        return Queue(self.env, self.code, _manifest(self))
+
+
+@dataclass(frozen=True)
+class Queue(Binding):
+    entries: list
+
+    def labels(self, task_id):
+        """Разбивает снимок по границе task_display_name Airflow 2.9.3 (2000 символов)."""
+        payload = json.dumps(self.entries, separators=(",", ":"))
+        chunks = [payload[n:n+1800] for n in range(0, len(payload), 1800)]
+        header = super().task_display_name(task_id)
+        result = {task_id: f"{header} {len(chunks)} {digest(payload)} {chunks[0]}"}
+        for index, chunk in enumerate(chunks[1:], 1):
+            result[f"scope_{index}"] = chunk
+        return result
+
+    def task_display_name(self, task_id):
+        """Возвращает заголовок исходного запуска с первой частью состава."""
+        return self.labels(task_id)[task_id]
+
+    def publish(self, task_id):
+        """Добавляет при необходимости служебные задачи без исполнения на worker."""
+        labels = self.labels(task_id)
+        primary = labels.pop(task_id)
+        if labels:
+            from airflow.operators.empty import EmptyOperator
+            for key, name in labels.items():
+                EmptyOperator(task_id=key, task_display_name=name, retries=0, do_xcom_push=False)
+        return primary
+
+
+def _manifest(snapshot):
+    rejected = [(p.project, r.flow_id) for p in snapshot.projects for r in p.rejections
+                if r.flow_id and r.postgres == "metadata"]
+    ids = [f.table.id for f in snapshot.flows] + [key for _, key in rejected]
+    known = records(snapshot.env, ids=ids, corrupt=set())
+    entries = []
+    # Даже до создания DagRun YAML мог уже не читаться. Берём известную
+    # область из регистрации, но не разрешаем операцию по прежней версии.
+    for project, key in rejected:
+        old = known.get(key)
+        if old and old.project == project:
+            aliases = {rule.postgres for rule in snapshot.policy
+                       if rule.project == project and rule.env == snapshot.env
+                       and digest(rule.identity) == old.database}
+            if len(aliases) == 1:
+                entries.append([project, key, aliases.pop(), None])
+    for flow in snapshot.flows:
+        previous = known.get(flow.table.id)
+        route = previous.route if previous and previous.project == flow.project else None
+        record = candidate(flow, snapshot.policy, route)
+        permissions = []
+        if route is None and flow.table.direction == "oracle2pg":
+            # До первой регистрации фактическая таблица за VIEW ещё неизвестна.
+            rule = config.grant_for(snapshot.policy, flow).rule
+            permissions = sorted((asdict(x) for x in (*rule.reads, *rule.read_schemas)), key=digest)
+            permissions.append(rule.destinations)
+        token = digest([record.registration, record.schedule, permissions])
+        entries.append([flow.project, flow.table.id, flow.postgres, token])
+    return entries
+
+
+def queued(snapshot, dag_id, task_id, run_id, allowed_conf):
+    """Проверяет среду и код запуска, оставляет только неизменившиеся ID из очереди."""
+    if not isinstance(run_id, str) or not run_id:
+        raise ConfigError("Требуется исходный DagRun")
+    try:
+        run, names = _metadata(dag_id, run_id)
+        prefix = Binding(snapshot.env, snapshot.code).task_display_name(task_id) + " "
+        header = names[task_id]
+        if not header.startswith(prefix) or any(k != task_id and not re.fullmatch(r"scope_\d+", k) for k in names):
+            raise ValueError
+        count, expected, first = header[len(prefix):].split(" ", 2)
+        payload = first + "".join(names[f"scope_{n}"] for n in range(1, int(count)))
+        if digest(payload) != expected:
+            raise ValueError
+        original = {(project, key): (db, token) for project, key, db, token in json.loads(payload)}
+    except Exception:
+        raise ConfigError("Не удалось подтвердить исходный состав, среду или код DagRun") from None
+    _check_conf(run, allowed_conf)
+    current = {(project, key): (db, token) for project, key, db, token in _manifest(snapshot)}
+    projects = []
+    for item in snapshot.projects:
+        flows, errors, rejected = [], list(item.errors), list(item.rejections)
+        for flow in item.flows:
+            pair = item.project, flow.table.id
+            if original.get(pair) == current[pair]:
+                flows.append(flow)
+            else:
+                errors.append(f"{flow.table.id}: изменён состав запуска")
+                db = original.get(pair, current[pair])[0]
+                rejected.append(config.Rejection(db, flow.table.id, config.Issue("config", "stale")))
+        for (project, key), (db, _) in original.items():
+            if (project == item.project and (project, key) not in current
+                    and not any(r.flow_id == key for r in rejected) and not item.unavailable):
+                errors.append(f"{key}: изменён состав запуска")
+                rejected.append(config.Rejection(db, key, config.Issue("config", "stale")))
+        # В очереди известен исходный алиас даже при нечитаемом YAML.
+        rejected = [replace(r, postgres=original[item.project, r.flow_id][0])
+                    if r.postgres == "metadata" and (item.project, r.flow_id) in original else r
+                    for r in rejected]
+        projects.append(replace(item, flows=tuple(flows), errors=tuple(errors), rejections=tuple(rejected)))
+    return replace(snapshot, projects=tuple(projects)), run
 
 
 @dataclass(frozen=True)
@@ -93,6 +196,7 @@ class Record:
     schedule: str
     generation: str
     phase: str
+    route: dict | None = None
 
     @property
     def key(self):
@@ -104,29 +208,51 @@ def record_key(env, flow_id):
     return f"ora_pg_etl_sync_{env}_" + digest(flow_id)
 
 
-def candidate(flow, policy):
-    """Версия регистрации включает только правило выбранной БД проекта."""
-    rule = config.grant_for(policy, flow).rule
-    parameters = asdict(rule)
-    # В 0.3.0 режим split был единственным и не входил в сериализацию.
-    # Явное указание этого же режима не должно отзывать действующие допуски.
-    if rule.role_mode == "split":
-        del parameters["role_mode"]
-    registration = digest([flow.env, flow.project, asdict(flow.table), parameters])
+def candidate(flow, policy, route=None):
+    """Связывает поколение только с разрешением на подтверждённый объект."""
+    grant = config.grant_for(policy, flow)
+    rule = grant.rule
+    fact = None
+    if route is None and grant.direction == "pg2oracle":
+        fact = next(b for b in rule.writes if b.relation == grant.target)
+    elif route is not None:
+        fact = access.Binding(tuple(route["relation"]), route["server"], route["schema"], route["table"])
+    destination = None
+    if fact is not None:
+        allowed = (access.read_allowed(rule, fact) if grant.direction == "oracle2pg"
+                   else fact in rule.writes and fact.relation == grant.target)
+        if allowed:
+            destination = next(d for d in rule.destinations if d[0] == fact.server)
+    parameters = [rule.identity, rule.postgres, rule.conn_id, rule.login_sha256,
+                  grant.source, grant.target, destination, route]
+    table = asdict(flow.table)
+    # Значение по умолчанию сохраняет поколение потоков, зарегистрированных до миграции.
+    if table["delete_check_strategy"] == "batches":
+        del table["delete_check_strategy"]
+    if table["oracle_bulk_delete"] is False:
+        del table["oracle_bulk_delete"]
+    registration = digest([flow.env, flow.project, table, parameters])
     schedule = digest([flow.planning.schedule, flow.planning.timezone])
     return Record(flow.env, flow.project, flow.table.id, flow.dag_id, digest(rule.identity),
-                  registration, schedule, uuid4().hex, "pending")
+                  registration, schedule, uuid4().hex, "pending", route)
 
 
 def _decode(row, env):
     record = Record(**json.loads(row.val))
+    if record.route is not None:
+        route = record.route
+        if (not isinstance(route, dict) or not isinstance(route.get("relation"), list)
+                or len(route["relation"]) != 2 or not all(isinstance(part, str) for part in route["relation"])
+                or not all(isinstance(route.get(key), str) and route[key] for key in ("server", "schema", "table"))
+                or not re.fullmatch("[a-f0-9]{64}", route.get("endpoint", ""))):
+            raise ConfigError("Повреждена привязка маршрута")
     if (record.env != env or record.key != row.key
             or record.phase not in {"pending", "applying", "unknown", "verify", "ready",
                                     "disabled", "removed", "blocked"}
             or not all(re.fullmatch("[a-f0-9]{64}", token)
                        for token in (record.database, record.registration, record.schedule))
             or not re.fullmatch("[a-f0-9]{32}", record.generation)
-            or not record.flow_id.startswith(record.project + "__")
+            or not config.diagnostic_id(record.project, record.flow_id)
             or record.dag_id != record.project + "_load_" + record.flow_id[len(record.project) + 2:]):
         raise ConfigError("Повреждена запись допуска")
     return record
@@ -152,7 +278,7 @@ def records(env, ids=None, *, corrupt=None):
             for row in query:
                 try:
                     record = _decode(row, env)
-                except (ValueError, TypeError, AttributeError, ConfigError):
+                except Exception:
                     if corrupt is None:
                         raise
                     corrupt.add(row.key)
@@ -234,8 +360,8 @@ def parse_projects(dags_root, *, only=None):
 
 def binding(snapshot, flow, record, *, require=False):
     """Связывает задачу с конкретным поколением. Черновик доступен только для разбора."""
-    wanted = candidate(flow, snapshot.policy)
-    ready = (record is not None and record.phase == "ready" and record.registration == wanted.registration
+    wanted = candidate(flow, snapshot.policy, record.route if record else None)
+    ready = (record is not None and record.route is not None and record.phase == "ready" and record.registration == wanted.registration
              and record.database == wanted.database and record.env == flow.env and record.flow_id == flow.table.id
              and record.dag_id == flow.dag_id and record.project == flow.project and flow.table.enabled)
     if require and not ready:
@@ -250,7 +376,7 @@ def _project(project, config_dir):
     if directory != root / project / "etl/config" or ".." in directory.parts:
         raise ConfigError("Ожидается каталог <project>/etl/config")
     snapshot = parse_projects(root, only=project)
-    if snapshot.projects[0].errors:
+    if snapshot.projects[0].errors and not snapshot.flows:
         raise ConfigError(f"Проект {project}: проверьте YAML и политику")
     return snapshot
 
@@ -258,8 +384,10 @@ def _project(project, config_dir):
 def parse_loads(project, config_dir):
     """Один снимок проекта и одна выборка допусков независимо от числа загрузок."""
     snapshot = _project(project, config_dir)
-    known = records(snapshot.env, [f.table.id for f in snapshot.flows])
-    return tuple(Load(binding(snapshot, f, known.get(f.table.id)), f) for f in snapshot.flows)
+    corrupt = set()
+    known = records(snapshot.env, [f.table.id for f in snapshot.flows], corrupt=corrupt)
+    return tuple(Load(binding(snapshot, f, known.get(f.table.id)), f) for f in snapshot.flows
+                 if record_key(snapshot.env, f.table.id) not in corrupt)
 
 
 def _metadata(dag_id, run_id):
@@ -287,10 +415,14 @@ def _check_run(binding, dag_id, task_id, run_id, allowed_conf):
     # может создать новые TaskInstance в старом запуске.
     if task_id not in names or any(binding.task_display_name(key) != name for key, name in names.items()):
         raise ConfigError("Среда или версия поставки не совпадает с исходным DagRun")
+    _check_conf(run, allowed_conf)
+    return run
+
+
+def _check_conf(run, allowed_conf):
     if (not isinstance(run.conf, dict) or set(run.conf) - set(allowed_conf)
             or {"env", "environment"} & set(run.conf) or (run.run_type != "manual" and run.conf)):
         raise ConfigError("Недопустимые параметры dag_run.conf")
-    return run
 
 
 def check_load(project, flow_id, config_dir, *, run_id) -> Route:
@@ -304,64 +436,18 @@ def check_load(project, flow_id, config_dir, *, run_id) -> Route:
     run = _check_run(original, flow.dag_id, "load", run_id, ("load_mode", "delete_check", "direction"))
     if not active(flow.dag_id):
         raise ConfigError("Загрузка приостановлена")
-    return Route(flow, config.grant_for(snapshot.policy, flow, run.conf.get("direction")), run)
-
-
-# При передаче схемы прежний логин может остаться тем же. В split
-# исключаем доступ к владельцу через SET, наследование и выдачу ролей.
-# CURRENT_TIMESTAMP даёт xact_start без отдельного запроса или чтения
-# статистики в транзакции загрузки. Права на наблюдение могут отсутствовать.
-_EXECUTOR_SQL = """
-    SELECT CASE %s
-        WHEN 'single' THEN n.nspowner = l.oid
-        WHEN 'split' THEN NOT EXISTS (
-            WITH RECURSIVE reachable(oid) AS (
-                SELECT l.oid
-                UNION
-                SELECT m.roleid FROM pg_catalog.pg_auth_members m JOIN reachable r
-                    ON (m.member = r.oid AND m.set_option)
-                    OR (m.admin_option AND pg_catalog.pg_has_role(r.oid, m.member, 'USAGE'))
-            )
-            SELECT FROM reachable a
-            WHERE pg_catalog.pg_has_role(a.oid, n.nspowner, 'USAGE')
-               OR pg_catalog.has_schema_privilege(a.oid, n.oid, 'CREATE')
-        )
-    END AND pg_catalog.has_schema_privilege(l.oid, n.oid, 'USAGE')
-        AND pg_catalog.has_function_privilege(l.oid, p.oid, 'EXECUTE'), CURRENT_TIMESTAMP
-    FROM pg_catalog.pg_namespace n
-    JOIN pg_catalog.pg_roles l ON l.rolname = current_user
-    JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid AND p.proowner = n.nspowner
-    WHERE n.nspname = 'etl' AND p.proname = 'load' AND p.prokind = 'p' AND p.prosecdef
-      AND p.pronargs = 4 AND 'pg_catalog.text'::pg_catalog.regtype = ALL(p.proargtypes)
-"""
-
-
-_SINGLE_SQL = """
-    SELECT role_mode, owner_role, runner_role, singleton AND schema_revision >= 3
-    FROM etl.core_version
-"""
+    return Route(flow, config.grant_for(snapshot.policy, flow, run.conf.get("direction")), run, record.route)
 
 
 def verify_runner(cursor, grant):
-    """Сверяет БД, логин и роль, возвращает начало проверенной транзакции.
+    """Сверяет подключение, версию и права до CALL и наблюдения за загрузкой.
 
-    При расхождении вызывает PolicyError. В autocommit время относится только
-    к проверке прав. Для наблюдения за CALL оно пригодно в общей транзакции.
+    Возвращает начало транзакции проверенного сеанса, при подмене вызывает PolicyError.
     """
     cursor.execute(access.SESSION_SQL)
     facts = cursor.fetchone()
-    access.verify_session(grant.rule, facts, admin=False)
-    cursor.execute(_EXECUTOR_SQL, (grant.rule.role_mode,))
-    permissions = cursor.fetchone()
-    if not permissions or len(permissions) != 2 or permissions[0] is not True:
-        raise access.PolicyError("Режим или права исполнителя не совпадают с регистрацией")
-    if grant.rule.role_mode == "single":
-        # После перехода в split владелец может сохраниться. Таблицу версий
-        # читаем только после подтверждения владения в сеансе single.
-        cursor.execute(_SINGLE_SQL)
-        if cursor.fetchall() != [("single", facts[2], facts[2], True)]:
-            raise access.PolicyError("Регистрация single не соответствует версии ядра")
-    return permissions[1]
+    access.verify_session(grant.rule, facts)
+    return access.verify_owner(cursor, facts[2])
 
 
 def lock_runner(cursor, flow_id):
@@ -370,3 +456,16 @@ def lock_runner(cursor, flow_id):
                    (flow_id,))
     if cursor.fetchone() != (True,):
         raise ConfigError("Регистрация занята")
+
+
+def verify_registered_route(cursor, route):
+    """Проверяет подтверждение Airflow и каталог PostgreSQL под блокировкой потока."""
+    from psycopg2.extras import Json
+
+    cursor.execute("""
+        SELECT registered_route = %s::pg_catalog.jsonb
+           AND registered_route = etl.flow_route(source, target, direction)
+        FROM etl.table_config WHERE id = %s
+    """, (Json(route.confirmed), route.flow.table.id))
+    if cursor.fetchone() != (True,):
+        raise ConfigError("Изменился подтверждённый маршрут потока")

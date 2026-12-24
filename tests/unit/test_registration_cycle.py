@@ -1,5 +1,7 @@
 """Отказы всего цикла admin и sync на демопроектах с подстановкой сеансов."""
 
+from route_fixture import demo_route
+
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
@@ -24,7 +26,7 @@ class RegistrationCycle(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(runtime, "_environment", return_value="DEV"))
         self.snapshot = runtime.parse_projects(ROOT)
-        self.memory = {flow.table.id: replace(runtime.candidate(flow, self.snapshot.policy), phase="ready")
+        self.memory = {flow.table.id: replace(runtime.candidate(flow, self.snapshot.policy, demo_route(flow)), phase="ready")
                        for flow in self.snapshot.flows}
         self.metadata = self.enterContext(patch.object(runtime, "_metadata"))
         self.records = self.enterContext(patch.object(runtime, "records", side_effect=lambda env, **kw:
@@ -35,7 +37,7 @@ class RegistrationCycle(unittest.TestCase):
         self.connect = self.enterContext(patch.object(admin, "_connect", side_effect=RuntimeError(MARKER)))
         self.groups = self.enterContext(patch.object(project_db, "run_groups", wraps=project_db.run_groups))
         self.execute = self.enterContext(patch.object(project_db, "_execute",
-                                         return_value=project_db.GroupResult("dwh", "ok", ())))
+                                         return_value=project_db.GroupResult("dwh", "ok", (), confirmed={f.table.id: demo_route(f) for f in self.snapshot.flows})))
         engine = MagicMock()
         self.lock = engine.begin.return_value.__enter__.return_value.execute
         self.scalar = self.lock.return_value.scalar
@@ -85,7 +87,7 @@ class RegistrationCycle(unittest.TestCase):
 
     def stopped(self, operation, status, stage):
         rows = self.invoke(operation, fails=True)
-        self.records.assert_not_called()
+        self.assertTrue(all("ids" in c.kwargs for c in self.records.call_args_list))
         self.transition.assert_not_called()
         self.groups.assert_not_called()
         self.connect.assert_not_called()
@@ -110,10 +112,10 @@ class RegistrationCycle(unittest.TestCase):
         self.scalar.return_value = True
         for operation, status in (("sync", "ok"), ("apply", "committed"), ("check", "ok")):
             rows = self.invoke(operation, fails=False)
-            self.assertEqual([r["status"] for r in rows], [status] * (3 if operation == "sync" else 1))
+            self.assertEqual([r["status"] for r in rows], [status] * (6 if operation == "sync" else 3))
         self.assertEqual(self.memory, before)
         self.transition.assert_not_called()
-        self.assertEqual([c.args[0] for c in self.groups.call_args_list], ["check", "check"])
+        self.assertEqual([c.args[0] for c in self.groups.call_args_list], ["check"] * 6)
 
     def test_metadata_error_does_not_identify_a_competing_writer_or_dependency(self):
         for operation in ("sync", "apply", "check"):
@@ -153,7 +155,7 @@ class RegistrationCycle(unittest.TestCase):
                 self.assertIn("psycopg2-binary>=2.9.9,<3", message)
                 self.assertIn("pglast>=7,<8", message)
                 self.lock.assert_not_called()
-        self.assertEqual([r["status"] for r in self.invoke("sync", fails=False)], ["ok"] * 3)
+        self.assertEqual([r["status"] for r in self.invoke("sync", fails=False)], ["ok"] * 6)
         self.lock.assert_called_once()
 
     def test_unknown_still_requires_manual_check_after_writer_is_released(self):
@@ -162,19 +164,18 @@ class RegistrationCycle(unittest.TestCase):
         self.scalar.side_effect = [False, True, True, True]
         self.stopped("sync", "busy", "registration")
         rows = self.invoke("sync", fails=True)
-        result, = [row for row in rows if row["project"] == "crm"]
+        result, = [row for row in rows if row["flow_id"] == key]
         self.assertEqual(result["status"], "unknown")
         self.assertIn(key + " — sync / transaction", result["messages"][0])
         self.assertEqual(self.memory[key], held)
         self.assertEqual([c.args[0] for c in self.groups.call_args_list], ["check"])
         self.assertEqual(self.invoke("check", fails=False)[0]["status"], "ok")
         self.assertEqual(self.memory[key].phase, "ready")
-        self.assertEqual([r["status"] for r in self.invoke("sync", fails=False)], ["ok"] * 3)
-        # Ручной check сверяет всю группу, а перед допуском повторяет проверку
-        # только для записи с неопределённым исходом. Применения быть не должно.
+        self.assertEqual([r["status"] for r in self.invoke("sync", fails=False)], ["ok"] * 6)
+        # Ручной check сверяет выбранные ID отдельно, без повторного apply.
         group = {r.flow_id for r in self.memory.values() if r.project == "crm"}
         self.assertEqual([(c.args[0], c.kwargs["ids"]) for c in self.groups.call_args_list],
-                         [("check", {key}), ("check", group), ("check", {key})])
+                         [("check", {key})] + [("check", {fid}) for fid in sorted(group)])
 
     def test_local_busy_still_allows_other_groups_and_next_sync(self):
         key = "crm__clients"
@@ -182,11 +183,11 @@ class RegistrationCycle(unittest.TestCase):
         with patch.object(sync, "_running", return_value=True):
             rows = self.invoke("sync", fails=False)
         self.assertEqual(sorted((r["project"], r["status"]) for r in rows),
-                         [("billing", "ok"), ("billing", "ok"), ("crm", "busy")])
+                         [("billing", "ok")] * 3 + [("crm", "busy"), ("crm", "ok"), ("crm", "ok")])
         self.groups.assert_not_called()
         self.assertEqual(self.memory[key].phase, "pending")
-        self.execute.side_effect = [project_db.GroupResult("dwh", status, ()) for status in ("committed", "ok")]
+        self.execute.side_effect = [project_db.GroupResult("dwh", status, (), confirmed={f.table.id: demo_route(f) for f in self.snapshot.flows}) for status in ("committed", "ok")]
         rows = self.invoke("sync", fails=False)
-        self.assertEqual([r["status"] for r in rows if r["project"] == "crm"], ["committed"])
+        self.assertEqual([r["status"] for r in rows if r["flow_id"] == key], ["committed"])
         self.assertEqual(self.memory[key].phase, "ready")
         self.assertEqual([c.args[0] for c in self.groups.call_args_list], ["apply", "check"])

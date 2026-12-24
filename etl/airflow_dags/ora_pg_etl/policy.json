@@ -5,8 +5,7 @@
     "postgres": "dwh",
     "installation": "7400000000000000001",
     "database": "dwh",
-    "conn_id": "pg_crm_dev",
-    "admin_conn_id": "pg_crm_dev_admin",
+    "conn_id": "pg_dwh_dev",
     "sources": [
       "crm",
       "oracle_crm",
@@ -18,28 +17,11 @@
     ],
     "reads": [
       {
-        "relation": "oracle_crm.clients",
+        "local_schema": "oracle_crm",
         "server": "crm_read",
         "system": "xe_dev",
         "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "CLIENTS"
-      },
-      {
-        "relation": "oracle_crm.products",
-        "server": "crm_read",
-        "system": "xe_dev",
-        "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "PRODUCTS"
-      },
-      {
-        "relation": "oracle_crm.orders",
-        "server": "crm_read",
-        "system": "xe_dev",
-        "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "ORDERS"
+        "schema": "R10_CRM"
       }
     ],
     "writes": [
@@ -52,8 +34,7 @@
         "table": "RESULTS"
       }
     ],
-    "runner_sha256": "13fe90a8108a073a323263eabad32fb082732b3f3ef11eac78917869a573350b",
-    "admin_sha256": "daa98ce97f40268bf6d5211838d0dd61b5c33f56f30deb52ade3543de3db9def"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "billing",
@@ -61,8 +42,7 @@
     "postgres": "dwh",
     "installation": "7400000000000000001",
     "database": "dwh",
-    "conn_id": "pg_billing_dev",
-    "admin_conn_id": "pg_billing_dev_admin",
+    "conn_id": "pg_dwh_dev",
     "sources": [
       "billing",
       "oracle_billing",
@@ -92,8 +72,7 @@
         "table": "BALANCES"
       }
     ],
-    "runner_sha256": "ad7a53c8cd9c50cc896df84b1d1618a1038c648a8c3b092917aa3933993bfd54",
-    "admin_sha256": "78bd464f22922f4a23e0570fc5b19cdbeae76b9b4f2cc781bea623e4026330e9"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "billing",
@@ -102,7 +81,6 @@
     "installation": "7400000000000000001",
     "database": "analytics",
     "conn_id": "pg_analytics_dev",
-    "admin_conn_id": "pg_analytics_dev_admin",
     "sources": [
       "billing",
       "oracle_billing",
@@ -123,8 +101,7 @@
       }
     ],
     "writes": [],
-    "runner_sha256": "33fa63ccbbb4c2a44862586db97159d72d2e200d77d59f53120c95c05ae431a1",
-    "admin_sha256": "d78caa53ea384db6784599ed53a1aa5d665d81d8feb80c17e815c0b40e7b1a73"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "crm",
@@ -132,8 +109,7 @@
     "postgres": "dwh",
     "installation": "7400000000000000002",
     "database": "dwh",
-    "conn_id": "pg_crm_stage",
-    "admin_conn_id": "pg_crm_stage_admin",
+    "conn_id": "pg_dwh_stage",
     "sources": [
       "crm",
       "oracle_crm",
@@ -145,28 +121,11 @@
     ],
     "reads": [
       {
-        "relation": "oracle_crm.clients",
+        "local_schema": "oracle_crm",
         "server": "crm_read",
         "system": "xe_stage",
         "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "CLIENTS"
-      },
-      {
-        "relation": "oracle_crm.products",
-        "server": "crm_read",
-        "system": "xe_stage",
-        "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "PRODUCTS"
-      },
-      {
-        "relation": "oracle_crm.orders",
-        "server": "crm_read",
-        "system": "xe_stage",
-        "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "ORDERS"
+        "schema": "R10_CRM"
       }
     ],
     "writes": [
@@ -179,8 +138,7 @@
         "table": "RESULTS"
       }
     ],
-    "runner_sha256": "13fe90a8108a073a323263eabad32fb082732b3f3ef11eac78917869a573350b",
-    "admin_sha256": "daa98ce97f40268bf6d5211838d0dd61b5c33f56f30deb52ade3543de3db9def"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "billing",
@@ -188,8 +146,7 @@
     "postgres": "dwh",
     "installation": "7400000000000000002",
     "database": "dwh",
-    "conn_id": "pg_billing_stage",
-    "admin_conn_id": "pg_billing_stage_admin",
+    "conn_id": "pg_dwh_stage",
     "sources": [
       "billing",
       "oracle_billing",
@@ -219,8 +176,7 @@
         "table": "BALANCES"
       }
     ],
-    "runner_sha256": "ad7a53c8cd9c50cc896df84b1d1618a1038c648a8c3b092917aa3933993bfd54",
-    "admin_sha256": "78bd464f22922f4a23e0570fc5b19cdbeae76b9b4f2cc781bea623e4026330e9"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "billing",
@@ -228,7 +184,6 @@
     "postgres": "analytics",
     "installation": "7400000000000000002",
     "database": "analytics",
-    "role_mode": "single",
     "conn_id": "pg_analytics_stage",
     "sources": [
       "billing",
@@ -258,8 +213,7 @@
     "postgres": "dwh",
     "installation": "7400000000000000003",
     "database": "dwh",
-    "conn_id": "pg_crm_prod",
-    "admin_conn_id": "pg_crm_prod_admin",
+    "conn_id": "pg_dwh_prod",
     "sources": [
       "crm",
       "oracle_crm",
@@ -271,28 +225,11 @@
     ],
     "reads": [
       {
-        "relation": "oracle_crm.clients",
+        "local_schema": "oracle_crm",
         "server": "crm_read",
         "system": "xe_prod",
         "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "CLIENTS"
-      },
-      {
-        "relation": "oracle_crm.products",
-        "server": "crm_read",
-        "system": "xe_prod",
-        "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "PRODUCTS"
-      },
-      {
-        "relation": "oracle_crm.orders",
-        "server": "crm_read",
-        "system": "xe_prod",
-        "pdb": "XEPDB1",
-        "schema": "R10_CRM",
-        "table": "ORDERS"
+        "schema": "R10_CRM"
       }
     ],
     "writes": [
@@ -305,8 +242,7 @@
         "table": "RESULTS"
       }
     ],
-    "runner_sha256": "13fe90a8108a073a323263eabad32fb082732b3f3ef11eac78917869a573350b",
-    "admin_sha256": "daa98ce97f40268bf6d5211838d0dd61b5c33f56f30deb52ade3543de3db9def"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "billing",
@@ -314,8 +250,7 @@
     "postgres": "dwh",
     "installation": "7400000000000000003",
     "database": "dwh",
-    "conn_id": "pg_billing_prod",
-    "admin_conn_id": "pg_billing_prod_admin",
+    "conn_id": "pg_dwh_prod",
     "sources": [
       "billing",
       "oracle_billing",
@@ -345,8 +280,7 @@
         "table": "BALANCES"
       }
     ],
-    "runner_sha256": "ad7a53c8cd9c50cc896df84b1d1618a1038c648a8c3b092917aa3933993bfd54",
-    "admin_sha256": "78bd464f22922f4a23e0570fc5b19cdbeae76b9b4f2cc781bea623e4026330e9"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   },
   {
     "project": "billing",
@@ -355,7 +289,6 @@
     "installation": "7400000000000000003",
     "database": "analytics",
     "conn_id": "pg_analytics_prod",
-    "admin_conn_id": "pg_analytics_prod_admin",
     "sources": [
       "billing",
       "oracle_billing",
@@ -376,7 +309,6 @@
       }
     ],
     "writes": [],
-    "runner_sha256": "33fa63ccbbb4c2a44862586db97159d72d2e200d77d59f53120c95c05ae431a1",
-    "admin_sha256": "d78caa53ea384db6784599ed53a1aa5d665d81d8feb80c17e815c0b40e7b1a73"
+    "login_sha256": "c53e467d0e414d6c0805e7deba2bf15ec99f7a5a11aa260dd22aa874457f3792"
   }
 ]

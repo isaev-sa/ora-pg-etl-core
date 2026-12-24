@@ -1,0 +1,29 @@
+postgres: dwh
+direction: oracle2pg
+source: oracle_crm.clients
+target: crm.clients
+profile: State-incremental
+key_cols: [id]
+watermark_col: updated_at
+delete_check_strategy: batches
+retention_col: updated_at
+retention_interval: 30 days
+retention_batch: 10000
+schedule: 0 * * * *
+timezone: Europe/Moscow
+enabled: false
+envs:
+  DEV:
+    enabled: true
+    schedule: 0 9 * * *
+    retention_interval: 3 days
+    retention_batch: 1000
+  PROD:
+    enabled: true
+    schedule: '*/15 * * * *'
+    retention_interval: 365 days
+    retention_batch: 50000
+  STAGE:
+    enabled: true
+    schedule: 0 */3 * * *
+    retention_interval: 7 days

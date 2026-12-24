@@ -20,7 +20,7 @@ class Factory(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory())
         self.root = shutil.copytree(DAGS, Path(directory) / "dags")
         self.dev = self.root / "crm/etl/config/envs/dev.yaml"
-        self.base = self.root / "crm/etl/config/integrations.base.yaml"
+        self.base = self.root / "crm/etl/config/flows/crm__products.yaml"
         self.variable = Mock(return_value="DEV")
         self.hook, self.operator = Mock(), Mock()
         self.dag = Mock(side_effect=lambda **kw: nullcontext(SimpleNamespace(**kw)))
@@ -54,7 +54,7 @@ class Factory(unittest.TestCase):
         repo = self.root / "repo"
         first = shutil.copytree(DAGS, self.root / ".worktrees/first/dags")
         second = shutil.copytree(DAGS, self.root / ".worktrees/second/dags")
-        dev = second / "crm/etl/config/envs/dev.yaml"
+        dev = second / "crm/etl/config/flows/crm__clients.yaml"
         dev.write_text(dev.read_text(encoding="utf-8").replace("0 9 * * *", "0 8 * * *"), encoding="utf-8")
         repo.symlink_to(".worktrees/first")
         self.root = repo / "dags"
@@ -111,7 +111,8 @@ class Factory(unittest.TestCase):
             dags = self.parse()
         self.variable.assert_called_once_with("environment")
         self.assertEqual([c.args[0] for c in read.call_args_list if c.args[0].suffix == ".yaml"],
-                         [self.base, self.dev])
+                         [p for name in ("billing", "crm") for root in [self.root / name / "etl/config"]
+                          for p in (root / "envs/dev.yaml", *sorted((root / "flows").glob("*.yaml")))])
         expected = {"crm_load_clients": "0 9 * * *", "crm_load_export_results": "0 6 * * *",
                     "crm_load_products": "0 4 * * *"}
         self.assertEqual(list(dags), sorted(expected))
@@ -127,15 +128,14 @@ class Factory(unittest.TestCase):
             self.assertEqual((task["task_id"], task["retries"], task["do_xcom_push"]), ("load", 2, False))
             self.assertIs(task["python_callable"], self.factory._execute_load)
             self.assertEqual(task["op_kwargs"], dict(
-                project="crm", flow_id=name.replace("_load_", "__"), config_dir=str(self.base.parent)))
+                project="crm", flow_id=name.replace("_load_", "__"), config_dir=str(self.base.parent.parent)))
 
     def test_yaml_change_without_new_entrypoint(self):
         self.assertIn("crm_load_products", self.parse())
-        with self.dev.open("a", encoding="utf-8") as stream:
-            stream.write("  - id: crm__products\n    enabled: false\n")
         with self.base.open("a", encoding="utf-8") as stream:
+            stream.write("envs:\n  DEV: {enabled: false}\n")
+        with self.base.with_name("crm__orders.yaml").open("w") as stream:
             stream.write("""
-- id: crm__orders
   postgres: dwh
   direction: oracle2pg
   source: oracle_crm.orders

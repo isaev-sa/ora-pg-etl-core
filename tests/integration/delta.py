@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import re
 from uuid import uuid4
@@ -31,9 +32,40 @@ def check_pushdown(plan):
     assert any(re.fullmatch(pattern, term) for term in terms), query
 
 
-def attempt(flow, setup="", *, zone="UTC", probe_id=None, fail_insert=False):
+@contextmanager
+def registered_probe(flow):
+    """Регистрирует отдельный ID до ожидания, чтобы другая сессия могла изменить его состояние."""
+    probe_id = f"delta_{uuid4().hex}"
+    pg(f"""
+        BEGIN;
+        SET LOCAL ROLE :"owner";
+        DO $$
+        DECLARE
+            v_config etl.table_config;
+        BEGIN
+            SELECT * INTO STRICT v_config FROM etl.table_config WHERE id='{flow}';
+            v_config.id := '{probe_id}';
+            INSERT INTO etl.table_config SELECT (v_config).*;
+            IF v_config.direction = 'pg2oracle' THEN
+                PERFORM etl.confirm_oracle_target(
+                    v_config.id, b.target, b.server_name, b.remote_schema, b.remote_table
+                ) FROM etl.oracle_bindings b WHERE b.id='{flow}';
+            END IF;
+        END;
+        $$;
+        COMMIT;
+    """)
+    try:
+        yield probe_id
+    finally:
+        pg(f"""BEGIN;
+            DELETE FROM etl.table_state WHERE id='{probe_id}';
+            DELETE FROM etl.table_config WHERE id='{probe_id}';
+            COMMIT;""")
+
+
+def attempt(flow, setup="", *, zone="UTC", fail_insert=False):
     """Изолирует состояние и пробную вставку от настоящих загрузок и общего журнала."""
-    probe_id = probe_id or flow
     # Только для ошибки CHECK отправляем заведомо недопустимую строку в настоящую цель.
     destination = "v_target" if fail_insert else "'pg_temp.probe'"
     return f"""
@@ -60,15 +92,6 @@ def attempt(flow, setup="", *, zone="UTC", probe_id=None, fail_insert=False):
             v_result etl.load_result;
         BEGIN
             SELECT * INTO STRICT v_config FROM etl.table_config WHERE id='{flow}';
-            v_config.id := '{probe_id}';
-            -- У временного ID своя привязка. Для проверки маршрута берём
-            -- ранее подтверждённое назначение исходного потока.
-            IF v_config.id <> '{flow}' AND v_config.direction = 'pg2oracle' THEN
-                INSERT INTO etl.table_config SELECT (v_config).*;
-                PERFORM etl.confirm_oracle_target(
-                    v_config.id, b.target, b.server_name, b.remote_schema, b.remote_table
-                ) FROM etl.oracle_bindings b WHERE b.id = '{flow}';
-            END IF;
             CALL etl.begin_load(v_config, clock_timestamp(), v_columns, v_state, v_run);
             CALL etl.stage_source(v_config, v_columns, v_run, v_state, v_stage, v_target,
                                   v_count, v_result.watermark_candidate);
@@ -105,7 +128,7 @@ def attempt(flow, setup="", *, zone="UTC", probe_id=None, fail_insert=False):
         $$;
         ROLLBACK TO before_load;
         SELECT 'restored=' || coalesce((SELECT row_to_json(s)::text FROM etl.table_state s
-                                        WHERE id='{probe_id}'), 'null');
+                                        WHERE id='{flow}'), 'null');
         ROLLBACK;
     """
 
@@ -253,11 +276,10 @@ def check_wait():
     """Ожидающий видит и новую границу, и строку, добавленную до снятия блокировки."""
     for flow in ("in_peer", "out_peer"):
         seed_case("first")
-        probe_id = f"delta_{uuid4().hex}"
-        oid = pg(f"SELECT target::oid FROM etl.table_config WHERE id='{flow}';")
-        sql = attempt(flow, f"UPDATE etl.table_config SET safety_lag='0' WHERE id='{flow}';",
-                      probe_id=probe_id)
-        try:
+        with registered_probe(flow) as probe_id:
+            pg(f"UPDATE etl.table_config SET safety_lag='0' WHERE id='{probe_id}';")
+            oid = pg(f"SELECT target::oid FROM etl.table_config WHERE id='{probe_id}';")
+            sql = attempt(probe_id)
             with ThreadPoolExecutor() as pool, session() as holder:
                 holder(f"DO $$BEGIN PERFORM pg_advisory_xact_lock(4543564,{oid}); END$$;")
                 result = pool.submit(read, sql, rows("peer"))
@@ -265,25 +287,20 @@ def check_wait():
                 seed_case("peer", append=True)
                 holder(seed_state(probe_id, ANCHOR) + "COMMIT;")
                 result.result()
-        finally:
-            pg(f"DELETE FROM etl.table_state WHERE id='{probe_id}';")
 
 
 def check_rollback():
     """При ошибке реального INSERT новая сессия должна увидеть все прежние поля."""
     seed_case("error")
     for flow, reason in [("in_case", "violates check constraint"), ("out_case", "ORA-02290")]:
-        probe_id = f"delta_{uuid4().hex}"
-        pg(seed_state(probe_id, "2025-01-01"))
-        try:
+        with registered_probe(flow) as probe_id:
+            pg(seed_state(probe_id, "2025-01-01"))
             before = state(probe_id)
-            error = pg(attempt(flow, probe_id=probe_id, fail_insert=True), failure=True)
+            error = pg(attempt(probe_id, fail_insert=True), failure=True)
             assert reason in error and "INSERT INTO" in error, error
             assert before and state(probe_id) == before
             assert not pg(f"SELECT 1 FROM etl.run_log WHERE id='{probe_id}';")
             print(flow, "rollback", reason, before)
-        finally:
-            pg(f"DELETE FROM etl.table_state WHERE id='{probe_id}';")
 
 
 def check_plan():

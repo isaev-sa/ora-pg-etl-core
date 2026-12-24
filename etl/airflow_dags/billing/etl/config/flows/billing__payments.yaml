@@ -1,0 +1,18 @@
+postgres: analytics
+direction: oracle2pg
+source: oracle_billing.payments
+target: billing.payments
+profile: State-incremental
+key_cols: [payment_id]
+watermark_col: updated_at
+schedule: 0 * * * *
+timezone: Europe/Moscow
+enabled: false
+envs:
+  DEV:
+    enabled: true
+  PROD:
+    enabled: true
+    schedule: '*/5 * * * *'
+  STAGE:
+    enabled: true

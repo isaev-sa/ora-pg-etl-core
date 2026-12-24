@@ -50,6 +50,8 @@ def probe(profile, marker, source, *, rollback=False):
             v_config.target := 'pg_temp.probe'::regclass;
             v_config.source := current_setting('probe.source')::regclass;
             v_config.load_cols := {columns};
+            -- У временного приёмника свой OID. Триггер регистрирует фактический маршрут.
+            INSERT INTO etl.table_config SELECT (v_config).* RETURNING * INTO v_config;
             CALL etl.begin_load(v_config,clock_timestamp(),v_columns,v_state,v_run);
             CALL etl.stage_history(v_config,v_columns,v_run,v_state,v_stage,v_target,v_count,
                                    v_result.load_id_candidate,v_loaded_at);
@@ -72,6 +74,8 @@ def probe(profile, marker, source, *, rollback=False):
                 'target',(SELECT json_agg(t) FROM pg_temp.probe t),
                 'state',(SELECT s FROM etl.table_state s WHERE id=v_config.id),
                 'log',(SELECT r FROM etl.run_log r WHERE run_id=v_run));
+            -- После COMMIT временная таблица исчезнет. Журнал и состояние нужны следующей пробе.
+            DELETE FROM etl.table_config WHERE id=v_config.id;
         END;
         $$;
         {'ROLLBACK' if rollback else 'COMMIT'};

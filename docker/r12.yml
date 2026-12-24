@@ -1,14 +1,8 @@
-# Дополнительный файл Compose для чистой установки и обновления в тестах Р12.
-# При R12_MATRIX=1 обе СУБД и Airflow стартуют вместе. Иначе ядро устанавливает клиент.
-# Пароль общего логина тестовый, отдельно от паролей раздельных логинов.
-x-r12: &r12
-  R12_MODE: ${R12_MODE:?Выберите single, split или upgrade}
-  R12_MATRIX: ${R12_MATRIX:-0}
-  SINGLE_PASS: TestR12Shared
-
+# Для ручной установки запустите только oracle и postgres с этим дополнением.
 services:
   postgres:
-    environment: *r12
+    environment:
+      LAB_PREPARE_ONLY: "1"
     healthcheck:
       test:
         - CMD-SHELL
@@ -18,10 +12,6 @@ services:
             PGPASSWORD="$$POSTGRES_PASSWORD" psql -XqAt -h localhost -U postgres -d "$$db" -c \
               "select current_database(), system_identifier from pg_catalog.pg_control_system() where
                    exists (select from pg_extension where extname='oracle_fdw')
-               and ('$$R12_MATRIX'='0' or (to_regprocedure('etl.load(text,text,text,text)') is not null
-                    and to_regprocedure('etl.retention(text)') is not null))
                and to_regclass(case when current_database()='dwh' then 'crm.orders' else 'billing.payments' end) is not null" |
               grep -Fxq "$$db|$$cluster" || exit 1
           done
-  airflow:
-    environment: *r12

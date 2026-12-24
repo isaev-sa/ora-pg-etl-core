@@ -1,16 +1,5 @@
 postgres:
   dwh:
-    conn_id: pg_billing_prod
-    admin_conn_id: pg_billing_prod_admin
+    conn_id: pg_dwh_prod
   analytics:
     conn_id: pg_analytics_prod
-    admin_conn_id: pg_analytics_prod_admin
-
-integrations:
-  - id: billing__clients
-    enabled: true
-  - id: billing__payments
-    enabled: true
-    schedule: "*/5 * * * *"
-  - id: billing__export_balances
-    enabled: true

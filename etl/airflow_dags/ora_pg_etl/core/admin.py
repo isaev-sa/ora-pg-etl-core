@@ -55,8 +55,10 @@ def _unavailable(project, env):
     # Не транслируем исходный текст ошибки YAML в журнал или Markdown DAG.
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", project.project):
         return "Недопустимое имя каталога проекта"
-    files = ["integrations.base.yaml", f"envs/{env.lower()}.yaml"]
+    files = ["flows/", f"envs/{env.lower()}.yaml"]
     affected = [name for name in files if any(name in error for error in project.errors)] or files
+    if any("перенесите" in error for error in project.errors):
+        return f"{project.project}/etl/config — перенесите общий список и integrations в отдельные файлы flows/"
     return f"{project.project}/etl/config — проверьте {', '.join(affected)} и политику"
 
 
@@ -95,7 +97,7 @@ def _dependency_message(*, managed):
 
 def _execute(dags_root, run_id):
     snapshot = runtime.parse_projects(dags_root)
-    run = runtime._check_run(snapshot.binding, _DAG, _TASK, run_id, _FIELDS)
+    snapshot, run = runtime.queued(snapshot, _DAG, _TASK, run_id, _FIELDS)
     conf = _request(run)
     project, operation = conf["project"], conf["operation"]
     flow_id, postgres = conf.get("flow_id"), conf.get("postgres")
@@ -108,6 +110,10 @@ def _execute(dags_root, run_id):
             for database_name, messages in reports:
                 _report(project=name, postgres=database_name, status="unavailable",
                         message=reason, messages=messages)
+    failed = any(item.project == project and (item.unavailable or any(
+        (flow_id is None or r.flow_id in (None, flow_id))
+        and (postgres in (None, r.postgres) or r.postgres == "metadata")
+        for r in item.rejections)) for item in snapshot.projects)
     selected = [f for f in snapshot.flows if f.project == project and flow_id in (None, f.table.id)
                 and postgres in (None, f.postgres)]
     if not selected:
@@ -125,6 +131,8 @@ def _execute(dags_root, run_id):
         if record.database != runtime.candidate(flow, snapshot.policy).database:
             raise _Rejected("Для сверки восстановите исходную БД потока")
     if operation == "validate":
+        if failed:
+            raise _Rejected("Проверьте конфигурацию выбранных потоков")
         _report(project=project, status="ok", flows=len(selected))
         return
     if operation == "generate_ddl" and flow.table.direction != "oracle2pg":
@@ -163,7 +171,7 @@ def _execute(dags_root, run_id):
         groups = database.run_groups(operation, snapshot.flows, snapshot.policy, _connect, **scope)
     for group in groups:
         _report(project=project, postgres=group.postgres, status=group.status, messages=group.messages)
-    if not groups or not all(group.ok for group in groups):
+    if failed or not groups or not all(group.ok for group in groups):
         raise _Rejected("Проверьте статусы БД. Перед повтором сверьте конфигурацию")
 
 
@@ -219,7 +227,7 @@ def build_admin(dags_root):
         access_control={"Admin": {"can_read", "can_edit"}},
     ) as dag:
         ExternalPythonOperator(
-            task_id=_TASK, task_display_name=parsed.binding.task_display_name(_TASK),
+            task_id=_TASK, task_display_name=parsed.binding.publish(_TASK),
             python=runtime.admin_python(),
             python_callable=_external, op_args=[root], retries=0, do_xcom_push=False,
             show_return_value_in_logs=False,

@@ -57,17 +57,16 @@ class Projects(unittest.TestCase):
         billing, crm = self.api.projects(self.root, "DEV", policy)
         self.assertIn("billing__payments", str(billing.errors))
         self.assertNotIn("pg_analytics_dev", str(billing.errors))
-        self.assertFalse(billing.flows)
+        self.assertEqual(len(billing.flows), 2)
         self.assertEqual(len(crm.flows), 3)
 
     def test_shared_owner_even_disabled(self):
         from dataclasses import replace
         rules = tuple(replace(r, targets=(*r.targets, "crm")) if r.project == "billing"
                       else r for r in self.policy)
-        path = self.root / "billing/etl/config/integrations.base.yaml"
+        path = self.root / "billing/etl/config/flows/billing__peer.yaml"
         with path.open("a") as stream:
             stream.write("""
-- id: billing__peer
   postgres: dwh
   source: oracle_billing.clients
   target: crm.clients
@@ -81,7 +80,8 @@ class Projects(unittest.TestCase):
 """)
         for project in self.api.projects(self.root, "DEV", rules):
             self.assertIn("несколько владельцев", str(project.errors))
-            self.assertFalse(project.flows)
+            self.assertTrue(project.flows)
+            self.assertTrue(all(f.table.target != "crm.clients" for f in project.flows))
 
     def test_permission_error_is_local(self):
         from unittest.mock import patch

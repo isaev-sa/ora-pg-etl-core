@@ -1,5 +1,7 @@
 """Отказы до сеанса ETL. Разбор настоящего YAML и оба служебных журнала."""
 
+from route_fixture import demo_route
+
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
@@ -32,14 +34,14 @@ class ProjectRejections(unittest.TestCase):
         self.connect = self.enterContext(patch.object(admin, "_connect", side_effect=RuntimeError(MARKER)))
         self.metadata = self.enterContext(patch.object(runtime, "_metadata"))
         self.original = runtime.parse_projects(self.root)
-        self.ready = {f.table.id: replace(runtime.candidate(f, self.original.policy), phase="ready")
+        self.ready = {f.table.id: replace(runtime.candidate(f, self.original.policy, demo_route(f)), phase="ready")
                       for f in self.original.flows}
         self.records = self.ready.copy()
         self.enterContext(patch.object(runtime, "records", side_effect=lambda env, **kw:
                                        self.records if env == "DEV" else {}))
         self.enterContext(patch.object(runtime, "transition", self.transition))
-        self.crm = self.root / "crm/etl/config/integrations.base.yaml"
-        self.billing = self.root / "billing/etl/config/integrations.base.yaml"
+        self.crm = self.root / "crm/etl/config/flows"
+        self.billing = self.root / "billing/etl/config/flows"
 
     def transition(self, pairs, *, pause=True):
         for old, new in pairs:
@@ -65,14 +67,13 @@ class ProjectRejections(unittest.TestCase):
                 traceback.print_exc()
             else:
                 self.assertTrue(success, "Задача не сообщила об отказе")
-        self.connect.assert_not_called()
         text = output.getvalue()
-        for forbidden in (MARKER, "pg_crm_dev", "pg_analytics_dev", "oracle_crm.", "crm_read"):
+        for forbidden in (MARKER, "pg_dwh_dev", "pg_analytics_dev", "oracle_crm.", "crm_read"):
             self.assertNotIn(forbidden, text)
         return [json.loads(line.removeprefix(prefix)) for line in text.splitlines() if line.startswith(prefix)]
 
     def test_conflicts_and_denied_flow(self):
-        rows = yaml.safe_load(self.crm.read_text())
+        rows = [yaml.safe_load(p.read_text()) for p in sorted(self.crm.glob("*.yaml"))]
         clients, _, products = rows
         for base, changes, stage, advice in (
             (clients, {}, "retention", "Оставьте одного владельца"),
@@ -84,10 +85,12 @@ class ProjectRejections(unittest.TestCase):
         ):
             with self.subTest(advice=advice):
                 self.records = self.ready.copy()
-                other = dict(base, id="crm__other", enabled=False, **changes)
-                self.crm.write_text(yaml.safe_dump(rows + [other]))
+                other = dict(base, enabled=False, **changes)
+                other.pop("envs", None)
+                (self.crm / "crm__other.yaml").write_text(yaml.safe_dump(other))
                 billing, crm = runtime.parse_projects(self.root).projects
-                self.assertEqual((billing, crm.flows), (self.original.projects[0], ()))
+                self.assertEqual(billing, self.original.projects[0])
+                self.assertEqual(len(crm.flows), 3 if stage == "policy" else 2)
                 self.assertTrue(crm.errors)
                 expected = ["crm__other"]
                 if stage != "policy":
@@ -98,22 +101,23 @@ class ProjectRejections(unittest.TestCase):
                     status = "failed" if operation == "sync" else "unavailable"
                     self.assertEqual((report["project"], report["postgres"], report["status"]), ("crm", "dwh", status))
                     messages = report["messages"]
-                    self.assertEqual([m.split(" — ")[0] for m in messages], expected)
+                    self.assertCountEqual([m.split(" — ")[0] for m in messages], expected)
                     for line in messages:
                         self.assertIn(f" — {operation} / {stage} — ", line)
                         self.assertIn(advice, line)
                     if operation == "sync":
-                        self.assertEqual([(r["project"], r["postgres"], r["status"]) for r in rest],
-                                         [("billing", "dwh", "ok"), ("billing", "analytics", "ok")])
+                        self.assertEqual(len(rest), 3 + len(crm.flows))
+                        self.assertTrue(all(r["status"] == "ok" for r in rest))
                     else:
-                        self.assertFalse(rest)
-                        self.assertEqual(self.records, self.ready)
-                        result, = project_db.run_groups(operation, flows, self.original.policy, self.connect,
+                        self.assertEqual(len(rest), len(crm.flows))
+                        self.assertTrue(all(r["status"] in {"rolled_back", "failed"} for r in rest))
+                        results = project_db.run_groups(operation, flows, self.original.policy, self.connect,
                                                         project="crm")
-                        self.assertEqual(result, project_db.GroupResult("dwh", "rejected", tuple(messages)))
+                        self.assertCountEqual([m for r in results if r.status == "rejected" for m in r.messages], messages)
+                        self.records = self.ready.copy()
                 for key, previous in self.ready.items():
                     self.assertEqual(self.records[key], replace(previous, phase="blocked")
-                                     if previous.project == "crm" else previous)
+                                     if key in expected else previous)
 
     def test_policy_exception_and_recovery(self):
         authorize = access_policy.authorize
@@ -129,11 +133,15 @@ class ProjectRejections(unittest.TestCase):
             self.assertIn("crm__products — validate / policy", rejected["messages"][0])
             self.invoke("sync")
             self.assertEqual(self.records["crm__products"].phase, "blocked")
-        ids = {key for key in self.ready if key.startswith("crm__")}
+        ids = {"crm__products"}
+        def checked(tables, *, confirmed, **kwargs):
+            confirmed.update({key: self.ready[key].route for key in ids})
+            return {key: () for key in ids}
+
         with (patch.object(project_db, "apply", return_value=()) as apply,
-              patch.object(check_db, "check_registered", return_value={key: () for key in ids}) as check):
+              patch.object(check_db, "check_registered", side_effect=checked) as check):
             reports = self.invoke("sync", success=True)
-        self.assertEqual([r["status"] for r in reports], ["ok", "ok", "committed"])
+        self.assertEqual([r["status"] for r in reports], ["ok"] * 5 + ["committed"])
         for operation in (apply, check):
             operation.assert_called_once()
             self.assertEqual({t.id for t in operation.call_args.args[0]}, ids)
@@ -142,10 +150,11 @@ class ProjectRejections(unittest.TestCase):
             self.assertNotEqual(self.records[key].generation, self.ready[key].generation)
 
     def test_multiple_groups_and_independent_project(self):
-        rows = yaml.safe_load(self.billing.read_text())
-        rows[0]["target"] = f"{MARKER}.a"
-        rows[1]["target"] = f"{MARKER}.b"
-        self.billing.write_text(yaml.safe_dump(rows))
+        for name in ("clients", "payments"):
+            path = self.billing / f"billing__{name}.yaml"
+            row = yaml.safe_load(path.read_text())
+            row["target"] = f"{MARKER}.a"
+            path.write_text(yaml.safe_dump(row))
         for op in ("preview", "sync"):
             dwh, analytics, *rest = self.invoke(op, "billing")
             for report, db, key in ((dwh, "dwh", "billing__clients"), (analytics, "analytics", "billing__payments")):
@@ -153,35 +162,38 @@ class ProjectRejections(unittest.TestCase):
                 line, = report["messages"]
                 self.assertTrue(line.startswith(f"{key} — {op} / policy — "))
             if op == "sync":
-                crm, = rest
+                remaining, crm, *_ = rest
+                self.assertEqual((remaining["project"], remaining["status"]), ("billing", "ok"))
                 self.assertEqual((crm["project"], crm["status"]), ("crm", "ok"))
                 self.assertNotIn("policy", str(crm))
 
     def test_connection_policy_and_untrusted_alias(self):
         path = self.billing.parent / "envs/dev.yaml"
         document = yaml.safe_load(path.read_text())
-        document["postgres"]["analytics"]["admin_conn_id"] = MARKER
+        document["postgres"]["analytics"]["conn_id"] = MARKER
         for db in ("analytics", "metadata"):
             if db == "metadata":
                 document["postgres"][MARKER] = document["postgres"].pop("analytics")
-                payments, = [r for r in document["integrations"] if r["id"] == "billing__payments"]
-                payments["postgres"] = MARKER
+                path_flow = self.billing / "billing__payments.yaml"
+                path_flow.write_text(path_flow.read_text().replace("postgres: analytics", f"postgres: {MARKER}"))
             path.write_text(yaml.safe_dump(document))
             flows = project_config.load_project("billing", "DEV", self.billing.parent)
             for op in ("preview", "apply", "check", "sync"):
                 error, *_ = self.invoke(op, "billing")
-                self.assertEqual(error["postgres"], db)
+                # Алиас из YAML не доверен. У DagRun известна прежняя регистрация,
+                # а у прямого вызова run_groups доступны только текущие правила.
+                self.assertEqual(error["postgres"], "analytics")
                 message, = error["messages"]
                 self.assertIn(f"billing__payments — {op} / policy — политика не подтверждает подключение", message)
                 if op != "sync":
-                    dwh, rejected = project_db.run_groups(op, flows, self.original.policy, self.connect,
+                    dwh, export, rejected = project_db.run_groups(op, flows, self.original.policy, self.connect,
                                                           project="billing")
                     self.assertEqual(rejected, project_db.GroupResult(db, "rejected", (message,)))
-                    self.assertEqual((dwh.postgres, dwh.status, dwh.failed_ids), ("dwh", "rejected", ()))
+                    self.assertEqual((dwh.postgres, dwh.status, dwh.failed_ids), ("dwh", "failed", ()))
                     line, = dwh.messages
-                    self.assertTrue(line.startswith(f"группа — {op} / policy — операция отклонена"))
+                    self.assertIn("billing__clients", line)
                     self.assertNotIn(MARKER, repr((dwh, rejected)))
-                    self.connect.assert_not_called()
+                    self.assertTrue(all(c.args == ("pg_dwh_dev",) for c in self.connect.call_args_list))
 
     def test_same_target_across_project_aliases(self):
         path = self.root / "ora_pg_etl/policy.json"
@@ -192,12 +204,15 @@ class ProjectRejections(unittest.TestCase):
         path.write_text(json.dumps(rules))
         env = self.billing.parent / "envs/dev.yaml"
         env.write_text(env.read_text().replace("dwh:", "warehouse:"))
-        rows = yaml.safe_load(self.billing.read_text().replace("postgres: dwh", "postgres: warehouse"))
+        for path in self.billing.glob("*.yaml"):
+            path.write_text(path.read_text().replace("postgres: dwh", "postgres: warehouse"))
+        path = self.billing / "billing__clients.yaml"
+        rows = [yaml.safe_load(path.read_text())]
         rows[0].update(target='CRM."products"', delete_check_mode="by_key_period",
                        delete_check_col="updated_at", delete_check_interval="3 days")
-        self.billing.write_text(yaml.safe_dump(rows))
+        path.write_text(yaml.safe_dump(rows[0]))
         for operation in ("preview", "sync"):
-            billing, crm = self.invoke(operation)
+            billing, crm, *_ = self.invoke(operation)
             for report, name, db, key in ((billing, "billing", "warehouse", "billing__clients"),
                                           (crm, "crm", "dwh", "crm__products")):
                 self.assertEqual((report["project"], report["postgres"]), (name, db))
@@ -205,30 +220,30 @@ class ProjectRejections(unittest.TestCase):
                 self.assertTrue(line.startswith(f"{key} — {operation} / delete_check — "))
                 self.assertIn("выделите отдельный приёмник", line)
 
-    def test_unknown_yaml_error_is_group_only(self):
-        self.crm.write_text(f"- id: crm__clients\n  {MARKER}: 'несколько владельцев retention'\n")
+    def test_unknown_yaml_error_is_local(self):
+        (self.crm / "crm__clients.yaml").write_text(f"- id: crm__clients\n  {MARKER}: 'несколько владельцев retention'\n")
         for op in ("check", "sync"):
             report, *_ = self.invoke(op)
-            self.assertEqual(report["postgres"], "metadata")
+            self.assertEqual(report["postgres"], "dwh")
             line, = report["messages"]
-            self.assertTrue(line.startswith(f"группа — {op} / policy — "))
+            self.assertTrue(line.startswith(f"crm__clients — {op} / config — "))
             self.assertNotIn("retention", line)
 
     def test_run_groups_does_not_blame_an_unrelated_database(self):
-        clients, payments, export = self.original.projects[0].flows
+        clients, export, payments = self.original.projects[0].flows
         other = replace(clients, dag_id="billing_load_new", table=replace(
             clients.table, id="billing__new", delete_check_mode="by_key_full"))
         for wrong, expected in ((other, "delete_check"),
                                 (replace(other, table=replace(other.table, target=f"{MARKER}.t")), "policy")):
-            dwh, analytics = project_db.run_groups("check", (clients, payments, export, wrong),
-                                                  self.original.policy, self.connect, project="billing")
-            self.assertTrue(all(r.status == "rejected" and not r.failed_ids for r in (dwh, analytics)))
-            self.assertIn(f"billing__new — check / {expected}", str(dwh.messages))
-            self.assertNotIn(export.table.id, str(dwh.messages))
-            self.assertNotIn(MARKER, str(dwh))
-            line, = analytics.messages
-            self.assertTrue(line.startswith("группа — check / policy — операция отклонена"))
-            self.assertNotIn("billing__", line)
+            dwh, analytics, outgoing, rejected = project_db.run_groups(
+                "check", (clients, payments, export, wrong), self.original.policy, self.connect, project="billing")
+            self.assertEqual(rejected.status, "rejected")
+            self.assertIn(f"billing__new — check / {expected}", str(rejected.messages))
+            self.assertEqual(dwh.status, "rejected" if expected == "delete_check" else "failed")
+            self.assertEqual(analytics.status, outgoing.status)
+            self.assertEqual(analytics.status, "failed")
+            self.assertNotIn(MARKER, str(rejected))
+        self.connect.reset_mock()
         invalid = replace(clients, postgres=MARKER, table=replace(clients.table, id=f"billing__{MARKER} !"))
         rejected, = project_db.run_groups("apply", [invalid], self.original.policy, self.connect, project="billing")
         self.assertNotIn(MARKER, str(rejected))
@@ -249,15 +264,17 @@ class ProjectRejections(unittest.TestCase):
                                         (dict(ids={stage.table.id}), "stage_only"),
                                         ({}, "metadata")):
                 with self.subTest(first=flows[0].env, selection=selection):
-                    report, = project_db.run_groups("check", flows, policy, self.connect,
+                    reports = project_db.run_groups("check", flows, policy, self.connect,
                                                     project="billing", **selection)
+                    report = reports[0]
+                    self.assertTrue(all(r == report for r in reports))
                     line, = report.messages
                     self.assertTrue(line.startswith("группа — check / policy — проверьте правила"))
                     self.assertEqual(report, project_db.GroupResult(expected, "rejected", (line,)))
         self.connect.assert_not_called()
 
     def test_names_and_empty_policy_before_opening_sessions(self):
-        clients, payments, _ = self.original.projects[0].flows
+        clients, _, payments = self.original.projects[0].flows
         flows = [replace(f, dag_id=MARKER) for f in (clients, payments)]
         results = project_db.run_groups("preview", flows, self.original.policy, self.connect, project="billing")
         self.assertNotIn(MARKER, str(results))

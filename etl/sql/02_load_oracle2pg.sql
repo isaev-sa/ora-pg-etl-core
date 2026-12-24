@@ -39,6 +39,40 @@ SELECT :{?rs} OR :{?ws} OR :{?filt} AS obsolete_parameters,
     DO $$ BEGIN RAISE EXCEPTION 'Задайте read_servers, write_servers и filter_schemas вместе'; END $$;
 \endif
 
+-- Политика вступает в силу только при готовых серверах и mappings.
+-- Проверяем каталоги без обращения к Oracle и без чтения реквизитов.
+DO $fdw_access$
+DECLARE
+    v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+    v_server text;
+    v_schema text;
+BEGIN
+    SELECT name INTO v_server
+    FROM etl.oracle_policy p, unnest(p.read_servers || p.write_servers) AS u(name)
+    WHERE NOT EXISTS (
+        SELECT FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+        WHERE s.srvname::text = u.name AND w.fdwname = 'oracle_fdw'
+          AND has_server_privilege(v_owner, s.oid, 'USAGE')
+          AND EXISTS (SELECT FROM pg_user_mappings WHERE srvid = s.oid AND umuser = v_owner)
+    )
+    ORDER BY name LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Проверьте сервер oracle_fdw %, право USAGE и явный mapping владельца ETL', v_server;
+    END IF;
+
+    SELECT name INTO v_schema
+    FROM etl.oracle_policy p, unnest(p.filter_schemas) AS u(name)
+    WHERE NOT EXISTS (
+        SELECT FROM pg_namespace n WHERE n.nspname::text = u.name
+          AND has_schema_privilege(v_owner, n.oid, 'USAGE')
+    )
+    ORDER BY name LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Проверьте схему фильтров % и право USAGE владельца ETL', v_schema;
+    END IF;
+END;
+$fdw_access$;
+
 -- У обычной view доступ к таблице и mapping нужны владельцу view, даже
 -- когда у владельца ядра нет прямого доступа к той же foreign table.
 CREATE OR REPLACE FUNCTION etl.oracle_access(p_table oid, p_server oid, p_role oid, p_column int)
@@ -57,6 +91,7 @@ WITH sources AS (
     JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
     JOIN etl.oracle_policy p ON s.srvname::text = ANY (p.read_servers)
     WHERE w.fdwname = 'oracle_fdw'
+      AND f.ftrelid NOT IN (SELECT oid FROM pg_class WHERE relnamespace = 'etl'::regnamespace)
       -- Внешняя политика привязывает сервер к одной системе и PDB.
       AND NOT EXISTS (SELECT FROM pg_options_to_table(f.ftoptions)
                       WHERE option_name = 'dblink')
@@ -83,6 +118,101 @@ LEFT JOIN sources s ON s.oid = d.refobjid
 -- Один объект Oracle. Примесь локальных таблиц и вложенные view запрещены.
 GROUP BY v.oid HAVING count(DISTINCT d.refobjid) = 1
     AND bool_and(etl.oracle_access(s.oid, s.ftserver, v.who, d.refobjsubid) IS TRUE);
+
+-- Доверенная команда передаёт адрес из проверенного описания контура.
+-- Повтор установки сохраняет подтверждение. Смена назначения требует
+-- явного пересмотра существующего разрешения администратором.
+CREATE OR REPLACE FUNCTION etl.confirm_oracle_server(
+    p_server text, p_system text, p_pdb text, p_expected_dbserver text
+) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_endpoint text := encode(sha256(convert_to(p_expected_dbserver, 'UTF8')), 'hex');
+BEGIN
+    IF nullif(btrim(p_system), '') IS NULL OR nullif(btrim(p_pdb), '') IS NULL OR NOT EXISTS (
+        SELECT FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+        CROSS JOIN LATERAL pg_options_to_table(s.srvoptions) o
+        WHERE s.srvname::text = p_server AND w.fdwname = 'oracle_fdw' AND o.option_name = 'dbserver'
+          AND o.option_value COLLATE "C" = p_expected_dbserver AND p_expected_dbserver <> ''
+    ) THEN
+        RAISE EXCEPTION 'Не удалось подтвердить назначение сервера oracle_fdw';
+    END IF;
+    INSERT INTO etl.oracle_server_identity (server_name, system_name, pdb_name, endpoint_sha256)
+    VALUES (p_server, p_system, p_pdb, v_endpoint)
+    ON CONFLICT (server_name) DO NOTHING;
+    IF NOT EXISTS (SELECT FROM etl.oracle_server_identity
+                   WHERE server_name = p_server AND system_name COLLATE "C" = p_system
+                     AND pdb_name COLLATE "C" = p_pdb AND endpoint_sha256 = v_endpoint) THEN
+        RAISE EXCEPTION 'Назначение сервера отличается от ранее подтверждённых системы, PDB или адреса';
+    END IF;
+END;
+$$;
+
+-- Храним точные объекты и отпечаток адреса сервера. Содержимое dbserver
+-- не попадает в метаданные Airflow или диагностические сообщения.
+CREATE OR REPLACE FUNCTION etl.flow_route(p_source oid, p_target oid, p_direction text)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    WITH dependencies(oid) AS (
+        SELECT CASE p_direction WHEN 'oracle2pg' THEN p_source WHEN 'pg2oracle' THEN p_target END
+        UNION
+        SELECT d.refobjid FROM pg_rewrite r JOIN pg_depend d
+            ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+            AND d.refclassid = 'pg_class'::regclass
+        WHERE p_direction = 'oracle2pg' AND r.ev_class = p_source AND r.rulename = '_RETURN'
+    )
+    SELECT (jsonb_agg(jsonb_build_object(
+        'source_oid', p_source::bigint, 'target_oid', p_target::bigint,
+        -- Имя экспортируемого VIEW уже подтверждается отдельно в oracle_bindings.
+        'source', CASE WHEN p_direction <> 'pg2oracle' OR src.relkind NOT IN ('v','m')
+                       THEN jsonb_build_array(ns.nspname, src.relname) END,
+        'target', jsonb_build_array(nt.nspname, dst.relname),
+        'oid', c.oid::bigint, 'relation', jsonb_build_array(n.nspname, c.relname),
+        'server', s.srvname, 'server_oid', s.oid::bigint,
+        'system', identity.system_name, 'pdb', identity.pdb_name, 'endpoint', identity.endpoint_sha256,
+        'schema', (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'schema'),
+        'table', (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'table')
+    )) -> 0)
+    FROM dependencies d JOIN pg_foreign_table f ON f.ftrelid = d.oid
+    JOIN pg_class c ON c.oid = f.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_foreign_server s ON s.oid = f.ftserver
+    JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw AND w.fdwname = 'oracle_fdw'
+    JOIN etl.oracle_server_identity identity ON identity.server_name = s.srvname::text
+      AND identity.endpoint_sha256 = encode(sha256(convert_to(
+            (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
+            'UTF8')), 'hex')
+    JOIN pg_class src ON src.oid = p_source JOIN pg_namespace ns ON ns.oid = src.relnamespace
+    LEFT JOIN pg_class dst ON dst.oid = p_target LEFT JOIN pg_namespace nt ON nt.oid = dst.relnamespace
+    HAVING count(*) = 1;
+$$;
+
+-- Ручная регистрация SQL и применение YAML фиксируют маршрут в той же
+-- транзакции. Изменение только расписания или профиля его не подтверждает.
+CREATE OR REPLACE FUNCTION etl.bind_flow_route() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'INSERT' OR (OLD.direction, OLD.source, OLD.target)
+                           IS DISTINCT FROM (NEW.direction, NEW.source, NEW.target) THEN
+        NEW.registered_route := etl.flow_route(NEW.source, NEW.target, NEW.direction);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER etl_bind_flow_route
+BEFORE INSERT OR UPDATE OF source, target, direction ON etl.table_config
+FOR EACH ROW EXECUTE FUNCTION etl.bind_flow_route();
+
+-- Флаг задаёт только способ полного снимка PostgreSQL → Oracle.
+CREATE OR REPLACE FUNCTION etl.validate_oracle_bulk_mode(p_config etl.table_config)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF p_config.oracle_bulk_delete AND
+       (p_config.direction, p_config.profile, p_config.load_mode, p_config.write_mode, p_config.delete_check_mode)
+       IS DISTINCT FROM ('pg2oracle', 'State-replace', 'full', 'replace', 'none') THEN
+        RAISE EXCEPTION 'Поток %: oracle_bulk_delete допустим для pg2oracle State-replace', p_config.id
+            USING CONSTRAINT = 'etl_bulk_mode';
+    END IF;
+END;
+$$;
 
 -- При сверке проекта старые версии заменяемых соседей не участвуют.
 -- Совместимость новых версий проверяет утилита на всём наборе.
@@ -154,6 +284,25 @@ BEGIN
         RAISE EXCEPTION 'Поток %: приёмник с наследованием не поддерживается', p_config.id
             USING CONSTRAINT = 'etl_target_inheritance';
     END IF;
+    PERFORM etl.validate_oracle_bulk_mode(p_config);
+    -- Для выделенного приёмника учитываем и вторую foreign table, если
+    -- она настроена на ту же физическую цель через другой сервер.
+    IF p_config.direction = 'pg2oracle' AND EXISTS (
+        SELECT FROM etl.table_config c
+        WHERE c.id <> p_config.id AND c.id <> ALL(p_replaced) AND c.direction = 'pg2oracle'
+          AND (c.oracle_bulk_delete OR p_config.oracle_bulk_delete)
+          AND (c.target = p_config.target OR EXISTS (
+              SELECT FROM etl.oracle_routes r JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
+              WHERE r.oid = p_config.target
+                AND (i.pdb_name, r.remote_schema, r.remote_table)
+                  = (c.registered_route->>'pdb', c.registered_route->>'schema', c.registered_route->>'table')
+                AND (i.system_name = c.registered_route->>'system'
+                     OR i.endpoint_sha256 = c.registered_route->>'endpoint')
+          ))
+    ) THEN
+        RAISE EXCEPTION 'Поток %: массовое удаление требует отдельный приёмник Oracle', p_config.id
+            USING CONSTRAINT = 'etl_bulk_shared';
+    END IF;
     -- Иначе чужие ключи выглядели бы как удаления в текущем потоке.
     -- Для Oracle учитываем и подтверждённые привязки других foreign table.
     IF EXISTS (
@@ -185,17 +334,33 @@ $$;
 -- При загрузке действуют все зарегистрированные соседи.
 CREATE OR REPLACE FUNCTION etl.validate_relations(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_source_matches boolean;
 BEGIN
     PERFORM etl.validate_relations(p_config, ARRAY[]::text[]);
     -- Предварительная сверка YAML возможна до регистрации. В самой загрузке
     -- сверяем маршрут до и после блокировок и после чтения источника.
-    IF p_config.direction = 'pg2oracle' AND NOT EXISTS (
-        SELECT FROM etl.oracle_bindings b
+    IF p_config.direction = 'pg2oracle' THEN
+        SELECT (b.view_source, b.view_schema COLLATE "C", b.view_name COLLATE "C")
+               IS NOT DISTINCT FROM (v.oid, n.nspname::text, v.relname::text)
+        INTO v_source_matches
+        FROM etl.oracle_bindings b
         JOIN etl.oracle_routes r ON r.oid = b.target AND r.server_name = b.server_name
             AND r.remote_schema = b.remote_schema AND r.remote_table = b.remote_table
-        WHERE b.id = p_config.id AND b.target = p_config.target
-    ) THEN
-        RAISE EXCEPTION 'Поток %: назначение oracle_fdw не подтверждено или изменилось', p_config.id;
+        LEFT JOIN pg_class v ON v.oid = p_config.source AND v.relkind IN ('v','m')
+        LEFT JOIN pg_namespace n ON n.oid = v.relnamespace
+        WHERE b.id = p_config.id AND b.target = p_config.target;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Поток %: назначение oracle_fdw не подтверждено или изменилось', p_config.id;
+        ELSIF NOT v_source_matches THEN
+            RAISE EXCEPTION 'Поток %: локальный источник изменился. Сверьте схему и имя при регистрации', p_config.id
+                USING CONSTRAINT = 'etl_view_binding';
+        END IF;
+    END IF;
+    IF p_config.registered_route IS NULL OR p_config.registered_route IS DISTINCT FROM
+       etl.flow_route(p_config.source, p_config.target, p_config.direction) THEN
+        RAISE EXCEPTION 'Поток %: фактический маршрут отличается от зарегистрированного', p_config.id
+            USING CONSTRAINT = 'etl_fdw_route';
     END IF;
 END;
 $$;
@@ -277,21 +442,285 @@ BEGIN
 END;
 $$;
 
--- До допуска проверяем все части ключа на параметризованном плане.
--- При загрузке проверяем отдельно каждую порцию фактических литералов.
+-- Явная проекция сохраняет позиционную привязку независимо от состава словаря Oracle.
+CREATE OR REPLACE FUNCTION etl.oracle_key_catalog_query() RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT '(SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE, COLUMN_ID, CHAR_LENGTH FROM SYS.ALL_TAB_COLUMNS)'::text;
+$$;
+
+-- По одному служебному отображению словаря на сервер. Установка только
+-- создаёт локальные определения, поэтому доступ к Oracle при init не нужен.
+DO $oracle_key_catalog$
+DECLARE
+    v_server record;
+BEGIN
+    FOR v_server IN
+        SELECT s.oid, s.srvname FROM pg_foreign_server s, etl.oracle_policy p
+        WHERE s.srvname::text = ANY(p.read_servers)
+    LOOP
+        EXECUTE format('CREATE FOREIGN TABLE IF NOT EXISTS etl.%I (
+            owner text, table_name text, column_name text, data_type text,
+            data_precision integer, data_scale integer, column_id integer, char_length integer
+        ) SERVER %I OPTIONS (table %L, readonly %L)',
+        'oracle_key_catalog_' || v_server.oid, v_server.srvname, etl.oracle_key_catalog_query(), 'true');
+    END LOOP;
+END;
+$oracle_key_catalog$;
+
+-- EXPLAIN без VERBOSE не требует доступа к V$SQL и V$SQL_PLAN.
+CREATE OR REPLACE FUNCTION etl.oracle_key_scan(p_query text, p_generic boolean)
+RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_plan jsonb;
+BEGIN
+    EXECUTE format('EXPLAIN (%sFORMAT JSON) %s',
+                   CASE WHEN p_generic THEN 'GENERIC_PLAN, ' ELSE '' END, p_query) INTO v_plan;
+    v_plan := v_plan->0->'Plan';
+    IF v_plan->>'Node Type' IS DISTINCT FROM 'Foreign Scan' OR v_plan ?| ARRAY['Filter', 'Plans']
+       OR NOT v_plan ? 'Oracle query' THEN
+        RAISE EXCEPTION 'Не подтверждена передача условий сверки ключей в Oracle'
+            USING CONSTRAINT = 'etl_delete_plan';
+    END IF;
+    RETURN regexp_replace(v_plan->>'Oracle query', '^SELECT /\*[0-9a-f]+\*/ ', 'SELECT ');
+END;
+$$;
+
+-- Условия oracle_fdw соединяет верхнеуровневым AND. Не принимаем за
+-- границы текст внутри литерала, идентификатора или скобок другого условия.
+CREATE OR REPLACE FUNCTION etl.oracle_key_scan_parts(p_remote text)
+RETURNS text[] LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_pattern constant text := $pattern$"(?:""|[^"])*"|'(?:''|[^'])*'|\(|\)| WHERE | AND $pattern$;
+    v_position int := 1;
+    v_start int := 1;
+    v_at int;
+    v_token text;
+    v_depth int := 0;
+    v_parts text[] := ARRAY[]::text[];
+BEGIN
+    LOOP
+        v_at := regexp_instr(p_remote, v_pattern, v_position);
+        EXIT WHEN v_at = 0;
+        v_token := regexp_substr(p_remote, v_pattern, v_at);
+        v_position := v_at + length(v_token);
+        CASE v_token
+            WHEN '(' THEN v_depth := v_depth + 1;
+            WHEN ')' THEN v_depth := v_depth - 1;
+            WHEN ' WHERE ', ' AND ' THEN
+                IF v_depth = 0 THEN
+                    v_parts := array_append(v_parts, substr(p_remote, v_start, v_at - v_start));
+                    v_start := v_position;
+                END IF;
+            ELSE NULL;
+        END CASE;
+    END LOOP;
+    RETURN array_append(v_parts, substr(p_remote, v_start));
+END;
+$$;
+
+-- Равенство с отдельным параметром позволяет определить колонку ключа
+-- независимо от позиции колонок фильтра в проекции oracle_fdw.
+CREATE OR REPLACE FUNCTION etl.oracle_key_field(p_source regclass, p_key text, p_type oid)
+RETURNS text[] LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_plan text[] := etl.oracle_key_scan_parts(etl.oracle_key_scan(
+        format('SELECT %1$I FROM %2$s WHERE %1$I = $1', p_key, p_source), true));
+    v_bind constant text := ':p(?:0{0,4})1';
+    v_rhs text := CASE p_type WHEN 'date'::regtype THEN 'CAST [(]' || v_bind || ' AS DATE[)]'
+        WHEN 'timestamp'::regtype THEN 'CAST [(]' || v_bind || ' AS TIMESTAMP[)]'
+        WHEN 'timestamptz'::regtype THEN 'CAST [(]' || v_bind || ' AS TIMESTAMP WITH TIME ZONE[)]'
+        ELSE v_bind END;
+    v_field text[];
+BEGIN
+    SELECT regexp_match(t, '^[(](r[0-9]+\."([^"]+)") = ' || v_rhs || '[)]$') INTO v_field
+    FROM unnest(v_plan[2:]) t
+    WHERE t ~ ('^[(]r[0-9]+\."[^"]+" = ' || v_rhs || '[)]$');
+    IF v_field IS NULL THEN
+        RAISE EXCEPTION 'Не подтверждена передача условий и прямое чтение ключа % из %', p_key, p_source
+            USING CONSTRAINT = 'etl_delete_plan';
+    END IF;
+    RETURN v_field;
+END;
+$$;
+
+-- Тип обязан хранить весь диапазон и точность исходной колонки Oracle.
+-- Для ограниченных NUMBER отдельно сравниваем разряды целой и дробной частей.
+-- Для NVARCHAR2 даже при nchar требуется подтвердить точность текстовых
+-- литералов порций после разбора в кодировке Oracle Database.
+CREATE OR REPLACE FUNCTION etl.oracle_key_type_is_exact(
+    p_remote_type text, p_precision int, p_scale int, p_char_length int, p_local_type oid, p_typmod int
+) RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT coalesce(CASE
+        WHEN p_remote_type = 'NUMBER' AND p_local_type = 'numeric'::regtype THEN
+            p_typmod = -1 OR (v_scale >= p_scale AND v_digits - v_scale >= p_precision - p_scale)
+        WHEN p_remote_type = 'NUMBER' AND p_scale <= 0 THEN
+            p_precision - p_scale <= CASE p_local_type
+                WHEN 'smallint'::regtype THEN 4 WHEN 'integer'::regtype THEN 9 WHEN 'bigint'::regtype THEN 18
+            END
+        WHEN p_remote_type = 'DATE' OR p_remote_type ~ '^TIMESTAMP\([0-9]\)$' THEN
+            p_local_type = 'timestamp'::regtype
+            AND coalesce(nullif(p_typmod,-1), 6) >= CASE WHEN p_remote_type = 'DATE' THEN 0
+                ELSE substring(p_remote_type, '[0-9]')::int END
+        WHEN p_remote_type = 'VARCHAR2' THEN
+            p_local_type = 'text'::regtype OR (p_local_type = 'varchar'::regtype
+                AND (p_typmod = -1 OR p_typmod - 4 >= p_char_length))
+        END, false)
+    FROM (SELECT ((p_typmod - 4) >> 16) & 65535 AS v_digits,
+                 (((p_typmod - 4) & 2047) # 1024) - 1024 AS v_scale) AS typmod;
+$$;
+
+-- План подтверждает простую передачу ключа через VIEW. Словарь Oracle
+-- подтверждает тип, который действительно читается по позиции. Сверяем
+-- оба факта, поскольку одинаковые локальные типы не выявляют усечение FDW.
+CREATE OR REPLACE FUNCTION etl.validate_oracle_period_keys(p_config etl.table_config)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_route jsonb := etl.flow_route(p_config.source, p_config.target, p_config.direction);
+    v_foreign oid := (v_route->>'oid')::oid;
+    v_catalog text := 'oracle_key_catalog_' || (v_route->>'server_oid');
+    v_columns jsonb;
+    v_key record;
+    v_fdw record;
+    v_remote jsonb;
+    v_field text[];
+BEGIN
+    -- Словарь должен быть видим через тот же mapping, что и данные.
+    IF NOT EXISTS (
+        SELECT FROM pg_class c
+        WHERE c.oid = p_config.source AND (c.relkind = 'f' OR c.relowner = current_user::regrole
+            OR EXISTS (SELECT FROM pg_options_to_table(c.reloptions) o
+                       WHERE o.option_name = 'security_invoker' AND o.option_value::boolean))
+    ) OR nullif(v_route->>'schema', '') IS NULL OR nullif(v_route->>'table', '') IS NULL
+       -- oracle_fdw интерпретирует table в скобках как запрос, а не имя объекта.
+       OR left(ltrim(v_route->>'table'), 1) = '('
+       OR NOT EXISTS (
+           SELECT FROM pg_foreign_table f
+           WHERE f.ftrelid = to_regclass(format('etl.%I', v_catalog))
+             AND f.ftserver = (v_route->>'server_oid')::oid
+             AND f.ftoptions @> ARRAY['table=' || etl.oracle_key_catalog_query(), 'readonly=true']
+             AND cardinality(f.ftoptions) = 2
+       ) THEN
+        RAISE EXCEPTION 'Поток %: для подтверждения точности ключа нужны точный объект Oracle и словарь под тем же mapping',
+            p_config.id USING CONSTRAINT = 'etl_delete_precision';
+    END IF;
+    EXECUTE format('SELECT jsonb_agg(to_jsonb(c) ORDER BY column_id)
+        FROM etl.%I c WHERE owner = %L AND table_name = %L AND column_id IS NOT NULL',
+        v_catalog, v_route->>'schema', v_route->>'table') INTO v_columns;
+
+    FOR v_key IN
+        SELECT s.attname, s.atttypid, s.atttypmod, s.attcollation,
+               t.atttypid AS target_type, t.atttypmod AS target_typmod, t.attcollation AS target_collation
+        FROM pg_attribute s
+        JOIN pg_attribute t ON t.attrelid = p_config.target AND t.attname = s.attname
+        WHERE s.attrelid = p_config.source AND s.attname::text = ANY(p_config.key_cols)
+          AND s.attnum > 0 AND NOT s.attisdropped AND t.attnum > 0 AND NOT t.attisdropped
+    LOOP
+        v_field := etl.oracle_key_field(p_config.source, v_key.attname, v_key.atttypid);
+        -- oracle_fdw пропускает удалённые столбцы PostgreSQL при привязке.
+        SELECT a.* INTO v_fdw
+        FROM (SELECT a.*, row_number() OVER (ORDER BY a.attnum) - 1 AS position
+              FROM pg_attribute a WHERE a.attrelid = v_foreign AND a.attnum > 0 AND NOT a.attisdropped) a
+        WHERE v_columns->(a.position::int)->>'column_name' = v_field[2];
+        v_remote := v_columns->(v_fdw.position::int);
+        IF NOT FOUND OR (v_fdw.atttypid, v_fdw.atttypmod, v_fdw.attcollation)
+                        IS DISTINCT FROM (v_key.atttypid, v_key.atttypmod, v_key.attcollation)
+           OR v_key.attcollation <> v_key.target_collation
+           OR EXISTS (
+               SELECT FROM pg_options_to_table(v_fdw.attfdwoptions)
+               WHERE option_name = 'strip_zeros' AND option_value::boolean
+           )
+           OR (v_key.attcollation <> 0 AND (
+               current_setting('server_encoding') <> 'UTF8' OR EXISTS (
+                   SELECT FROM pg_foreign_server f
+                   JOIN pg_foreign_data_wrapper w ON w.oid = f.srvfdw
+                   CROSS JOIN LATERAL pg_options_to_table(coalesce(f.srvoptions, '{}') || coalesce(w.fdwoptions, '{}')) o
+                   WHERE f.oid = (v_route->>'server_oid')::oid
+                     AND o.option_name = 'nls_lang' AND split_part(upper(o.option_value),'.',2) <> 'AL32UTF8'
+               )
+           ))
+           OR EXISTS (SELECT FROM pg_collation WHERE oid = v_key.attcollation AND NOT collisdeterministic)
+           OR NOT etl.oracle_key_type_is_exact(v_remote->>'data_type', (v_remote->>'data_precision')::int,
+                    (v_remote->>'data_scale')::int, (v_remote->>'char_length')::int, v_fdw.atttypid, v_fdw.atttypmod)
+           OR NOT etl.oracle_key_type_is_exact(v_remote->>'data_type', (v_remote->>'data_precision')::int,
+                    (v_remote->>'data_scale')::int, (v_remote->>'char_length')::int,
+                    v_key.target_type, v_key.target_typmod) THEN
+            RAISE EXCEPTION 'Поток %: не исключены потери точности ключа % (Oracle %, источник %, приёмник %)',
+                p_config.id, v_key.attname, v_remote->>'data_type', format_type(v_key.atttypid, v_key.atttypmod),
+                format_type(v_key.target_type, v_key.target_typmod) USING CONSTRAINT = 'etl_delete_precision';
+        END IF;
+    END LOOP;
+END;
+$$;
+
+-- Возвращает начало и конец для точного timestamp без смены зоны при чтении.
+CREATE OR REPLACE FUNCTION etl.delete_period_bounds(p_config etl.table_config, p_started timestamptz)
+RETURNS TABLE (lower_bound timestamptz, upper_bound timestamptz, zone text)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    RETURN QUERY SELECT etl.retention_bound(
+        p_config.delete_check_period_mode, p_config.delete_check_interval, p_started
+    ), p_started, CASE WHEN p_config.delete_check_period_mode = 'rolling' THEN 'UTC' ELSE 'Europe/Moscow' END;
+END;
+$$;
+
+-- Проверяем текст того же запроса, который будет выполнен. После удаления
+-- двух точных условий должны остаться та же проекция, объект и фильтр VIEW.
+CREATE OR REPLACE FUNCTION etl.oracle_range_lookup(
+    p_config etl.table_config, p_keys text, p_started timestamptz
+) RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+SET DateStyle = 'ISO, YMD' AS $$
+DECLARE
+    v_base text := format('SELECT %s FROM %s', p_keys, p_config.source);
+    v_query text;
+    v_remote text[];
+    v_column text;
+    v_bound record;
+    v_lower timestamp;
+    v_upper timestamp;
+    v_lower_clause text;
+    v_upper_clause text;
+BEGIN
+    SELECT * INTO STRICT v_bound FROM etl.delete_period_bounds(p_config, p_started);
+    v_lower := v_bound.lower_bound AT TIME ZONE v_bound.zone;
+    v_upper := v_bound.upper_bound AT TIME ZONE v_bound.zone;
+    v_query := format('%s WHERE %I BETWEEN timestamp %L AND timestamp %L',
+                      v_base, p_config.delete_check_col, v_lower, v_upper);
+    v_column := (etl.oracle_key_field(p_config.source, p_config.delete_check_col, 'timestamp'::regtype))[1];
+    v_remote := etl.oracle_key_scan_parts(etl.oracle_key_scan(v_query, false));
+    v_lower_clause := format('(%s >= (CAST (%L AS TIMESTAMP)))', v_column, to_char(v_lower, 'YYYY-MM-DD HH24:MI:SS.US AD'));
+    v_upper_clause := format('(%s <= (CAST (%L AS TIMESTAMP)))', v_column, to_char(v_upper, 'YYYY-MM-DD HH24:MI:SS.US AD'));
+    IF v_column IS NULL OR NOT v_lower_clause = ANY(v_remote[2:]) OR NOT v_upper_clause = ANY(v_remote[2:])
+       OR array_remove(array_remove(v_remote, v_lower_clause), v_upper_clause)
+           IS DISTINCT FROM etl.oracle_key_scan_parts(etl.oracle_key_scan(v_base, false)) THEN
+        RAISE EXCEPTION 'Не подтверждена передача обеих границ и фильтра сверки ключей в Oracle'
+            USING CONSTRAINT = 'etl_delete_range_plan';
+    END IF;
+    RETURN v_query;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION etl.validate_delete_strategy(p_config etl.table_config)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF p_config.delete_check_strategy IS NULL OR p_config.delete_check_strategy NOT IN ('batches', 'range')
+       OR (p_config.delete_check_strategy = 'range' AND (
+            (p_config.direction, p_config.profile, p_config.load_mode, p_config.write_mode, p_config.delete_check_mode)
+            IS DISTINCT FROM ('oracle2pg', 'State-incremental', 'incremental', 'upsert', 'by_key_period')
+            OR (p_config.delete_check_col = ANY(p_config.key_cols)) IS NOT TRUE
+       )) THEN
+        RAISE EXCEPTION 'Поток %: стратегия range требует Oracle → PostgreSQL State-incremental by_key_period и дату периода в key_cols',
+            p_config.id USING CONSTRAINT = 'etl_delete_strategy';
+    END IF;
+END;
+$$;
+
+-- При загрузке для порций проверяем планы фактических литералов.
 CREATE OR REPLACE FUNCTION etl.check_oracle_key_plan(p_query text, p_parameters int)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_plan jsonb;
-    v_remote text;
+    v_remote text := etl.oracle_key_scan(p_query, p_parameters IS NOT NULL);
 BEGIN
-    EXECUTE format('EXPLAIN (%sFORMAT JSON) %s',
-                   CASE WHEN p_parameters IS NULL THEN '' ELSE 'GENERIC_PLAN, ' END, p_query)
-        INTO v_plan;
-    v_plan := v_plan->0->'Plan';
-    v_remote := coalesce(v_plan->>'Oracle query', '');
-    IF v_plan->>'Node Type' IS DISTINCT FROM 'Foreign Scan' OR v_plan ? 'Filter'
-       OR v_remote NOT LIKE '% WHERE %'
+    IF v_remote NOT LIKE '% WHERE %'
        OR (p_parameters IS NOT NULL AND regexp_count(v_remote, ':p[0-9]+') < p_parameters) THEN
         RAISE EXCEPTION 'Не подтверждена передача условий сверки ключей в Oracle'
             USING CONSTRAINT = 'etl_delete_plan';
@@ -304,9 +733,10 @@ $$;
 CREATE OR REPLACE FUNCTION etl.validate_delete_check(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_query text;
+    v_keys text;
     v_issue text;
 BEGIN
+    PERFORM etl.validate_delete_strategy(p_config);
     IF p_config.delete_check_mode = 'by_key_period' THEN
         IF p_config.delete_check_period_mode NOT IN ('rolling', 'calendar_month') THEN
             v_issue := 'etl_delete_period_mode';
@@ -402,11 +832,12 @@ BEGIN
     END IF;
     IF p_config.direction = 'oracle2pg' AND p_config.load_mode = 'incremental'
        AND p_config.delete_check_mode = 'by_key_period' THEN
-        SELECT format('SELECT %s FROM %s WHERE %s',
-                      string_agg(format('%I', k), ', ' ORDER BY n), p_config.source,
-                      string_agg(format('%I = $%s', k, n), ' AND ' ORDER BY n))
-        INTO v_query FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
-        PERFORM etl.check_oracle_key_plan(v_query, cardinality(p_config.key_cols));
+        PERFORM etl.validate_oracle_period_keys(p_config);
+        IF p_config.delete_check_strategy = 'range' THEN
+            SELECT string_agg(format('%I', k), ', ' ORDER BY n) INTO v_keys
+            FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
+            PERFORM etl.oracle_range_lookup(p_config, v_keys, statement_timestamp());
+        END IF;
     END IF;
 END;
 $$;
@@ -600,7 +1031,6 @@ BEGIN
         RETURN;
     END IF;
     -- Повторный SELECT даже в одной транзакции должен видеть свежую статистику.
-    -- В split владельцу могут быть скрыты начало запроса, состояние и событие.
     PERFORM pg_stat_clear_snapshot();
     SELECT jsonb_agg(jsonb_build_object(
         'backend', a.pid, 'tag', a.application_name, 'kind', a.wait_event_type, 'event', a.wait_event,
@@ -610,12 +1040,7 @@ BEGIN
     INTO v_data
     FROM pg_stat_activity a CROSS JOIN etl.core_version cv
     WHERE a.datid = v_database AND v_prior ? a.pid::text
-      AND (a.state = 'active' OR (cv.role_mode = 'split' AND a.state IS NULL AND a.query_start IS NULL))
-      -- В активности указан исходный логин, в том числе после SET ROLE.
-      AND (pg_has_role(a.usesysid, cv.runner_role::name, 'USAGE')
-           OR pg_has_role(a.usesysid, cv.runner_role::name, 'SET')
-           OR pg_has_role(a.usesysid, cv.owner_role::name, 'USAGE')
-           OR pg_has_role(a.usesysid, cv.owner_role::name, 'SET'))
+      AND a.state = 'active' AND a.usename = cv.owner_role
       AND left(a.application_name, 3) = 'E2:';
 
     RETURN QUERY
@@ -648,11 +1073,7 @@ BEGIN
     WHERE s.num >= 1 AND s.operation IS NOT NULL AND s.started <= s.step AND s.step <= s.measured
       AND coalesce(to_jsonb(pending), 'null'::jsonb) = v_prior -> s.backend::text -> 'pending'
       AND (s.kind IS NULL OR (s.kind = 'Lock') = (pending.pid IS NOT NULL))
-      AND (s.query_us = s.started OR (s.query_us IS NULL AND EXISTS (
-          SELECT FROM locks t WHERE t.pid = s.backend AND t.virtualtransaction = s.vx AND t.granted
-            AND t.database = v_database AND t.locktype = 'advisory' AND t.mode = 'ShareLock' AND t.objsubid = 2
-            AND t.classid::bigint = 1000000000 + (s.started >> 31) AND t.objid::bigint = (s.started & 2147483647)
-      )))
+      AND s.query_us = s.started
       AND (s.operation = 'validate' OR EXISTS (
           SELECT FROM locks b WHERE b.pid = s.backend AND b.virtualtransaction = s.vx
             AND b.database = v_database AND b.locktype = 'advisory' AND b.mode = 'ExclusiveLock'
@@ -699,8 +1120,7 @@ BEGIN
     SELECT string_agg(format('%I', k), ', ' ORDER BY n) INTO v_keys
     FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
     IF p_config.delete_check_mode = 'by_key_period' THEN
-        v_bound := etl.retention_bound(p_config.delete_check_period_mode, p_config.delete_check_interval, p_started);
-        v_zone := CASE WHEN p_config.delete_check_period_mode = 'rolling' THEN 'UTC' ELSE 'Europe/Moscow' END;
+        SELECT lower_bound, zone INTO STRICT v_bound, v_zone FROM etl.delete_period_bounds(p_config, p_started);
         SELECT atttypid INTO STRICT v_type FROM pg_attribute WHERE attrelid = p_config.target
           AND attnum > 0 AND NOT attisdropped AND attname::text = p_config.delete_check_col;
         v_filter := format(' WHERE %I BETWEEN ', p_config.delete_check_col) ||
@@ -753,6 +1173,8 @@ DECLARE
     v_delta text := format('SELECT %s FROM %s%s', p_projection, p_source, p_predicate);
     v_lookup text;
     v_condition text;
+    v_has_candidates boolean;
+    v_started timestamptz;
 BEGIN
     SELECT string_agg(format('%I', k), ', ' ORDER BY n) INTO v_keys
     FROM unnest(p_config.key_cols) WITH ORDINALITY AS keys(k,n);
@@ -780,12 +1202,22 @@ BEGIN
         ELSE
             EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM pg_temp.%I WITH NO DATA',
                            v_present, v_keys, p_stage);
-            FOR v_condition IN SELECT * FROM etl.oracle_key_batches(v_keys, v_candidates, p_stage, p_config.key_cols)
-            LOOP
-                v_lookup := format('SELECT %s FROM %s WHERE %s', v_keys, p_source, v_condition);
-                PERFORM etl.check_oracle_key_plan(v_lookup, NULL);
-                EXECUTE format('INSERT INTO pg_temp.%I %s', v_present, v_lookup);
-            END LOOP;
+            IF p_config.delete_check_strategy = 'range' THEN
+                EXECUTE format('SELECT EXISTS (TABLE pg_temp.%I EXCEPT SELECT %s FROM pg_temp.%I)',
+                               v_candidates, v_keys, p_stage) INTO v_has_candidates;
+                IF v_has_candidates THEN
+                    SELECT started_at INTO STRICT v_started FROM etl.run_log WHERE run_id = p_run_id;
+                    v_lookup := etl.oracle_range_lookup(p_config, v_keys, v_started);
+                    EXECUTE format('INSERT INTO pg_temp.%I %s', v_present, v_lookup);
+                END IF;
+            ELSE
+                FOR v_condition IN SELECT * FROM etl.oracle_key_batches(v_keys, v_candidates, p_stage, p_config.key_cols)
+                LOOP
+                    v_lookup := format('SELECT %s FROM %s WHERE %s', v_keys, p_source, v_condition);
+                    PERFORM etl.check_oracle_key_plan(v_lookup, NULL);
+                    EXECUTE format('INSERT INTO pg_temp.%I %s', v_present, v_lookup);
+                END LOOP;
+            END IF;
         END IF;
     END IF;
 END;
@@ -856,6 +1288,7 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_source text;
     v_projection text := p_columns;
+    v_row_security text;
     v_predicate text := '';
     v_checked boolean := p_config.delete_check_mode IN ('by_key_full', 'by_key_period');
     v_started timestamptz;
@@ -883,9 +1316,10 @@ BEGIN
     ELSIF p_config.direction = 'pg2oracle' AND EXISTS (
         SELECT FROM pg_class WHERE oid = p_config.source AND relkind IN ('v','m')
     ) THEN
-        -- Блокировки отношений не исключают изменения прав на схему
-        -- и членства в ролях во время ожидания записи running.
-        PERFORM etl.validate_local_view(p_config.id, p_config.source);
+        -- За время ожидания записи running могли измениться имя схемы или права на неё.
+        -- Только снимок локального представления допускает фильтрацию RLS.
+        PERFORM etl.validate_relations(p_config);
+        v_row_security := current_setting('row_security');
     END IF;
     -- Окно отсчитываем от начала попытки, даже если ожидание блокировки
     -- или чтение большого снимка перешло на следующий день.
@@ -902,9 +1336,15 @@ BEGIN
     ELSE
         -- При совпадении имени с объектом вызывающей роли CREATE должен завершиться ошибкой.
         CALL etl.load_step(p_steps, p_tag, 'read_source');
+        IF v_row_security IS NOT NULL THEN
+            SET LOCAL row_security = on;
+        END IF;
         EXECUTE format('CREATE TEMP TABLE %I ON COMMIT DROP AS SELECT %s FROM %s%s',
                        p_stage, v_projection, v_source, v_predicate);
         GET DIAGNOSTICS p_expected = ROW_COUNT;
+        IF v_row_security IS NOT NULL THEN
+            PERFORM set_config('row_security', v_row_security, true);
+        END IF;
         IF v_checked THEN
             CALL etl.load_step(p_steps, p_tag, 'delete_candidates');
             CALL etl.stage_delete_candidates(p_config, p_run_id, v_started);
@@ -1034,11 +1474,41 @@ DECLARE
     v_target text;
     v_expected bigint;
     v_mismatch boolean;
+    v_check text := 'etl_snapshot_types';
+    v_bulk_route etl.oracle_bulk_targets;
 BEGIN
     CALL etl.stage_snapshot(p_steps, p_tag, p_config, p_columns, p_run_id, v_stage, v_target, v_expected);
+    IF p_config.direction = 'pg2oracle' THEN
+        -- Тип колонки foreign table может измениться без смены OID после
+        -- регистрации. Разбираем запись и сравнение до первого DELETE.
+        -- PREPARE не читает строки Oracle и не выполняет триггеры записи.
+        WHILE EXISTS (SELECT FROM pg_prepared_statements WHERE name = v_check) LOOP
+            v_check := gen_random_uuid()::text;
+        END LOOP;
+        BEGIN
+            EXECUTE format('PREPARE %I AS INSERT INTO %s (%s) SELECT %s FROM pg_temp.%I',
+                           v_check, v_target, p_columns, p_columns, v_stage);
+            EXECUTE format('DEALLOCATE %I', v_check);
+            EXECUTE format('PREPARE %I AS SELECT %s FROM pg_temp.%I EXCEPT ALL SELECT %s FROM ONLY %s',
+                           v_check, p_columns, v_stage, p_columns, v_target);
+            EXECUTE format('DEALLOCATE %I', v_check);
+        EXCEPTION WHEN datatype_mismatch OR cannot_coerce OR undefined_function THEN
+            RAISE EXCEPTION 'Поток %: несовместимые типы проекции снимка и приёмника Oracle', p_config.id
+                USING CONSTRAINT = 'etl_snapshot_types';
+        END;
+    END IF;
     CALL etl.load_step(p_steps, p_tag, 'delete_target');
-    EXECUTE format('DELETE FROM ONLY %s', v_target);
-    GET DIAGNOSTICS p_deleted = ROW_COUNT;
+    IF p_config.oracle_bulk_delete THEN
+        PERFORM etl.validate_relations(p_config);
+        v_bulk_route := etl.check_oracle_bulk_target(p_config);
+        PERFORM etl.check_oracle_write_exclusivity(p_config);
+        PERFORM etl.oracle_bulk_execute(v_bulk_route, true);
+        EXECUTE format('SELECT count(*) FROM ONLY %s', v_target) INTO p_deleted;
+        PERFORM etl.oracle_bulk_execute(v_bulk_route, false, p_deleted);
+    ELSE
+        EXECUTE format('DELETE FROM ONLY %s', v_target);
+        GET DIAGNOSTICS p_deleted = ROW_COUNT;
+    END IF;
     EXECUTE format('SELECT EXISTS (SELECT FROM ONLY %s)', v_target) INTO v_mismatch;
     IF v_mismatch THEN
         RAISE EXCEPTION 'Поток %: после DELETE в приёмнике остались строки', p_config.id;
@@ -1493,14 +1963,26 @@ CREATE OR REPLACE PROCEDURE etl.begin_load(
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_fdw_schema name;
+    v_before jsonb;
 BEGIN
+    SELECT to_jsonb(c) INTO v_before FROM etl.table_config c WHERE c.id = p_config.id;
     PERFORM etl.validate_relations(p_config);
     PERFORM etl.load_columns(p_config);
 
     -- Первый ключ резервирует пространство ETL, второй содержит OID общей таблицы.
     CALL etl.load_step(p_steps, p_tag, 'target_lock');
     PERFORM pg_advisory_xact_lock(4543564, p_config.target::oid::int);
+    PERFORM pg_advisory_xact_lock_shared(4543565, p_config.target::oid::int);
+    IF NOT EXISTS (SELECT FROM etl.table_config c WHERE c.id = p_config.id AND to_jsonb(c) = v_before) THEN
+        RAISE EXCEPTION 'Поток %: конфигурация изменилась во время ожидания', p_config.id;
+    END IF;
     CALL etl.load_step(p_steps, p_tag, 'relation_lock');
+    IF p_config.oracle_bulk_delete THEN
+        -- Доверенная команда меняет серверы и mappings под ACCESS EXCLUSIVE.
+        -- Фиксируем свойства сессии Oracle до EXPLAIN внешней таблицы.
+        LOCK TABLE ONLY etl.oracle_server_identity IN SHARE MODE;
+        PERFORM etl.oracle_bulk_route(p_config.target);
+    END IF;
     -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
     -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
     -- отказ расширения при незавершённой записи в Oracle.
@@ -1517,6 +1999,9 @@ BEGIN
         RAISE EXCEPTION 'Поток %: не найдена функция расширения oracle_fdw oracle_close_connections()', p_config.id;
     END IF;
     EXECUTE format('SELECT %I.oracle_close_connections()', v_fdw_schema);
+    IF p_config.direction = 'pg2oracle' AND p_config.oracle_bulk_delete IS NOT TRUE THEN
+        PERFORM etl.check_oracle_write_exclusivity(p_config);
+    END IF;
     PERFORM etl.lock_relation(p_config.target, true);
     IF p_config.direction = 'pg2oracle' AND EXISTS (
         SELECT FROM pg_class WHERE oid = p_config.source AND relkind IN ('v','m')
@@ -1614,10 +2099,7 @@ DECLARE
     v_tag text;
     v_visible boolean := false;
 BEGIN
-    -- Только диагностический сигнал. В split владелец не видит query_start
-    -- исполнителя. Для проверки начала запроса резервируем один разделяемый
-    -- ключ без ожидания. Два int отличают его от ключей bigint. Старшая
-    -- часть вне пространства 4543564 общей цели. Истории в блокировках нет.
+    -- Недоступность диагностической блокировки не мешает загрузке.
     BEGIN
         SELECT 'E2:' || left(md5(p_id || ':' || l.pid::text || ':' || l.virtualtransaction), 16)
                || ':' || v_attempt::text || ':'
@@ -1625,11 +2107,7 @@ BEGIN
         FROM pg_locks l
         WHERE l.pid = pg_backend_pid() AND l.locktype = 'virtualxid' AND l.granted
           AND l.mode = 'ExclusiveLock' AND l.virtualxid = l.virtualtransaction;
-        IF v_tag IS NOT NULL AND (
-            (SELECT role_mode = 'single' FROM etl.core_version WHERE singleton)
-            OR pg_try_advisory_xact_lock_shared(
-                (1000000000 + (v_attempt >> 31))::int, (v_attempt & 2147483647)::int)
-        ) THEN
+        IF v_tag IS NOT NULL THEN
             LOCK TABLE ONLY etl.load_activity IN SHARE MODE NOWAIT;
             v_visible := true;
         END IF;
@@ -1648,6 +2126,8 @@ BEGIN
         RAISE EXCEPTION 'Поток %: только одна загрузка в транзакции', p_id USING ERRCODE = '25001';
     END IF;
 
+    -- Включает прямой CALL до создания первой строки состояния.
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended(p_id, 0));
     SELECT * INTO v_config FROM etl.table_config WHERE id = p_id;
     IF NOT FOUND OR NOT v_config.enabled THEN
         RAISE EXCEPTION 'Поток % не найден или отключён', p_id;
@@ -1661,6 +2141,8 @@ BEGIN
     v_config.load_mode := coalesce(p_load_mode, v_config.load_mode);
     v_config.delete_check_mode := coalesce(p_delete_check, v_config.delete_check_mode);
 
+    PERFORM etl.validate_delete_strategy(v_config);
+    PERFORM etl.validate_oracle_bulk_mode(v_config);
     -- Оверрайды меняют оси, но не профиль. Разрешаем только реализованные
     -- сочетания прямо в диспетчере, до блокировок и записи running.
     CASE
@@ -1683,7 +2165,6 @@ BEGIN
             IF v_config.delete_check_mode <> 'none' THEN
                 -- Исключаем смену режима и появление соседа после ожидания
                 -- общей цели, включая прямые записи в конфигурацию.
-                LOCK TABLE etl.table_config IN SHARE MODE;
                 IF NOT EXISTS (SELECT FROM etl.table_config c
                                WHERE c.id = p_id AND to_jsonb(c) = to_jsonb(v_config)) THEN
                     RAISE EXCEPTION 'Поток %: конфигурация сверки изменилась', p_id;

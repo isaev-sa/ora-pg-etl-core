@@ -37,6 +37,8 @@ class TableConfig:
     delete_check_col: str | None = None
     delete_check_interval: str | None = None
     delete_check_period_mode: str = "rolling"
+    delete_check_strategy: str = "batches"
+    oracle_bulk_delete: bool = False
 
     @property
     def checks_keys(self) -> bool:
@@ -101,7 +103,7 @@ def _value(node: Node, field: str, location: str):
                 and all(_string(item) for item in node.value)):
             return tuple(item.value for item in node.value)
         raise ConfigError(f"{location}: требуется список строк")
-    if field in ("enabled", "row_hash"):
+    if field in ("enabled", "row_hash", "oracle_bulk_delete"):
         if isinstance(node, ScalarNode) and node.tag == _TAG + "bool":
             if node.value.lower() in ("true", "false"):
                 return node.value.lower() == "true"
@@ -237,6 +239,18 @@ def _check_interval(value: str, mode: str, location: str, errors: list[str], *, 
 
 def _check_deletions(table: TableConfig, location: str, errors: list[str]) -> None:
     mode, col, interval = table.delete_check_period_mode, table.delete_check_col, table.delete_check_interval
+    if table.oracle_bulk_delete and (table.direction, table.profile) != ("pg2oracle", "State-replace"):
+        errors.append(f"{location}: oracle_bulk_delete допустим для pg2oracle State-replace")
+    strategy = table.delete_check_strategy
+    if strategy not in ("batches", "range"):
+        errors.append(f"{location}: delete_check_strategy: требуется batches или range")
+    elif strategy == "range":
+        if (table.direction, table.profile, table.delete_check_mode) != (
+            "oracle2pg", "State-incremental", "by_key_period"
+        ):
+            errors.append(f"{location}: delete_check_strategy: range допустим для oracle2pg State-incremental by_key_period")
+        elif col not in (table.key_cols or ()):
+            errors.append(f"{location}: delete_check_strategy: range требует delete_check_col в key_cols")
     if table.delete_check_mode != "by_key_period":
         if col is not None or interval is not None or mode != "rolling":
             errors.append(f"{location}: параметры периода допустимы только для delete_check_mode=by_key_period")

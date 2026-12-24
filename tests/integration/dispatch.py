@@ -51,10 +51,21 @@ def check_overrides():
         deleted = len(target(flow)) if profile == "State-replace" else 0
         versions = inserted if profile == "History-diff" else 0
         check = "none" if profile == "History-diff" else "by_hash"
-        result = pg(rf"""
+        # Смена направления при регистрации перепривязывает маршрут. Параметр
+        # разового вызова не может восстановить прежнее подтверждение.
+        denied = pg(f"""
             BEGIN;
             {setup}
             UPDATE etl.table_config SET enabled=true, direction='{other}', load_mode='{mode}',
+                delete_check_mode='{check}' WHERE id='{flow}';
+            SET LOCAL ROLE :"runner";
+            CALL etl.load({call});
+        """, failure=True)
+        assert "фактический маршрут отличается от зарегистрированного" in denied, denied
+        result = pg(rf"""
+            BEGIN;
+            {setup}
+            UPDATE etl.table_config SET enabled=true, load_mode='{mode}',
                 delete_check_mode='{check}' WHERE id='{flow}';
             SELECT to_jsonb(c) AS saved_config FROM etl.table_config c WHERE id='{flow}' \gset
             DELETE FROM etl.table_state WHERE id='{flow}';
@@ -72,7 +83,7 @@ def check_overrides():
         assert run_id.isdigit() and fields == (
             f"t|{profile}|{direction}|ok|{inserted}|0|{deleted}|{versions}|{watermark}"
         ), result
-        print(flow, result)
+        print(flow, result, "unregistered direction rejected")
     print("named and positional overrides OK")
 
 

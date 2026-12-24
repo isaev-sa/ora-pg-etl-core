@@ -93,7 +93,7 @@ def registration(*, lose_response):
 
     def connect(conn_id):
         connection = admin._connect(conn_id)
-        if lose_response and conn_id == flow.admin_conn_id and not lost:
+        if lose_response and conn_id == flow.planning.postgres_conn_id and not lost:
             lost.append(LostResponse(connection))
             return lost[0]
         return connection
@@ -165,10 +165,10 @@ def parse():
             with patch.object(Path, "read_text", read):
                 dags = bag.process_file(str(entry), only_if_updated=False)
             RESULT[project + "_sec"] = round(perf_counter() - start, 4)
-            assert len(dags) == 50
+            assert len(dags) == (100 if project == "crm" else 0)
         hook.assert_not_called()
-    assert len(reads) == 4 and set(reads.values()) == {1}, reads
-    RESULT["yaml_per_project"] = 2
+    assert len(reads) == 102 and set(reads.values()) == {2}, reads
+    RESULT["yaml_per_project"] = 102
     RESULT["etl_connections"] = 0
 
 

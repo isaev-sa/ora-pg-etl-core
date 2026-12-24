@@ -66,13 +66,12 @@ def changed_config(runner, observer, *, delete, status):
     """После реального отката меняет настройку из другого соединения до записи результата."""
     observer.execute("""
         INSERT INTO etl.table_config(id,direction,profile,source,target,load_mode,write_mode,delete_check_mode)
-        SELECT %s,'pg2oracle',profile,source,target,load_mode,write_mode,delete_check_mode
+        SELECT %s,direction,profile,source,target,load_mode,write_mode,delete_check_mode
         FROM etl.table_config WHERE id='in_bad'
         RETURNING direction,profile,clock_timestamp()
     """, (FLOW,))
-    configured, profile, started = observer.fetchone()
-    direction = "oracle2pg"
-    assert configured != direction and profile == "State-replace"
+    direction, profile, started = observer.fetchone()
+    assert (direction, profile) == ("oracle2pg", "State-replace")
     observer.execute("SELECT count(*) FROM etl.run_log")
     before = observer.fetchone()
     try:
@@ -91,8 +90,11 @@ def changed_config(runner, observer, *, delete, status):
         observer.execute("DELETE FROM etl.table_config WHERE id=%s", (FLOW,))
         fallback = (None, None)
     else:
-        observer.execute("UPDATE etl.table_config SET profile='State-full' WHERE id=%s", (FLOW,))
-        fallback = (configured, "State-full")
+        # Действительный маршрут нужен до ошибки INSERT. После отката другая сессия
+        # меняет обе оси, чтобы проверить разницу между контекстом попытки и умолчаниями журнала.
+        observer.execute("UPDATE etl.table_config SET direction='pg2oracle', profile='State-full' WHERE id=%s",
+                         (FLOW,))
+        fallback = ("pg2oracle", "State-full")
     assert observer.rowcount == 1
     # Для unknown проверяем только вход журнала. Сбой между коммитами здесь не создаём.
     if status == "unknown":
@@ -157,7 +159,7 @@ def check(xe):
         UNION ALL SELECT id FROM etl.row_state WHERE starts_with(id,'r92_')
         UNION ALL SELECT id FROM etl.run_log WHERE starts_with(id,'r92_');
     """)
-    key = "SINGLE_PASS" if runner_name == "airflow_fdw" else "RUN_PASS"
+    key = "SINGLE_PASS"
     password = execute("postgres", "printenv", key)
     with (closing(psycopg2.connect("")) as admin, admin.cursor() as observer,
           closing(psycopg2.connect("", user=runner_name, password=password)) as runner):

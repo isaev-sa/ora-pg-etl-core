@@ -18,8 +18,8 @@ class PolicyTest(unittest.TestCase):
     def setUp(self):
         self.rules = load_policy(FILE)
         self.rows = json.loads(FILE.read_text())
-        self.params = dict(project="crm", env="DEV", postgres="dwh", conn_id="pg_crm_dev",
-                           admin_conn_id="pg_crm_dev_admin", flow_id="crm__clients",
+        self.params = dict(project="crm", env="DEV", postgres="dwh", conn_id="pg_dwh_dev",
+                           flow_id="crm__clients",
                            direction="oracle2pg", source="oracle_crm.clients", target="CRM.clients")
 
     def grant(self, **kwargs):
@@ -44,14 +44,14 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(crm.installation, self.rules[2].installation)
         self.assertNotEqual(crm.identity, self.rules[2].identity)
         self.assertNotEqual(crm.identity, self.rules[3].identity)
-        for admin, role in ((False, "r10_crm"), (True, "r10_crm_admin")):
-            facts = (*crm.identity, role, role)
-            verify_session(crm, facts, admin=admin)
-            for i in range(4):
-                with self.assertRaises(PolicyError):
-                    verify_session(crm, (*facts[:i], "wrong", *facts[i+1:]), admin=admin)
+        self.assertEqual(crm.conn_id, billing.conn_id)
+        facts = (*crm.identity, "airflow_fdw", "airflow_fdw")
+        verify_session(crm, facts)
+        for i in range(4):
             with self.assertRaises(PolicyError):
-                verify_session(crm, None, admin=admin)
+                verify_session(crm, (*facts[:i], "wrong", *facts[i+1:]))
+        with self.assertRaises(PolicyError):
+            verify_session(crm, None)
 
     def test_installation_is_postgres_system_identifier(self):
         self.assertIn("pg_catalog.pg_control_system()", SESSION_SQL)
@@ -64,13 +64,12 @@ class PolicyTest(unittest.TestCase):
 
     def test_same_database_and_login_on_wrong_cluster(self):
         rule = self.rules[0]
-        for admin, login in ((False, "r10_crm"), (True, "r10_crm_admin")):
-            for cluster in (self.rules[3].installation, None, int(rule.installation)):
-                with self.subTest(admin=admin, cluster=cluster), self.assertRaises(PolicyError):
-                    verify_session(rule, (cluster, rule.database, login, login), admin=admin)
+        for cluster in (self.rules[3].installation, None, int(rule.installation)):
+            with self.subTest(cluster=cluster), self.assertRaises(PolicyError):
+                verify_session(rule, (cluster, rule.database, "airflow_fdw", "airflow_fdw"))
 
     def test_project_changes(self):
-        for field, value in dict(conn_id="pg_billing_dev", admin_conn_id="pg_crm_prod_admin",
+        for field, value in dict(conn_id="pg_analytics_dev",
                                  project="billing", flow_id="billing__clients", postgres="other",
                                  env="STAGE", source="billing.clients", target="billing.clients",
                                  direction="pg2oracle").items():
@@ -160,9 +159,9 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, "второй маршрут"):
             self.parse()
 
-    def test_role_separation(self):
-        self.rows[1]["runner_sha256"] = self.rows[0]["admin_sha256"]
-        with self.assertRaisesRegex(PolicyError, "разделение ролей"):
+    def test_single_login_per_database(self):
+        self.rows[1]["login_sha256"] = "0" * 64
+        with self.assertRaisesRegex(PolicyError, "логин одной БД"):
             self.parse()
 
     def test_duplicate_key(self):

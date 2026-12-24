@@ -85,7 +85,7 @@ class Preflight(unittest.TestCase):
         for service, remote, names in [
             ("postgres", "/etl", ["04_retention.sql"]),
             ("airflow", "/opt/airflow/dags", ["ora_pg_etl/.airflowignore",
-                                              "crm/etl/config/integrations.base.yaml",
+                                              "crm/etl/config/flows/crm__clients.yaml",
                                               "crm/etl/config/envs/dev.yaml", "crm/etl/dag_crm_etl.py"]),
         ]:
             with TemporaryDirectory() as directory:

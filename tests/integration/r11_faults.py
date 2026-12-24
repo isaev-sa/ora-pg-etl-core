@@ -10,7 +10,7 @@ import yaml
 
 from fixtures import oracle_admin
 from lab import execute, last_run_id, pg, state
-from r11_airflow import (ADMIN, CRM, SYNC, finished, log, meta, parsed, pause, probe,
+from r11_airflow import (ADMIN, CRM, read_flows, SYNC, finished, log, meta, parsed, pause, probe,
                          record, scheduled, trigger, version, wait, write)
 
 EXPORT = "crm__export_results"
@@ -56,6 +56,10 @@ def _admin(operation, flow, **options):
     output = _task_log(ADMIN, number, "admin")
     reports = [json.JSONDecoder().raw_decode(line.split("ETL_ADMIN ", 1)[1])[0]
                for line in output.splitlines() if "ETL_ADMIN {" in line]
+    # При успешном адресном apply допустима отдельная диагностика устаревшей метки соседа.
+    if operation == "apply":
+        reports = [r for r in reports if any(message.startswith(f"{flow} — apply /")
+                                             for message in r.get("messages", ()))]
     report, = [r for r in reports if r["project"] == "crm"]
     return report
 
@@ -150,8 +154,8 @@ def _schedule():
 def _export_window():
     # В общей серии экспорт уже выполнялся, а в отдельной возможен первый
     # плановый запуск. Убираем штатный cron из окна инъекции в обоих случаях.
-    original = CRM.read_text(encoding="utf-8")
-    rows = yaml.safe_load(original)
+    original = read_flows(CRM)
+    rows = read_flows(CRM)
     export, = [row for row in rows if row["id"] == EXPORT]
     export.update(_schedule())
     try:
@@ -333,8 +337,8 @@ def _replace_checks():
 
 
 def _projects():
-    original = CRM.read_text(encoding="utf-8")
-    base = yaml.safe_load(original)
+    original = read_flows(CRM)
+    base = read_flows(CRM)
     common = dict(postgres="dwh", direction="oracle2pg", source="oracle_crm.products",
                   enabled=True, **_schedule())
     incoming = dict(common, id="crm__fault_in", target="crm.fault_in", profile="State-replace")

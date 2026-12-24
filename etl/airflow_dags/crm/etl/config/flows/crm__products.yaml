@@ -1,0 +1,9 @@
+postgres: dwh
+direction: oracle2pg
+source: oracle_crm.products
+target: crm.products
+profile: State-full
+key_cols: [id]
+schedule: 0 4 * * *
+timezone: Europe/Moscow
+enabled: true

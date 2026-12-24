@@ -57,7 +57,8 @@ class CheckRegistered(unittest.TestCase):
             row = asdict(table) | {"source": number, "target": number + 10, "key_cols": ["id"]}
             self.projects[table.id] = Project(row, ["id", "updated_at"])
             self.actual[table.id] = row.copy()
-        self.binding = expected_binding(GRANTS[WRITE.id], self.actual[WRITE.id]["target"])
+        self.binding = (*expected_binding(GRANTS[WRITE.id], self.actual[WRITE.id]["target"]),
+                        "r", *GRANTS[WRITE.id].source, None, None, None)
         self.cur = Mock()
         self.cur.fetchall.return_value = [SOURCE]
         self.projection = ("id, updated_at", READ.source, " WHERE " + WATERMARK)
@@ -173,6 +174,11 @@ class CheckRegistered(unittest.TestCase):
             READ.id: [failure, Issue("pushdown", "pushdown_filter", "source")], WRITE.id: [],
         })
         self.assertEqual(self.count("EXPLAIN"), 1)
+
+    def test_table_rejects_stale_view_binding(self):
+        for fields in ((0, None, None), (None, MARKER, None), (None, None, MARKER)):
+            result = self.check(None, self.projection, (_plan(FILTER, WATERMARK),), self.binding[:7] + fields)
+            self.assertEqual(result[WRITE.id], [Issue("source", "view_binding", "source")])
 
     def test_binding_and_row_differences_without_catalog_values(self):
         self.actual[WRITE.id]["key_cols"] = [MARKER]

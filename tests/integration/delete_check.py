@@ -218,7 +218,11 @@ def key_lookup():
     assert "потери точности ключа" in error, error
     seed_case("empty")
     oracle("delete from keyed_dst;\ncommit;")
-    setup = """ALTER TABLE :"app".case_src RENAME TO c;"""
+    setup = """
+        CREATE TABLE :"app".c (LIKE :"app".case_src INCLUDING ALL);
+        GRANT SELECT ON :"app".c TO :"owner";
+        UPDATE etl.table_config SET source = format('%I.c', :'app')::regclass WHERE id='out_case';
+    """
     result = pg(attempt("out_case", "by_key_period", setup=setup, rollback=True))
     assert result == "0|0|0|0|ok", result
     print("timestamp key, local expression and rounding rejected, source named c OK")

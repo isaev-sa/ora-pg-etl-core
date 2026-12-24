@@ -1,5 +1,7 @@
 """Структурированные отказы регистрации и граница вывода служебных DAG."""
 
+from route_fixture import demo_route
+
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
@@ -60,7 +62,7 @@ class Causes(unittest.TestCase):
                     def execute(query, params):
                         # При прежнем порядке проверок VIEW без ONLY скрывал запрет по типу.
                         if "etl.validate_local_view" in query:
-                            raise DriverFailure("P0001", "etl_view_expression")
+                            raise DriverFailure("P0001", "etl_view_select")
                         self.assertIn("etl.validate_pg2oracle", query)
                         self.assertIn("WHERE c.source = to_regclass(%s)", " ".join(query.split()))
                         self.assertEqual((params[0].adapted["source"], params[1]), (42, table.source))
@@ -80,14 +82,10 @@ class Causes(unittest.TestCase):
     def test_same_state_has_distinct_stage_parameter_and_action(self):
         for origin, tag, stage, field, action in (
             ("relations", "view_schema", "source", "source", "filter_schemas"),
-            ("relations", "view_project", "source", "source", "имя схемы"),
-            ("relations", "view_owner", "source", "source", "владельца"),
-            ("relations", "view_dependency", "source", "source", "прямые зависимости"),
-            ("relations", "view_access", "source", "source", "security_invoker"),
+            ("relations", "view_binding", "source", "source", "повторите регистрацию"),
             ("relations", "view_select", "source", "source", "SELECT"),
             ("relations", "view_unpopulated", "source", "source", "REFRESH"),
-            ("relations", "view_expression", "source", "source", "ONLY"),
-            ("relations", "source_rls", "source", "source", "ENABLE и FORCE на базовых таблицах"),
+            ("relations", "source_rls", "source", "source", "RLS источника"),
             ("load_cols", "source_rls", "source", "source", "RLS источника"),
             ("relations", "object_changed", "source", "source", "DDL"),
             ("relations", "oracle_key", "target", "target", "key"),
@@ -141,12 +139,14 @@ class Causes(unittest.TestCase):
                    key_cols=["id"])
         cursor = MagicMock()
         cursor.fetchall.return_value = [(KEY,)]
+        cursor.fetchone.return_value = None
+        grant = SimpleNamespace(direction="oracle2pg", flow_id=KEY)
         project = config_db.Project(row, ["id"])
         group = Issue("retention", "retention_shared")
         with (patch.object(apply_config, "check_objects", return_value=({KEY: project}, {KEY: group})),
               patch.object(apply_config, "registered", return_value={KEY: dict(row, source=3, key_cols=[MARKER])}),
               self.assertRaises(config_db.DatabaseError) as caught):
-            apply_config._plan(cursor, [], {}, dry_run=False)
+            apply_config._plan(cursor, [], {KEY: grant}, dry_run=False)
         self.assertEqual(caught.exception.failures[KEY], [
             group, Issue("state", "state_change", "source"), Issue("state", "state_change", "key_cols")])
         self.assertNotIn(MARKER, str(caught.exception))
@@ -228,7 +228,7 @@ class SchedulerProbe(unittest.TestCase):
         with patch.object(sync_scheduler, "execute", side_effect=execute):
             output, error = "", ""
             sync_scheduler._check_backend()
-            for output, error in (("", "sd_marker_port"), ("SD_MARKER_PORT", ""), ("", "pg_crm_dev")):
+            for output, error in (("", "sd_marker_port"), ("SD_MARKER_PORT", ""), ("", "pg_dwh_dev")):
                 with self.subTest(stderr=bool(error)), self.assertRaisesRegex(AssertionError, "В журнал"):
                     sync_scheduler._check_backend()
 
@@ -240,7 +240,8 @@ class Tasks(unittest.TestCase):
         self.flow = next(flow for flow in self.snapshot.flows if flow.table.id == KEY)
         self.snapshot = replace(self.snapshot, projects=(replace(self.snapshot.projects[1], flows=(self.flow,)),))
         self.enterContext(patch.object(runtime, "parse_projects", return_value=self.snapshot))
-        self.run = self.enterContext(patch.object(runtime, "_check_run"))
+        self.run = Mock()
+        self.enterContext(patch.object(runtime, "queued", side_effect=lambda snap, *args: (snap, self.run.return_value)))
         self.enterContext(patch.object(sync, "_writer", nullcontext))
         self.enterContext(patch.object(sync, "_running", return_value=False))
         self.enterContext(patch.object(sync, "marker", return_value=None))
@@ -322,7 +323,7 @@ class Tasks(unittest.TestCase):
                 self.assertTrue(rejected.messages[0].startswith("группа — generate_ddl / load_cols — "))
                 projection.side_effect = config_db.DatabaseError(MARKER)
                 unknown, = self.failure("generate_ddl", flow_id=KEY)["messages"]
-                self.assertIn("группа — generate_ddl / objects — причина не установлена", unknown)
+                self.assertIn(f"{KEY} — generate_ddl / objects — причина не установлена", unknown)
                 self.assertNotIn("1600", unknown)
                 self.transition.assert_not_called()
 
@@ -367,10 +368,10 @@ class Tasks(unittest.TestCase):
                 with self.subTest(operation=operation):
                     result = self.failure(operation)
                     line, = result["messages"]
-                    self.assertTrue(line.startswith("группа — "))
+                    self.assertTrue(line.startswith(f"{KEY} — "))
                     self.assertIn("/ session", line)
                     self.assertIn("SQLSTATE 08001", line)
-                    self.assertNotIn(KEY, line)
+                    self.assertIn(KEY, line)
                     if operation == "preview":
                         self.transition.assert_not_called()
 
@@ -381,8 +382,7 @@ class Tasks(unittest.TestCase):
                     conn = MagicMock()
                     cur = conn.cursor.return_value.__enter__.return_value
                     cur.fetchall.side_effect = [[(True,)], []]
-                    with (patch.object(config_db, "_open_registration", return_value=(conn, "runner")),
-                          patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner"),
+                    with (patch.object(admin, "_connect", return_value=conn), patch.object(config_db, "_verify"),
                           patch.object(apply_config, "_lock"), patch.object(config_db, "_project", side_effect=exc)):
                         result = self.failure(op)
                     conn.rollback.assert_called_once_with()
@@ -425,9 +425,7 @@ class Tasks(unittest.TestCase):
                         reader.cursor.return_value.__enter__.return_value.fetchall.side_effect = DriverFailure()
                         reader.rollback.side_effect = DriverFailure("08006")
                     connections = [writer, reader, reader] if writing else [reader]
-                    with (patch.object(config_db, "_open_registration",
-                                       side_effect=[(conn, "runner") for conn in connections]),
-                          patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner"),
+                    with (patch.object(admin, "_connect", side_effect=connections), patch.object(config_db, "_verify"),
                           patch.object(apply_config, "_lock"),
                           patch.object(apply_config, "_plan", return_value=({}, [], [])) as plan,
                           patch.object(check_db, "check_objects", return_value=({}, {})),
@@ -443,7 +441,7 @@ class Tasks(unittest.TestCase):
                         if writing:
                             held = self.memory[KEY]
                             self.assertEqual(held.phase, "verify")
-                            self.assertEqual(self.failure("sync"), result)
+                            self.assertEqual(self.failure("sync"), result | {"flow_id": KEY})
                             self.assertEqual(self.memory[KEY], held)
                             writer.commit.assert_called_once_with()
                             plan.assert_called_once()
@@ -452,10 +450,11 @@ class Tasks(unittest.TestCase):
         other = replace(self.flow, dag_id="crm_load_other", table=replace(self.flow.table, id="crm__other"))
         rows = (self.flow, other)
         snapshot = replace(self.snapshot, projects=(replace(self.snapshot.projects[0], flows=rows),))
-        self.memory.update({f.table.id: replace(runtime.candidate(f, snapshot.policy), phase="ready") for f in rows})
+        self.memory.update({f.table.id: replace(runtime.candidate(f, snapshot.policy, demo_route(f)), phase="ready") for f in rows})
         rejected = project_db.GroupResult("dwh", "failed", ("группа — check / session",))
         with patch.object(project_db, "run_groups", return_value=(rejected,)):
-            sync._process(snapshot, rows, self.memory, project_db, Mock(), "check")
+            for flow in rows:
+                sync._process(snapshot, flow, self.memory[flow.table.id], project_db, Mock(), "check")
         self.assertEqual([r.phase for r in self.memory.values()], ["blocked", "blocked"])
 
     def test_sync_outer_exception_is_not_reprinted(self):

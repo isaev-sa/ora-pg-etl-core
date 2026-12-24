@@ -13,8 +13,7 @@ x-oracle: &oracle
   SHARED_PASS: TestShared421
 
 x-logins: &logins
-  RUN_PASS: TestR10Run
-  ADMIN_PASS: TestR10Admin
+  SINGLE_PASS: TestR12Shared
   AF_PASS: TestR10Flow
 
 services:
@@ -49,8 +48,8 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: TestR10Pg
       # Фикстуры SQL используют отдельные схемы и серверы в dwh.
-      ETL_OWNER: etl_owner
-      ETL_RUNNER: etl_runner
+      ETL_OWNER: airflow_fdw
+      ETL_RESTRICTED: lab_restricted
       APP_OWNER: app_owner
       APP_SCHEMA: ${APP_SCHEMA:-app_schema}
       READ_SCHEMA: ${READ_SCHEMA:-oracle_read}

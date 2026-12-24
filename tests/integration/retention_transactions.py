@@ -435,7 +435,7 @@ def changes(oid, new_oid):
 
 
 def neighbor(oid):
-    """Новый отключённый сосед ждёт SHARE, затем блокирует следующую очистку."""
+    """Повторяет отклонённую запись соседа после COMMIT и проверяет отказ следующей очистки."""
     before = reset()
     insert = f"""
         INSERT INTO etl.table_config(id,source,target,profile,load_mode,write_mode,delete_check_mode,
@@ -444,35 +444,38 @@ def neighbor(oid):
                key_cols,watermark_col,retention_col,interval '1 month',false
         FROM etl.table_config WHERE id='{FLOW}';
     """
-    with session() as writer, ThreadPoolExecutor() as pool, session() as holding:
+    with session() as writer, session() as holding:
         a, b = pid(holding), pid(writer)
         direct(holding)
         print("config holder xid", holding("SELECT pg_current_xact_id();", fetch=True))
-        pending = pool.submit(writer, insert)
-        deadline = monotonic() + 15
-        while monotonic() < deadline:
-            if pg(f"""
-                SELECT 1 FROM pg_locks h JOIN pg_locks w USING (database,relation,locktype)
-                WHERE h.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-                  AND h.locktype='relation' AND h.relation='etl.table_config'::regclass
-                  AND h.pid={a} AND h.granted AND h.mode='ShareLock'
-                  AND w.pid={b} AND NOT w.granted AND w.mode='RowExclusiveLock'
-                  AND h.pid=ANY(pg_blocking_pids(w.pid));
-            """) == "1":
-                break
-            sleep(0.1)
-        else:
-            raise AssertionError((a, b))
+        assert pg(f"""
+            SELECT 1 FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                AND locktype='advisory' AND classid=4543565 AND objid={oid} AND objsubid=2
+                AND pid={a} AND granted AND mode='ShareLock';
+        """) == "1"
+        # lock_timeout страхует тест от старого блокирующего триггера. SQLSTATE
+        # таймаута тот же, поэтому проверяем и сообщение о занятой цели.
+        writer(f"""
+            SET LOCAL lock_timeout='2s';
+            DO $probe$ BEGIN
+                {insert}
+                RAISE EXCEPTION 'Изменение общей цели не отклонено';
+            EXCEPTION WHEN lock_not_available THEN
+                IF SQLERRM <> 'Приёмник {oid} занят' THEN RAISE; END IF;
+            END $probe$;
+            ROLLBACK;
+            BEGIN;
+        """)
         check(before)
         holding("COMMIT;")
-        pending.result(timeout=35)
+        writer(insert)
         expected = dict(before, rows=OLD[2:] + [KEEP])
         check(expected)
         config = read(writer)["config"]
         assert config["r74_peer"]["retention_interval"] == "1 mon"
         assert config[FLOW]["retention_interval"] == "30 days"
         writer("COMMIT;")
-    print("config SHARE", a, b, oid)
+    print("config SHARE, 55P03, retry committed", a, b, oid)
     check(dict(expected, config=config))
     with procedure() as (runner, run):
         print("neighbor rejected by", runner)

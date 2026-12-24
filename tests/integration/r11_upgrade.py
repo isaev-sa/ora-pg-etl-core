@@ -144,6 +144,8 @@ CATALOG = f"""
     SELECT CASE WHEN attrelid IN ({VERSION_OBJECTS}) THEN 'version_column'
                 WHEN attrelid IN ({MONITORING_OBJECTS}) THEN 'monitoring_column'
                 WHEN attrelid='etl.run_log'::regclass AND attname='steps' THEN 'steps_column'
+                WHEN attrelid='etl.oracle_bindings'::regclass AND attname IN ('view_source','view_schema','view_name')
+                     THEN 'view_binding_column'
                 WHEN attrelid='etl.table_config'::regclass AND attname LIKE 'delete_check_%'
                      AND attname<>'delete_check_mode' THEN 'check_column' ELSE 'column' END,
            attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity,
@@ -159,7 +161,7 @@ CATALOG = f"""
     FROM pg_constraint WHERE connamespace='etl'::regnamespace;
     SELECT CASE WHEN proname IN ('sample_loads', 'load_step_codes', 'load_step')
                      OR (prokind='p' AND proargtypes[0]='jsonb'::regtype) THEN 'monitoring_routine'
-                WHEN proname IN ('lock_local_view', 'safe_view_expression', 'validate_local_view')
+                WHEN proname IN ('lock_local_view', 'validate_local_view')
                      THEN 'view_routine'
                 WHEN proname IN ('validate_delete_check', 'stage_delete_candidates', 'oracle_key_batches',
                                  'check_oracle_key_plan',
@@ -173,7 +175,7 @@ CATALOG = f"""
     SELECT 'sequence', * FROM pg_sequence WHERE seqrelid='etl.run_log_run_id_seq'::regclass;
     SELECT 'number', last_value, is_called FROM etl.run_log_run_id_seq;
     SELECT 'policy', xmin, * FROM etl.oracle_policy;
-    SELECT 'binding', xmin, * FROM etl.oracle_bindings;
+    SELECT 'binding', xmin, id, target, server_name, remote_schema, remote_table FROM etl.oracle_bindings;
     SELECT 'config', xmin, to_jsonb(c) - ARRAY['delete_check_col','delete_check_interval','delete_check_period_mode']
     FROM etl.table_config c;
     SELECT 'state', xmin, * FROM etl.table_state;
@@ -264,12 +266,12 @@ def _upgrade(before, setup):
                 OR delete_check_interval IS NOT NULL OR delete_check_period_mode <> 'rolling';
             SELECT count(steps), (SELECT count(*) FROM etl.load_step_history),
                    (SELECT count(*) FROM etl.load_activity) FROM etl.run_log;
-        """, database=db) == ("0.6.0|4|split|etl_owner|etl_runner\n1|0.6.0|64\n2|0.6.0|64\n"
-                              "3|0.6.0|64\n4|0.6.0|64\n0\n0|0|0")
+        """, database=db) == ("0.7.0|5|split|etl_owner|etl_runner\n1|0.7.0|64\n2|0.7.0|64\n"
+                              "3|0.7.0|64\n4|0.7.0|64\n5|0.7.0|64\n0\n0|0|0")
         for name, count in (("version_relation", 4), ("version_column", 14), ("version_constraint", 8),
-                            ("version", 1), ("migration", 4), ("check_column", 3), ("check_routine", 6),
+                            ("version", 1), ("migration", 5), ("view_binding_column", 3), ("check_column", 3), ("check_routine", 6),
                             ("monitoring_relation", 5), ("monitoring_column", 27), ("steps_column", 1),
-                            ("monitoring_constraint", 1), ("monitoring_routine", 16), ("view_routine", 3),
+                            ("monitoring_constraint", 1), ("monitoring_routine", 16), ("view_routine", 2),
                             ("check_config", len(before[f"{db}.config"]))):
             key = f"{db}.{name}"
             assert key not in before and len(upgraded[key]) == count, key

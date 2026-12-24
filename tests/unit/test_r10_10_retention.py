@@ -1,5 +1,7 @@
 """Р11.08. Общая очистка во временном пакете без Airflow и PostgreSQL."""
 
+from route_fixture import demo_route
+
 from dataclasses import replace
 import importlib
 import json
@@ -58,6 +60,7 @@ class RetentionTest(unittest.TestCase):
                 del sys.modules[name]
         self.factory = importlib.import_module("ora_pg_etl.core.retention")
         self.runtime = self.factory.runtime
+        self.enterContext(patch.object(self.runtime, "verify_registered_route"))
         self.metadata = self.enterContext(patch.object(self.runtime, "_metadata"))
         self.active = self.enterContext(patch.object(self.runtime, "active", return_value=True))
         self.marker = self.enterContext(patch.object(self.factory, "marker", return_value=None))
@@ -66,10 +69,13 @@ class RetentionTest(unittest.TestCase):
         self.hook.assert_not_called()
 
     def rows(self, project, change):
-        path = self.root / project / "etl/config/integrations.base.yaml"
-        data = yaml.safe_load(path.read_bytes())
+        folder = self.root / project / "etl/config/flows"
+        files = sorted(folder.glob("*.yaml"), key=lambda p: ("export" in p.name, p.name))
+        data = [dict(yaml.safe_load(path.read_bytes()), id=path.stem) for path in files]
         change(data)
-        path.write_text(yaml.safe_dump(data))
+        for row in data:
+            key = row.pop("id")
+            (folder / f"{key}.yaml").write_text(yaml.safe_dump(row))
 
     def shared(self, **options):
         # Разные логины CRM и Billing в одной БД. Имя общей цели с кавычками.
@@ -88,7 +94,7 @@ class RetentionTest(unittest.TestCase):
         self.variable.return_value = env
         snapshot = self.runtime.parse_projects(self.root)
         self.records.return_value = {
-            f.table.id: replace(self.runtime.candidate(f, snapshot.policy), phase="ready")
+            f.table.id: replace(self.runtime.candidate(f, snapshot.policy, demo_route(f)), phase="ready")
             for f in snapshot.flows
         }
         self.variable.reset_mock()
@@ -107,11 +113,10 @@ class RetentionTest(unittest.TestCase):
         return [t.python_callable for t in dag.tasks[1:]]
 
     def runner(self, env="DEV", db="dwh", route="crm", locked=True):
-        login = "airflow_fdw" if (env, route) == ("STAGE", "analytics") else "r10_" + route
+        login = "airflow_fdw"
         facts = (CLUSTERS[env], db, login, login)
         self.cursor.fetchone.side_effect = [facts, (True, None), (locked,)]
-        if (env, route) == ("STAGE", "analytics"):
-            self.cursor.fetchall.return_value = [("single", login, login, True)]
+        self.cursor.fetchall.return_value = [(login, True)]
 
     def test_routes_and_order_across_databases(self):
         def configure(rows):
@@ -140,24 +145,19 @@ class RetentionTest(unittest.TestCase):
                     self.cursor.fetchall.return_value = [("split", "airflow_fdw", "runner", True)]
                     with self.assertRaises(self.factory.PolicyError):
                         action(run_id="run")
-                    self.cursor.execute.assert_called_with(self.runtime._SINGLE_SQL)
+                    self.cursor.execute.assert_called_with(self.runtime.access.VERSION_SQL)
                     self.hook.reset_mock()
                 self.runner(env, db, route)
                 action(run_id="run")
-                self.hook.assert_called_once_with(postgres_conn_id=f"pg_{route}_{env.lower()}")
-                mode = "single" if (env, route) == ("STAGE", "analytics") else "split"
-                self.cursor.execute.assert_any_call(self.runtime._EXECUTOR_SQL, (mode,))
-                self.assertEqual(call(self.runtime._SINGLE_SQL) in self.cursor.execute.call_args_list,
-                                 mode == "single")
+                self.hook.assert_called_once_with(postgres_conn_id=f"pg_{db}_{env.lower()}")
+                self.cursor.execute.assert_any_call(self.runtime.access.OWNER_SQL)
+                self.cursor.execute.assert_any_call(self.runtime.access.VERSION_SQL)
                 self.conn.set_session.assert_called_once_with(isolation_level="READ COMMITTED", autocommit=True)
                 self.cursor.execute.assert_called_with("CALL etl.retention(%s)", (flow,))
 
     def test_no_rules(self):
         self.rows("crm", lambda rows: rows[0].update(retention_col=None, retention_interval=None))
-        for path in (self.root / "crm/etl/config/envs").glob("*.yaml"):
-            data = yaml.safe_load(path.read_bytes())
-            data["integrations"][0].pop("retention_interval")
-            path.write_text(yaml.safe_dump(data))
+        self.rows("crm", lambda rows: [env.pop("retention_interval") for env in rows[0]["envs"].values()])
         self.assertFalse(self.errors())
         empty, = self.build("no_targets")
         with self.assertLogs(self.factory.__name__, level="INFO") as log:
@@ -173,7 +173,7 @@ class RetentionTest(unittest.TestCase):
         self.rows("billing", lambda rows: rows[0].update(RULE))
         self.assertEqual(set(self.errors()), {"crm"})
         clean, error = self.build(BILLING, "error_crm")
-        with self.assertRaisesRegex(self.runtime.ConfigError, "crm.*integrations.base.yaml.*retention"):
+        with self.assertRaisesRegex(self.runtime.ConfigError, "crm.*flows/.*retention"):
             error(run_id="run")
         self.hook.assert_not_called()
         self.runner(route="billing")
@@ -297,10 +297,10 @@ class RetentionTest(unittest.TestCase):
     def test_session_rejected_before_call(self):
         self.assertFalse(self.errors())
         clean, = self.build(CLIENTS)
-        for facts in (None, (CLUSTERS["STAGE"], "dwh", "r10_crm", "r10_crm"),
-                      (CLUSTERS["DEV"], "analytics", "r10_crm", "r10_crm"),
+        for facts in (None, (CLUSTERS["STAGE"], "dwh", "airflow_fdw", "airflow_fdw"),
+                      (CLUSTERS["DEV"], "analytics", "airflow_fdw", "airflow_fdw"),
                       (CLUSTERS["DEV"], "dwh", "r10_billing", "r10_billing"),
-                      (CLUSTERS["DEV"], "dwh", "r10_crm", "other")):
+                      (CLUSTERS["DEV"], "dwh", "airflow_fdw", "other")):
             self.hook.reset_mock()
             self.cursor.fetchone.return_value = facts
             with self.assertRaises(self.factory.PolicyError):
@@ -317,7 +317,7 @@ class RetentionTest(unittest.TestCase):
         for error in (None, failure):
             self.hook.reset_mock()
             self.runner()
-            self.cursor.execute.side_effect = [None, None, None, error]
+            self.cursor.execute.side_effect = [None, None, None, None, error]
             if error:
                 with self.assertRaisesRegex(RuntimeError, "23503") as raised:
                     clean(run_id="run")
@@ -325,13 +325,15 @@ class RetentionTest(unittest.TestCase):
             else:
                 self.assertIsNone(clean(run_id="run"))
             self.assertEqual(self.hook.mock_calls, [
-                call(postgres_conn_id="pg_crm_dev"), call().get_conn(),
+                call(postgres_conn_id="pg_dwh_dev"), call().get_conn(),
                 call().get_conn().set_session(isolation_level="READ COMMITTED", autocommit=True),
                 call().get_conn().cursor(),
                 call().get_conn().cursor().execute(self.runtime.access.SESSION_SQL),
                 call().get_conn().cursor().fetchone(),
-                call().get_conn().cursor().execute(self.runtime._EXECUTOR_SQL, ("split",)),
+                call().get_conn().cursor().execute(self.runtime.access.OWNER_SQL),
                 call().get_conn().cursor().fetchone(),
+                call().get_conn().cursor().execute(self.runtime.access.VERSION_SQL),
+                call().get_conn().cursor().fetchall(),
                 call().get_conn().cursor().execute(
                     "SELECT pg_catalog.pg_try_advisory_lock_shared(pg_catalog.hashtextextended(%s, 0))",
                     ("crm__clients",)),
