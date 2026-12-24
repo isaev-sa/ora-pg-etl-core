@@ -21,7 +21,7 @@ BEGIN
     END IF;
     RAISE NOTICE 'Установка ETL в БД %, владелец %', current_database(), current_user;
 
--- 01_schema.sql SHA-256 d09c7692316a3ea0c1b3fb2d3250fa9478aaa11af36889ce7077615f566cdf5d
+-- 01_schema.sql SHA-256 efe16a23a67000a4bf0e0c064a8354356778104194081c1d76055ca3b736d0e7
     RAISE NOTICE '01_schema.sql';
 
 -- Блокировка охватывает и первую установку, когда таблиц для LOCK ещё нет.
@@ -384,7 +384,7 @@ $steps$;
 CREATE PROCEDURE pg_temp.etl_migrate() LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.8.0';
+    v_target_release constant text := '0.9.0';
     v_target_revision constant integer := 10;
     v_release text;
     v_revision integer := 0;
@@ -612,7 +612,7 @@ CALL pg_temp.etl_migrate();
 
 DROP PROCEDURE pg_temp.etl_migrate();
 
--- 02_load_oracle2pg.sql SHA-256 1c9535ce89bd00c684a42af24072ab87dd116ac32d2b2ba0f694a3f21ac6aed7
+-- 02_load_oracle2pg.sql SHA-256 88f3eb071054321557de46f3814b23f2940d66b5ec747d9bb4c33271304e20f8
     RAISE NOTICE '02_load_oracle2pg.sql';
 
 -- Не приводим к name до проверки длины: усечение расширило бы список доверия.
@@ -768,7 +768,7 @@ $$;
 
 -- Храним точные объекты и отпечаток адреса сервера. Содержимое dbserver
 -- не попадает в метаданные Airflow или диагностические сообщения.
-CREATE OR REPLACE FUNCTION etl.flow_route(p_source oid, p_target oid, p_direction text)
+CREATE OR REPLACE FUNCTION etl.catalog_flow_route(p_source oid, p_target oid, p_direction text, p_confirmed boolean)
 RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     WITH dependencies(oid) AS (
         SELECT CASE p_direction WHEN 'oracle2pg' THEN p_source WHEN 'pg2oracle' THEN p_target END
@@ -794,20 +794,79 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     JOIN pg_class c ON c.oid = f.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_foreign_server s ON s.oid = f.ftserver
     JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw AND w.fdwname = 'oracle_fdw'
-    JOIN etl.oracle_server_identity identity ON identity.server_name = s.srvname::text
+    LEFT JOIN etl.oracle_server_identity identity ON p_confirmed AND identity.server_name = s.srvname::text
       AND identity.endpoint_sha256 = encode(sha256(convert_to(
             (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
             'UTF8')), 'hex')
     JOIN pg_class src ON src.oid = p_source JOIN pg_namespace ns ON ns.oid = src.relnamespace
     LEFT JOIN pg_class dst ON dst.oid = p_target LEFT JOIN pg_namespace nt ON nt.oid = dst.relnamespace
+    WHERE NOT p_confirmed OR identity.server_name IS NOT NULL
     HAVING count(*) = 1;
 $$;
+
+CREATE OR REPLACE FUNCTION etl.flow_route(p_source oid, p_target oid, p_direction text)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT etl.catalog_flow_route(p_source, p_target, p_direction, true);
+$$;
+
+-- В локальном режиме OID внешней стороны может измениться после DROP/CREATE.
+-- Обычная таблица PostgreSQL остаётся привязана к зарегистрированному OID.
+CREATE OR REPLACE FUNCTION etl.resolve_flow_relations(p_config etl.table_config)
+RETURNS etl.table_config LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_route jsonb := p_config.registered_route;
+    v_name jsonb;
+    v_oid oid;
+BEGIN
+    IF v_route->>'mode' = 'current_fdw' THEN
+        v_name := CASE p_config.direction WHEN 'oracle2pg' THEN v_route->'source' ELSE v_route->'target' END;
+        SELECT c.oid INTO v_oid FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid
+        WHERE n.nspname = (v_name->>0)::name AND c.relname = (v_name->>1)::name;
+        IF p_config.direction = 'oracle2pg' THEN
+            p_config.source := v_oid;
+        ELSE
+            p_config.target := v_oid;
+        END IF;
+    END IF;
+    RETURN p_config;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION etl.guard_config() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $body$
+DECLARE
+    v_id text;
+    v_target oid;
+BEGIN
+    -- Даже INSERT отключённого соседа меняет допустимость общей цели.
+    FOR v_id IN SELECT DISTINCT k FROM unnest(ARRAY[OLD.id, NEW.id]) k
+                WHERE k IS NOT NULL ORDER BY k LOOP
+        -- BEFORE UPDATE/DELETE уже держит строку. Ожидание регистрации,
+        -- которая затем выполнит UPSERT этой строки, образует цикл.
+        IF NOT pg_try_advisory_xact_lock(hashtextextended(v_id, 0)) THEN
+            RAISE EXCEPTION 'Поток % занят', v_id USING ERRCODE = '55P03';
+        END IF;
+    END LOOP;
+    FOR v_target IN SELECT DISTINCT k
+                    FROM unnest(ARRAY[(etl.resolve_flow_relations(OLD)).target::oid,
+                                      (etl.resolve_flow_relations(NEW)).target::oid]) k
+                    WHERE k IS NOT NULL ORDER BY k LOOP
+        IF NOT pg_try_advisory_xact_lock(4543565, v_target::int) THEN
+            RAISE EXCEPTION 'Приёмник % занят', v_target USING ERRCODE = '55P03';
+        END IF;
+    END LOOP;
+    RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END;
+$body$;
 
 -- Ручная регистрация SQL и применение YAML фиксируют маршрут в той же
 -- транзакции. Изменение только расписания или профиля его не подтверждает.
 CREATE OR REPLACE FUNCTION etl.bind_flow_route() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
+    IF NEW.registered_route->>'mode' = 'current_fdw' THEN
+        RETURN NEW;
+    END IF;
     IF TG_OP = 'INSERT' OR (OLD.direction, OLD.source, OLD.target)
                            IS DISTINCT FROM (NEW.direction, NEW.source, NEW.target) THEN
         NEW.registered_route := etl.flow_route(NEW.source, NEW.target, NEW.direction);
@@ -907,8 +966,8 @@ BEGIN
     -- Для выделенного приёмника учитываем и вторую foreign table, если
     -- она настроена на ту же физическую цель через другой сервер.
     IF p_config.direction = 'pg2oracle' AND EXISTS (
-        SELECT FROM etl.table_config c
-        WHERE c.id <> p_config.id AND c.id <> ALL(p_replaced) AND c.direction = 'pg2oracle'
+        SELECT FROM etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c
+        WHERE stored.id <> p_config.id AND c.id <> ALL(p_replaced) AND c.direction = 'pg2oracle'
           AND (c.oracle_bulk_delete OR p_config.oracle_bulk_delete)
           AND (c.target = p_config.target OR EXISTS (
               SELECT FROM etl.oracle_routes r JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
@@ -922,11 +981,24 @@ BEGIN
         RAISE EXCEPTION 'Поток %: массовое удаление требует отдельный приёмник Oracle', p_config.id
             USING CONSTRAINT = 'etl_bulk_shared';
     END IF;
+    -- Два OID одной цели получают разные блокировки. Учитываем текущие
+    -- foreign tables соседей даже после их пересоздания на другом сервере.
+    IF p_config.direction = 'pg2oracle' AND EXISTS (
+        SELECT FROM etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c
+        JOIN etl.oracle_routes peer ON peer.oid = c.target
+        JOIN etl.oracle_routes dst USING (server_name, remote_schema, remote_table)
+        WHERE stored.direction = 'pg2oracle' AND stored.id <> p_config.id AND stored.id <> ALL(p_replaced)
+          AND dst.oid = p_config.target AND peer.oid <> dst.oid
+          AND (stored.registered_route->>'mode' = 'current_fdw' OR p_config.registered_route->>'mode' = 'current_fdw')
+    ) THEN
+        RAISE EXCEPTION 'Поток %: используйте общую foreign table для одного назначения Oracle', p_config.id
+            USING CONSTRAINT = 'etl_target_alias';
+    END IF;
     -- Иначе чужие ключи выглядели бы как удаления в текущем потоке.
     -- Для Oracle учитываем и подтверждённые привязки других foreign table.
     IF EXISTS (
-        SELECT FROM etl.table_config c
-         WHERE c.id <> p_config.id AND c.id <> ALL(p_replaced)
+        SELECT FROM etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c
+         WHERE stored.id <> p_config.id AND c.id <> ALL(p_replaced)
            AND (c.delete_check_mode IN ('by_key_full', 'by_key_period')
                 OR p_config.delete_check_mode IN ('by_key_full', 'by_key_period'))
            AND (c.target = p_config.target OR (p_config.direction = 'pg2oracle' AND EXISTS (
@@ -940,7 +1012,7 @@ BEGIN
     -- Номера поколений локальны для потока. Даже отключённый поток
     -- резервирует свой приёмник, иначе max(load_id) смешает разные истории.
     IF EXISTS (
-        SELECT FROM etl.table_config c
+        SELECT FROM etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c
          WHERE c.target = p_config.target AND c.id <> p_config.id AND c.id <> ALL(p_replaced)
            AND (c.profile = 'History-generation' OR p_config.profile = 'History-generation')
     ) THEN
@@ -957,6 +1029,19 @@ DECLARE
     v_source_matches boolean;
 BEGIN
     PERFORM etl.validate_relations(p_config, ARRAY[]::text[]);
+    IF p_config.registered_route->>'mode' = 'current_fdw' THEN
+        -- Ядро проверило текущий FDW и права. Имена локальных объектов
+        -- должны по-прежнему совпадать с конфигурацией разработчика.
+        IF p_config.direction IS DISTINCT FROM p_config.registered_route->>'direction'
+           OR p_config.source IS DISTINCT FROM to_regclass(format('%I.%I',
+               p_config.registered_route#>>'{source,0}', p_config.registered_route#>>'{source,1}'))
+           OR p_config.target IS DISTINCT FROM to_regclass(format('%I.%I',
+               p_config.registered_route#>>'{target,0}', p_config.registered_route#>>'{target,1}')) THEN
+            RAISE EXCEPTION 'Поток %: изменены локальные объекты регистрации', p_config.id
+                USING CONSTRAINT = 'etl_object_changed';
+        END IF;
+        RETURN;
+    END IF;
     -- Предварительная сверка YAML возможна до регистрации. В самой загрузке
     -- сверяем маршрут до и после блокировок и после чтения источника.
     IF p_config.direction = 'pg2oracle' THEN
@@ -1194,7 +1279,8 @@ $$;
 CREATE OR REPLACE FUNCTION etl.validate_oracle_period_keys(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_route jsonb := etl.flow_route(p_config.source, p_config.target, p_config.direction);
+    v_route jsonb := etl.catalog_flow_route(p_config.source, p_config.target, p_config.direction,
+        p_config.registered_route->>'mode' IS DISTINCT FROM 'current_fdw');
     v_foreign oid := (v_route->>'oid')::oid;
     v_catalog text := 'oracle_key_catalog_' || (v_route->>'server_oid');
     v_columns jsonb;
@@ -1674,7 +1760,7 @@ BEGIN
         SELECT d.*, f.flow, f.target_oid, d.parts[2]::bigint AS started, d.parts[3]::bigint AS step,
                d.parts[4]::int AS num, (etl.load_step_codes())[d.parts[5]::int] AS operation
         FROM decoded d CROSS JOIN LATERAL (
-            SELECT min(c.id) AS flow, min(c.target::oid) AS target_oid
+            SELECT min(c.id) AS flow, min((etl.resolve_flow_relations(c)).target::oid) AS target_oid
             FROM etl.table_config c
             WHERE left(md5(c.id || ':' || d.backend::text || ':' || d.vx), 16) = d.parts[1]
             HAVING count(*) = 1
@@ -2749,7 +2835,7 @@ BEGIN
 
     -- Включает прямой CALL до создания первой строки состояния.
     PERFORM pg_advisory_xact_lock_shared(hashtextextended(p_id, 0));
-    SELECT * INTO v_config FROM etl.table_config WHERE id = p_id;
+    SELECT r.* INTO v_config FROM etl.table_config c CROSS JOIN LATERAL etl.resolve_flow_relations(c) r WHERE c.id = p_id;
     IF NOT FOUND OR NOT v_config.enabled THEN
         RAISE EXCEPTION 'Поток % не найден или отключён', p_id;
     END IF;
@@ -2787,7 +2873,7 @@ BEGIN
                 -- Исключаем смену режима и появление соседа после ожидания
                 -- общей цели, включая прямые записи в конфигурацию.
                 IF NOT EXISTS (SELECT FROM etl.table_config c
-                               WHERE c.id = p_id AND to_jsonb(c) = to_jsonb(v_config)) THEN
+                               WHERE c.id = p_id AND to_jsonb(etl.resolve_flow_relations(c)) = to_jsonb(v_config)) THEN
                     RAISE EXCEPTION 'Поток %: конфигурация сверки изменилась', p_id;
                 END IF;
                 PERFORM etl.validate_relations(v_config);
@@ -2876,7 +2962,7 @@ BEGIN
 END;
 $$;
 
--- 03_load_pg2oracle.sql SHA-256 fabbe2329565387dc47bf67d585ad54e675f33b7a864435eddd23dbdbb31e088
+-- 03_load_pg2oracle.sql SHA-256 0727a90c334523e798762b1887c47e728a13b8ecd530bb9da3589c5ba1e1a686
     RAISE NOTICE '03_load_pg2oracle.sql';
 
 -- Используем тот же набор истинных значений, что и oracle_fdw 2.7.0.
@@ -3272,13 +3358,15 @@ $$;
 CREATE OR REPLACE FUNCTION etl.oracle_write_peer_signature(p_target oid)
 RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT jsonb_build_array(
-        s.oid, s.srvname, i.endpoint_sha256, i.system_name, i.pdb_name, r.remote_schema, r.remote_table, m.umid,
+        s.oid, s.srvname, encode(sha256(convert_to(
+            (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
+            'UTF8')), 'hex'), i.system_name, i.pdb_name, r.remote_schema, r.remote_table, m.umid,
         (SELECT option_value FROM pg_options_to_table(m.umoptions) WHERE option_name = 'user')
     )
     FROM etl.oracle_routes r
     JOIN pg_foreign_table f ON f.ftrelid = r.oid
     JOIN pg_foreign_server s ON s.oid = f.ftserver
-    JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
+    LEFT JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
       AND i.endpoint_sha256 = encode(sha256(convert_to(
           (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
           'UTF8')), 'hex')
@@ -3291,9 +3379,11 @@ CREATE OR REPLACE FUNCTION etl.oracle_write_peers(
     p_target oid, p_replaced text[] DEFAULT ARRAY[]::text[]
 ) RETURNS TABLE (target oid) LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT DISTINCT r.oid
-    FROM etl.oracle_routes r JOIN etl.table_config c ON c.target = r.oid
+    FROM etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c
+    JOIN etl.oracle_routes r ON c.target = r.oid
     WHERE r.oid <> p_target AND c.direction = 'pg2oracle' AND c.id <> ALL(p_replaced)
-      AND c.registered_route = etl.flow_route(c.source, c.target, c.direction);
+      AND (c.registered_route->>'mode' = 'current_fdw'
+           OR c.registered_route = etl.flow_route(c.source, c.target, c.direction));
 $$;
 
 -- Подтверждение выделенной цели получает доказательства независимости
@@ -3340,7 +3430,8 @@ BEGIN
         IF EXISTS (
             SELECT FROM unnest(v_targets) b
             WHERE EXISTS (
-                SELECT FROM etl.table_config c WHERE c.target = b.target AND c.oracle_bulk_delete AND c.enabled
+                SELECT FROM etl.table_config c WHERE c.oracle_bulk_delete AND c.enabled
+                  AND (etl.resolve_flow_relations(c)).target = b.target
             ) AND NOT EXISTS (
                 SELECT FROM etl.oracle_bulk_peers p
                 WHERE p.bulk_target = b.target AND p.peer_target = p_target
@@ -3578,7 +3669,7 @@ BEGIN
 END;
 $$;
 
--- 04_retention.sql SHA-256 e1e5924dc34619c02be9de80a4fffc7f80de680d1407bcfc9bf3c48ddc88c3e8
+-- 04_retention.sql SHA-256 746b0281231e21ac6f1ca65d3e0cfbd1ec3cc199c05ff9188d9a417cd83eb017
     RAISE NOTICE '04_retention.sql';
 
 -- Те же ограничения на оси действуют для отключённых соседей по OID.
@@ -3779,6 +3870,10 @@ BEGIN
     v_name := etl.retention_target(v_target);
     IF v_name IS NULL OR to_regclass(v_name) IS DISTINCT FROM v_target THEN
         RAISE EXCEPTION 'приёмник изменился при блокировке';
+    END IF;
+    IF v_config.registered_route->>'mode' = 'current_fdw' AND v_target IS DISTINCT FROM
+        to_regclass(format('%I.%I', v_config.registered_route#>>'{target,0}', v_config.registered_route#>>'{target,1}')) THEN
+        RAISE EXCEPTION 'Изменилось локальное имя приёмника' USING CONSTRAINT = 'etl_object_changed';
     END IF;
     v_column := etl.retention_column(v_config);
     v_rule := jsonb_build_array(p_id, v_config.direction, v_config.profile, v_config.load_mode,

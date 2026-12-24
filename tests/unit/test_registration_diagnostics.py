@@ -140,7 +140,7 @@ class Causes(unittest.TestCase):
         cursor = MagicMock()
         cursor.fetchall.return_value = [(KEY,)]
         cursor.fetchone.return_value = None
-        grant = SimpleNamespace(direction="oracle2pg", flow_id=KEY)
+        grant = SimpleNamespace(rule=SimpleNamespace(current_fdw=False), direction="oracle2pg", flow_id=KEY)
         project = config_db.Project(row, ["id"])
         group = Issue("retention", "retention_shared")
         with (patch.object(apply_config, "check_objects", return_value=({KEY: project}, {KEY: group})),
@@ -184,7 +184,7 @@ class Causes(unittest.TestCase):
             with self.subTest(direction=direction):
                 cur = MagicMock()
                 cur.execute.side_effect = DriverFailure("P0001", "etl_oracle_binding")
-                grant = SimpleNamespace(direction=direction)
+                grant = SimpleNamespace(rule=SimpleNamespace(current_fdw=False), direction=direction)
                 with (patch.object(apply_config, "expected_binding", return_value=(123, MARKER, MARKER, MARKER)),
                       self.assertRaises(config_db.DatabaseError) as caught):
                     apply_config._confirm(cur, {KEY: project}, {KEY: grant})

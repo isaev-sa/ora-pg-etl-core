@@ -197,6 +197,10 @@ BEGIN
     IF v_name IS NULL OR to_regclass(v_name) IS DISTINCT FROM v_target THEN
         RAISE EXCEPTION 'приёмник изменился при блокировке';
     END IF;
+    IF v_config.registered_route->>'mode' = 'current_fdw' AND v_target IS DISTINCT FROM
+        to_regclass(format('%I.%I', v_config.registered_route#>>'{target,0}', v_config.registered_route#>>'{target,1}')) THEN
+        RAISE EXCEPTION 'Изменилось локальное имя приёмника' USING CONSTRAINT = 'etl_object_changed';
+    END IF;
     v_column := etl.retention_column(v_config);
     v_rule := jsonb_build_array(p_id, v_config.direction, v_config.profile, v_config.load_mode,
         v_config.write_mode, v_config.delete_check_mode, v_target::oid, v_column.attname,

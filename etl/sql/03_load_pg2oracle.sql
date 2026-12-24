@@ -391,13 +391,15 @@ $$;
 CREATE OR REPLACE FUNCTION etl.oracle_write_peer_signature(p_target oid)
 RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT jsonb_build_array(
-        s.oid, s.srvname, i.endpoint_sha256, i.system_name, i.pdb_name, r.remote_schema, r.remote_table, m.umid,
+        s.oid, s.srvname, encode(sha256(convert_to(
+            (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
+            'UTF8')), 'hex'), i.system_name, i.pdb_name, r.remote_schema, r.remote_table, m.umid,
         (SELECT option_value FROM pg_options_to_table(m.umoptions) WHERE option_name = 'user')
     )
     FROM etl.oracle_routes r
     JOIN pg_foreign_table f ON f.ftrelid = r.oid
     JOIN pg_foreign_server s ON s.oid = f.ftserver
-    JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
+    LEFT JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
       AND i.endpoint_sha256 = encode(sha256(convert_to(
           (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
           'UTF8')), 'hex')
@@ -410,9 +412,11 @@ CREATE OR REPLACE FUNCTION etl.oracle_write_peers(
     p_target oid, p_replaced text[] DEFAULT ARRAY[]::text[]
 ) RETURNS TABLE (target oid) LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT DISTINCT r.oid
-    FROM etl.oracle_routes r JOIN etl.table_config c ON c.target = r.oid
+    FROM etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c
+    JOIN etl.oracle_routes r ON c.target = r.oid
     WHERE r.oid <> p_target AND c.direction = 'pg2oracle' AND c.id <> ALL(p_replaced)
-      AND c.registered_route = etl.flow_route(c.source, c.target, c.direction);
+      AND (c.registered_route->>'mode' = 'current_fdw'
+           OR c.registered_route = etl.flow_route(c.source, c.target, c.direction));
 $$;
 
 -- Подтверждение выделенной цели получает доказательства независимости
@@ -459,7 +463,8 @@ BEGIN
         IF EXISTS (
             SELECT FROM unnest(v_targets) b
             WHERE EXISTS (
-                SELECT FROM etl.table_config c WHERE c.target = b.target AND c.oracle_bulk_delete AND c.enabled
+                SELECT FROM etl.table_config c WHERE c.oracle_bulk_delete AND c.enabled
+                  AND (etl.resolve_flow_relations(c)).target = b.target
             ) AND NOT EXISTS (
                 SELECT FROM etl.oracle_bulk_peers p
                 WHERE p.bulk_target = b.target AND p.peer_target = p_target

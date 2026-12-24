@@ -147,11 +147,11 @@ _RECORD = """SELECT to_jsonb(c) || jsonb_build_object(
 
 def registered(cur, ids=None) -> dict[str, dict]:
     """Возвращает строки БД по id, включая отключённые. Без фильтра читает все записи."""
-    query = _RECORD + "etl.table_config c"
+    query = _RECORD + "etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c"
     if ids is None:
         cur.execute(query)
     else:
-        cur.execute(query + " WHERE id = ANY(%s::text[])", (list(ids),))
+        cur.execute(query + " WHERE stored.id = ANY(%s::text[])", (list(ids),))
     return {row["id"]: row for row, _ in cur}
 
 
@@ -233,6 +233,10 @@ def _binding(cur, row, src, dst, grant):
     """Сверяет факты каталога с политикой для DDL, регистрации и последующего check."""
     from .access_policy import Binding, verify_catalog
 
+    if grant.rule.current_fdw:
+        _require((grant.source, grant.target) == (src.strings, dst.strings),
+                 "policy", "catalog_binding")
+        return grant.local_route()
     read = grant.direction == "oracle2pg"
     field = "source" if read else "target"
     cur.execute("SELECT etl.flow_route(%s::oid, %s::oid, %s)", (row["source"], row["target"], grant.direction))
@@ -280,7 +284,7 @@ def binding_issue(cur, grant, row) -> Issue | None:
         WHERE b.id = %s
     """, (row["source"], grant.flow_id))
     actual = cur.fetchone()
-    if grant.direction != "pg2oracle":
+    if grant.rule.current_fdw or grant.direction != "pg2oracle":
         return Issue("registration", "binding_unexpected") if actual else None
     if not actual or actual[:4] != expected_binding(grant, row["target"]):
         return Issue("registration", "binding_mismatch", "target")
@@ -537,6 +541,8 @@ def _project(cur, table, ids, grant):
         values["source"], src = _relation(cur, table.source, "source", table=table)
     with sql_stage("target", "target"):
         values["target"], dst = _relation(cur, table.target, "target")
+    if grant.rule.current_fdw:
+        values["registered_route"] = grant.local_route()
     with sql_stage("registration"):
         cur.execute(_RECORD + "jsonb_populate_record(NULL::etl.table_config, %s) c", (Json(values),))
         row, profile = cur.fetchone()
@@ -643,7 +649,7 @@ def check_objects(cur, tables: list[TableConfig], *, grants) -> tuple[dict[str, 
             projects[table.id] = project
             groups[project.row["target"]].append((project.row, profile))
         cur.execute("RELEASE SAVEPOINT etl_check")
-    cur.execute(_RECORD + "etl.table_config c WHERE c.id <> ALL(%s::text[]) "
+    cur.execute(_RECORD + "etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c WHERE c.id <> ALL(%s::text[]) "
                 "AND c.target::oid = ANY(%s::oid[])", (ids, list(groups)))
     for row, profile in cur:
         groups[row["target"]].append((row, profile))

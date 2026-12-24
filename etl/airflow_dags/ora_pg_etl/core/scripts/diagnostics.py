@@ -40,6 +40,7 @@ _RELATIONS = {
     "oracle_key": ("target", "target"),
     "delete_shared": ("delete_check", "target"),
     "history_shared": ("target", "target"),
+    "target_alias": ("target", "target"),
     "bulk_shared": ("oracle_bulk_delete", "target"),
     "bulk_mode": ("oracle_bulk_delete", "oracle_bulk_delete"),
 }
@@ -103,6 +104,7 @@ _ORACLE_BULK = {
 }
 
 _MESSAGES = {
+    "target_alias": "для одного приёмника Oracle используйте одну foreign table во всех потоках",
     "bulk_shared": "для массового удаления выделите отдельную таблицу Oracle одному потоку",
     "bulk_mode": "массовое удаление допустимо для pg2oracle State-replace",
     "bulk_route": "сверьте приёмник, PDB и mapping с допуском confirm_oracle_bulk_target",

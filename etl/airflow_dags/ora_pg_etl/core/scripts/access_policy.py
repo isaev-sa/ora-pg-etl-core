@@ -102,6 +102,8 @@ class Rule:
 
     read_schemas: tuple[ReadSchema, ...] = ()
 
+    current_fdw: bool = False
+
     @property
     def identity(self):
         """Ключ сравнения объектов PostgreSQL, в том числе между алиасами."""
@@ -116,6 +118,12 @@ class Grant:
     source: Name
     target: Name
     retention: bool
+
+
+    def local_route(self):
+        """Имена из YAML сохраняются при пересоздании foreign table."""
+        return {"mode": "current_fdw", "source": list(self.source), "target": list(self.target),
+                "direction": self.direction}
 
 
 SESSION_SQL = """
@@ -162,7 +170,7 @@ OWNER_SQL = """
     WHERE n.nspname = 'etl'
 """
 VERSION_SQL = """
-    SELECT owner_role, singleton AND schema_revision = 10 AND release_version = '0.8.0'
+    SELECT owner_role, singleton AND schema_revision = 10 AND release_version = '0.9.0'
     FROM etl.core_version
 """
 
@@ -212,6 +220,9 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
         _require(isinstance(row, dict), "состав полей")
         for obsolete in ("role_mode", "admin_conn_id", "admin_sha256", "runner_sha256"):
             _require(obsolete not in row, f"устаревшее поле {obsolete}")
+        current_fdw = "reads" not in row and "writes" not in row
+        if current_fdw:
+            row = dict(row, reads=[], writes=[])
         _fields(row, "project env postgres installation database conn_id login_sha256 sources targets reads writes")
         key = tuple(_token(row[k]) for k in ("project", "env", "postgres"))
         _require(key not in rules and row["env"] in ("DEV", "STAGE", "PROD"), "маршрут")
@@ -221,7 +232,7 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
         conn_id = _token(row["conn_id"])
         _unique(databases, db, (row["env"], conn_id, login), "разные среда, Connection или логин одной БД")
         _unique(sessions, conn_id, (db, login), "назначение Connection")
-        values = dict(row, sources=_schemas(row["sources"]), targets=_schemas(row["targets"]))
+        values = dict(row, current_fdw=current_fdw, sources=_schemas(row["sources"]), targets=_schemas(row["targets"]))
         destinations = set()
         read_schemas = set()
         for mode in ("reads", "writes"):
@@ -279,9 +290,9 @@ def authorize(policy, *, project, env, postgres, conn_id, flow_id,
              and len(flow_id) > len(project) + 2, "проект или поток")
     src, dst = relation(source), relation(target)
     _require(src[0] in rule.sources and dst[0] in rule.targets, "схема вне проекта")
-    _require(direction == "oracle2pg" and (rule.reads or rule.read_schemas) or
-             direction == "pg2oracle" and not retention and any(
-                 b.relation == dst for b in rule.writes), "направление или назначение")
+    _require(direction == "oracle2pg" and (rule.current_fdw or rule.reads or rule.read_schemas) or
+             direction == "pg2oracle" and not retention and (rule.current_fdw or any(
+                 b.relation == dst for b in rule.writes)), "направление или назначение")
     return Grant(rule, flow_id, direction, src, dst, retention)
 
 
