@@ -25,21 +25,20 @@ TARGET = (None, "crm", "clients", None, True)
 
 class AdminDDL(unittest.TestCase):
     def setUp(self):
-        self.runner, self.owner = MagicMock(), MagicMock()
+        self.owner = MagicMock()
         self.cur = self.owner.cursor.return_value.__enter__.return_value
         self.cur.fetchall.return_value = [(True,)]  # project_mode
         self.connect = self.enterContext(patch.object(
-            admin, "_connect", side_effect=[self.runner, self.owner]))
+            admin, "_connect", return_value=self.owner))
         self.enterContext(patch.object(runtime, "_environment", return_value="DEV"))
         self.enterContext(patch.object(config_db, "_verify", return_value=MARKER))
-        self.enterContext(patch.object(config_db, "assume_owner"))
         # Для рендеринга простых имён CRM psycopg2 требует живой курсор.
         self.enterContext(patch.object(extensions, "quote_ident", lambda name, cur: f'"{name}"'))
 
     def _run(self, status, message=None, *, flow_id=KEY):
         run = runtime.Run("run", "manual", dict(operation="generate_ddl", project="crm", flow_id=flow_id))
         trace = rejection = ""
-        with (patch.object(runtime, "_check_run", return_value=run),
+        with (patch.object(runtime, "queued", side_effect=lambda snap, *args: (snap, run)),
               redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors,
               self.assertNoLogs(level="DEBUG"), warnings.catch_warnings(record=True) as caught):
             warnings.simplefilter("always")
@@ -59,10 +58,7 @@ class AdminDDL(unittest.TestCase):
             return
         self.assertEqual(rejection, "" if status == "ok" else
                          "Проверьте статусы БД. Перед повтором сверьте конфигурацию")
-        self.runner.set_session.assert_called_once_with(readonly=True, autocommit=False)
-        self.runner.commit.assert_not_called()
-        self.runner.rollback.assert_called_once_with()
-        self.runner.close.assert_called_once_with()
+        self.connect.assert_called_once_with("pg_dwh_dev")
         self.owner.set_session.assert_called_once_with(
             isolation_level="READ COMMITTED", readonly=True, autocommit=False)
         self.owner.close.assert_called_once_with()
@@ -82,13 +78,14 @@ class AdminDDL(unittest.TestCase):
         self._run("failed", f"{KEY} — generate_ddl / source — нет USAGE на схему. "
                   "Проверьте права владельца ядра.")
 
-    def _catalog(self, remote):
-        self.cur.fetchone.side_effect = [SOURCE, (42,), (True,), TARGET, TARGET, (32,), (True,)]
-        binding = (*SOURCE[:3], "crm_read", "R10_CRM", remote)
-        self.cur.fetchall.side_effect = [[(True,)], [binding]]
+    def _catalog(self, remote, schema="R10_CRM"):
+        route = dict(oid=SOURCE[0], relation=list(SOURCE[1:3]), server="crm_read",
+                     schema=schema, table=remote, system="xe_dev", pdb="XEPDB1", endpoint="e"*64)
+        self.cur.fetchone.side_effect = [SOURCE, (42,), (True,), TARGET, (route,), TARGET, (32,), (True,)]
+        self.cur.fetchall.side_effect = [[(True,)]]
 
-    def test_substituted_oracle_table(self):
-        self._catalog(MARKER)
+    def test_substituted_oracle_schema(self):
+        self._catalog("CLIENTS", schema=MARKER)
         self._run("failed", f"{KEY} — generate_ddl / source — привязка Oracle не соответствует "
                   "разрешению проекта. Сверьте объект и маршрут FDW.")
 
@@ -122,7 +119,7 @@ class AdminDDL(unittest.TestCase):
 
     def test_session_lost_during_key_check(self):
         self._fail_key("08006")
-        self._run("failed", "группа — generate_ddl / session — проверьте подключение, "
+        self._run("failed", f"{KEY} — generate_ddl / session — проверьте подключение, "
                   "идентичность БД и логины сеанса (SQLSTATE 08006).")
 
     def test_allowed_ddl(self):

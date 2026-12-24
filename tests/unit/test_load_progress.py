@@ -139,13 +139,14 @@ class Observer(unittest.TestCase):
     def setUp(self):
         self.guard = Mock()
         self.guard.pending.return_value = False
-        self.rule = SimpleNamespace(identity=FACTS[:2], role_mode="split",
-                                    runner_sha256=sha256(FACTS[2].encode()).hexdigest())
+        self.rule = SimpleNamespace(identity=FACTS[:2],
+                                    login_sha256=sha256(FACTS[2].encode()).hexdigest())
         self.main, self.journal = Mock(), Mock()
         self.connect = Mock(side_effect=[self.main, self.journal])
         self.cursor = self.main.cursor.return_value
         for conn in (self.main, self.journal):
             conn.cursor.return_value.fetchone.side_effect = [FACTS, (True, TX)]
+            conn.cursor.return_value.fetchall.return_value = [(FACTS[2], True)]
         # В песочнице запрещён getpeername даже для локальной пары сокетов.
         # Отдельно проверяем, что код обращается только к копии дескриптора.
         self.os = self.enterContext(patch.object(progress, "os"))
@@ -164,7 +165,7 @@ class Observer(unittest.TestCase):
         self.reader = self.observer.cursor.return_value.__enter__.return_value
         self.reader.connection = self.observer
         self.reader.fetchone.side_effect = [FACTS, (True, TX), ("on",)]
-        self.reader.fetchall.side_effect = [[row()], [confirmation(row())]]
+        self.reader.fetchall.side_effect = [[(FACTS[2], True)], [row()], [confirmation(row())]]
         self.open = self.enterContext(patch("psycopg2.connect", return_value=self.observer))
         self.enterContext(patch.object(progress, "START_DELAY", 0))
         self.ready = Event()
@@ -194,7 +195,7 @@ class Observer(unittest.TestCase):
             self._load()
         self.open.assert_not_called()
         self.assertEqual(self.cursor.execute.call_args_list, [
-            call(runtime.access.SESSION_SQL), call(runtime._EXECUTOR_SQL, ("split",)),
+            call(runtime.access.SESSION_SQL), call(runtime.access.OWNER_SQL), call(runtime.access.VERSION_SQL),
             call("CALL etl.load(%s, %s, %s, %s)", (FLOW, None, None, None))])
         self.assertIn("CALL 0.250 с, COMMIT подтверждён, ожидание ответа 0.125 с", logs.output[0])
 
@@ -223,7 +224,7 @@ class Observer(unittest.TestCase):
         with patch.object(progress, "_report", side_effect=emit) as report:
             self._load()
         self.assertEqual(self.reader.execute.call_args_list, [
-            call(runtime.access.SESSION_SQL, None), call(runtime._EXECUTOR_SQL, ("split",)),
+            call(runtime.access.SESSION_SQL, None), call(runtime.access.OWNER_SQL, None), call(runtime.access.VERSION_SQL, None),
             call("SHOW transaction_read_only", None), call(progress._POLL, (PID, TX)),
             call(progress._CHECK_WAIT, (PID, TX))])
         self.assertEqual(self.open.call_count, 1)

@@ -23,10 +23,9 @@ from unittest import TestCase
 import psycopg2
 
 from fixtures import seed_rows
-from lab import execute, oracle, pg, verify_mounts
+from lab import compose, execute, oracle, pg, verify_mounts
 from ora_pg_etl.core import runtime
 from ora_pg_etl.core.etl_load import run_load
-from r12_lab import compose
 
 
 APPLICATION = "test_load_progress"
@@ -81,8 +80,7 @@ class ProgressLab:
         assert os.environ["LAB_IMAGE"] == "gvenzl/oracle-xe:21-slim-faststart"
         assert os.environ["LAB_SETUP"] == "/container-entrypoint-initdb.d"
         assert sys.version_info[:3] == (3, 12, 4)
-        self.mode = os.getenv("R12_MODE", "split")
-        assert self.mode in ("split", "single") and not compose("ps", "-q", "airflow")
+        assert not compose("ps", "-q", "airflow")
         self.port = int(os.environ["PG_PORT"])
         assert compose("port", "postgres", "5432") == f"127.0.0.1:{self.port}"
         assert not any(k.startswith("PG") and k != "PG_PORT" for k in os.environ)
@@ -92,19 +90,19 @@ class ProgressLab:
         self.cluster = pg("SELECT system_identifier FROM pg_catalog.pg_control_system();")
         self.accounts = {
             "admin": ("postgres", "POSTGRES_PASSWORD"),
-            "owner": ("r10_crm_admin", "ADMIN_PASS"),
-            "runner": ("r10_crm", "RUN_PASS"),
+            "owner": ("airflow_fdw", "SINGLE_PASS"),
+            "runner": ("airflow_fdw", "SINGLE_PASS"),
         }
-        if self.mode == "single":
-            self.accounts["owner"] = self.accounts["runner"] = ("airflow_fdw", "SINGLE_PASS")
         self.passwords = {key: execute("postgres", "printenv", key) for _, key in set(self.accounts.values())}
         self.grant = SimpleNamespace(rule=SimpleNamespace(
-            identity=(self.cluster, "dwh"), role_mode=self.mode,
-            runner_sha256=sha256(self.accounts["runner"][0].encode()).hexdigest(),
+            identity=(self.cluster, "dwh"),
+            login_sha256=sha256(self.accounts["runner"][0].encode()).hexdigest(),
         ))
         with self.cur() as owner:
-            actual = one(owner, "SELECT release_version, schema_revision, role_mode FROM etl.core_version")
-            assert actual == ("0.6.0", 4, self.mode)
+            actual = one(owner, "SELECT release_version, schema_revision, owner_role FROM etl.core_version")
+            migrations = (root / "etl/sql/migrations").glob("[0-9][0-9][0-9]_*.sql")
+            expected_revision = max(int(path.name[:3]) for path in migrations)
+            assert actual == ("0.8.0", expected_revision, "airflow_fdw"), actual
             assert one(owner, "SELECT etl.load_step_codes()") == CODES
             assert one(owner, "SELECT count(*) FROM oracle_crm.clients") == 2
         print("Oracle XE", version, "PostgreSQL 17.5", *actual)
@@ -122,8 +120,6 @@ class ProgressLab:
             with conn.cursor() as cur:
                 assert one(cur, """SELECT system_identifier::text, current_database(), session_user, current_user
                                    FROM pg_catalog.pg_control_system()""") == (self.cluster, "dwh", login, login)
-                if kind == "owner" and self.mode == "split":
-                    cur.execute("SET ROLE etl_owner")
                 if kind == "runner":
                     runtime.verify_runner(cur, self.grant)
             conn.commit()
@@ -161,22 +157,14 @@ class Guard:
 
 
 def _access(lab):
-    with lab.cur("runner") as runner:
-        assert not one(runner, "SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')")
+    with lab.cur("owner") as owner, lab.cur("admin") as admin:
+        assert not one(owner, "SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')")
         for name in ("active_loads", "load_activity", "run_log", "load_progress", "load_step_history"):
-            allowed = one(runner, "SELECT has_table_privilege(current_user, %s, 'SELECT')", ("etl." + name,))
-            assert allowed == (lab.mode == "single")
-        if lab.mode == "split":
-            assert one(runner, """SELECT array_agg(proname::text ORDER BY proname) FROM pg_proc
-                       WHERE pronamespace='etl'::regnamespace AND has_function_privilege(oid, 'EXECUTE')
-                       """) == ["load", "log_load_error", "retention", "retention_batch"]
-            for name in ("load_progress", "load_step_history", "sample_loads()", "load_step_codes()"):
-                try:
-                    runner.execute(f"SELECT * FROM etl.{name}")
-                except psycopg2.errors.InsufficientPrivilege:
-                    continue
-                raise AssertionError("Исполнитель получил доступ к мониторингу")
-    print("Права исполнителя проверены", lab.mode)
+            assert one(owner, "SELECT has_table_privilege(current_user, %s, 'SELECT')", ("etl." + name,))
+            assert not one(admin, "SELECT has_table_privilege('lab_restricted', %s, 'SELECT')", ("etl." + name,))
+        for name in ("sample_loads()", "load_step_codes()"):
+            assert not one(admin, "SELECT has_function_privilege('lab_restricted', %s, 'EXECUTE')", ("etl." + name,))
+    print("Права владельца и закрытый доступ к мониторингу проверены")
 
 
 @dataclass(frozen=True)
@@ -467,7 +455,7 @@ def _attempt(lab, case, client, pool, owner, admin, gate):
             visible, full = _progress(owner), _progress(admin)
             assert set(visible) == {pid} == set(full)
             live = visible[pid]
-            _check_progress(admin, live, case.flow, blocker, masked=lab.mode == "split")
+            _check_progress(admin, live, case.flow, blocker)
             _check_progress(admin, full[pid], case.flow, blocker)
             assert live.blocking_pids == [blocker]
             if airflow:
@@ -532,7 +520,7 @@ def _parallel(lab, owner, admin):
         assert len({row.load_started_at for row in visible.values()}) == 3
         for pid, (flow, _) in jobs.items():
             blocker = gate.connection.get_backend_pid()
-            _check_progress(admin, visible[pid], flow, blocker, masked=lab.mode == "split")
+            _check_progress(admin, visible[pid], flow, blocker)
             _check_progress(admin, full[pid], flow, blocker)
         assert one(admin, SEQUENCE) == before and one(owner, TAIL) == tail
 
@@ -543,7 +531,7 @@ def _parallel(lab, owner, admin):
         wait_for(lambda: _waiting(admin, first_pid, "relation"))
         current = _progress(owner)[first_pid]
         _check_progress(admin, current, first, table.connection.get_backend_pid(),
-                        masked=lab.mode == "split", relation=True)
+                        relation=True)
         assert current.load_started_at == visible[first_pid].load_started_at
         assert current.observed_at > visible[first_pid].observed_at
         assert one(admin, SEQUENCE) == before and one(owner, TAIL) == tail
@@ -592,7 +580,7 @@ def main():
             assert len(codes) == 214 and set(codes) == set(CODES)
             print(client, len(cases), "загрузок,", len(codes), "интервалов,", len(set(codes)), "кодов")
     assert len(runs) == 40
-    print("OK", lab.mode, "Oracle XE 21c")
+    print("OK", "Oracle XE 21c")
 
 
 if __name__ == "__main__":

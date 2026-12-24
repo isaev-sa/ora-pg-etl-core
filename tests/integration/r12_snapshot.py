@@ -86,8 +86,12 @@ CORE = """
     SELECT 'identity', refobjid, refobjsubid, deptype FROM pg_depend
     WHERE classid='pg_class'::regclass AND objid='etl.run_log_run_id_seq'::regclass;
     SELECT 'number', last_value, is_called FROM etl.run_log_run_id_seq;
-    -- Сравниваем журнал и до миграции 004, когда steps ещё нет. Все измерения
-    -- новых запусков остаются в снимке, как и xmin каждой исходной строки.
+    -- У таблиц до миграций 004 и 005 нет новых полей. Убираем их при
+    -- сравнении только для NULL. Значения и xmin по-прежнему проверяем.
+    SELECT 'oracle_bindings', xmin, CASE
+        WHEN to_jsonb(t) @> '{"view_source":null,"view_schema":null,"view_name":null}'::jsonb
+        THEN to_jsonb(t) - ARRAY['view_source','view_schema','view_name'] ELSE to_jsonb(t) END
+    FROM etl.oracle_bindings t;
     SELECT 'run_log', xmin, CASE WHEN to_jsonb(t)->'steps' = 'null'::jsonb
                                 THEN to_jsonb(t) - 'steps' ELSE to_jsonb(t) END
     FROM etl.run_log t;
@@ -98,7 +102,7 @@ CORE = """
     SELECT 'outside_function', oid, proowner, proacl, md5(pg_get_functiondef(oid))
     FROM pg_proc WHERE pronamespace='unrelated'::regnamespace;
 """
-TABLES = ("oracle_policy", "oracle_bindings", "table_config", "table_state", "row_state",
+TABLES = ("oracle_policy", "table_config", "table_state", "row_state",
           "core_version", "schema_migrations")
 
 

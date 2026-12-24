@@ -8,10 +8,9 @@ import re
 
 import psycopg2
 
-from lab import execute, pg, verify_mounts
+from lab import compose, execute, pg, verify_mounts
 from r11_airflow import ROOT, PRODUCTS, fingerprint, finished, log, meta, pause, version, wait
 from r11_faults import _attempts, _task_log
-from r12_lab import compose
 
 
 FLOW = "crm__products"
@@ -141,8 +140,8 @@ def main():
     parser.parse_args()
     if ((ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT)
             or Path.cwd() != ROOT / "docker" or os.getenv("LAB_IMAGE") != "gvenzl/oracle-xe:21-slim-faststart"
-            or os.getenv("R12_MODE")):
-        raise SystemExit("Требуется отдельная копия split с Oracle XE")
+            ):
+        raise SystemExit("Требуется отдельная копия с Oracle XE")
     verify_mounts("/container-entrypoint-initdb.d")
     container = fingerprint()
     generation = version(FLOW)

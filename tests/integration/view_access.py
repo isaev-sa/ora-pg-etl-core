@@ -1,6 +1,6 @@
 """Прямые вызовы и регистрация на одноразовой паре PostgreSQL и XE без scheduler.
 
-Запуск из docker/ в split и single на отдельных свежих копиях. Перезаписывает
+Запуск из docker/ на отдельной свежей копии. Перезаписывает
 только тестовый приёмник R10_CRM.RESULTS, меняет права и определения на копии.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -29,35 +29,32 @@ REPLACE = "CREATE OR REPLACE VIEW crm.secure AS "
 REFRESH = "REFRESH MATERIALIZED VIEW crm.saved"
 EXPECTED = [[31, "ash", "2026-01-07 00:00:00.000000"], [32, "elm", "2026-01-08 00:00:00.000000"]]
 SOURCE_KIND = Issue("source", "source_kind", "source", "P0001")
-SOURCE_ERRORS = {"source_kind": SOURCE_KIND, "view_owner": Issue("source", "view_owner", "source", "P0001")}
+SOURCE_ERRORS = {"source_kind": SOURCE_KIND, "view_select": Issue("source", "view_select", "source", "P0001")}
 
 
 class Registration:
-    """Сверяет оба штатных сеанса через API регистрации и проверяет ручной CALL."""
+    """Сверяет сеанс владельца через API регистрации и проверяет ручной CALL."""
 
     def __init__(self, lab):
         self.lab = lab
         policy = project_config.read_policy(Path.cwd().parent / "etl/airflow_dags")
         rule, = (r for r in policy if (r.env, r.project, r.postgres) == ("DEV", "crm", "dwh"))
         self.rule = replace(rule, installation=lab.cluster)
-        self.owner = "etl_owner" if lab.mode == "split" else "airflow_fdw"
+        self.owner = lab.accounts["owner"][0]
         self.logins = []
 
     def connect(self, name):
-        """Возвращает исходный логин, переход в роль владельца делает валидатор."""
+        """Открывает проверенное подключение владельца ядра."""
+        assert name == self.rule.conn_id
         self.logins.append(name)
-        conn = self.lab.connect("runner" if name == self.rule.conn_id else "owner")
-        with conn.cursor() as cur:
-            cur.execute("RESET ROLE")
-        conn.commit()
-        return conn
+        return self.lab.connect("owner")
 
     def grants(self, table):
         """Разрешение на штатную цель берём из политики данной копии."""
         r = self.rule
         grant = access_policy.authorize(
             (r,), project=r.project, env=r.env, postgres=r.postgres, conn_id=r.conn_id,
-            admin_conn_id=r.admin_conn_id, role_mode=r.role_mode, flow_id=table.id,
+            flow_id=table.id,
             direction=table.direction, source=table.source, target=table.target,
         )
         return {table.id: grant}
@@ -81,10 +78,7 @@ class Registration:
                 assert isinstance(exc, config_db.RolledBack)
         else:
             assert not reason, reason
-        expected = [self.rule.conn_id]
-        if self.lab.mode == "split":
-            expected.append(self.rule.admin_conn_id)
-        assert self.logins == expected, self.logins
+        assert self.logins == [self.rule.conn_id], self.logins
         if write and not reason:
             assert check_registered([table], connect=self.connect, grants=grants) == {table.id: []}
 
@@ -179,7 +173,7 @@ def _profile_denials(r, admin):
     assert all(min(counts[name]) > 0 for name in ("CRM_READER", "CRM_WRITER")), counts
     for kind, name in (("VIEW", "no_only"), ("MATERIALIZED VIEW", "saved_no_only")):
         table = replace(VIEW, id="crm__" + name, source="crm." + name)
-        r.register(table, "view_expression")
+        r.register(table)
         for other in _table_profiles(table):
             # Получаем штатную привязку цели. Подменяем только источник для
             # прямого CALL и check с точным совпадением остальных полей.
@@ -210,105 +204,88 @@ def _profile_denials(r, admin):
     print("profile denials, Oracle parse_calls and executions unchanged", counts)
 
 
-def _trust(r, admin):
+def _permissions(r, admin):
     before = _snapshot(admin)
     assert before[2] is False and _results() == EXPECTED
     for table in (VIEW, MV):
         r.register(table)
         for other in _table_profiles(table):
             r.register(other, "source_kind")
-        for key in ("crm__eu__x", "crm___x"):
-            r.register(replace(table, id=key), "view_project")
-    checks = [
-        ("view_owner", "ALTER VIEW crm.secure OWNER TO postgres",
-         "ALTER VIEW crm.secure OWNER TO app_owner", VIEW),
-        ("view_owner", "ALTER MATERIALIZED VIEW crm.saved OWNER TO postgres",
-         "ALTER MATERIALIZED VIEW crm.saved OWNER TO app_owner", MV),
-        ("view_select", f"REVOKE SELECT ON crm.secure FROM {r.owner}",
-         f"GRANT SELECT ON crm.secure TO {r.owner}", VIEW),
-        ("view_select", f"REVOKE SELECT ON crm.saved FROM {r.owner}",
-         f"GRANT SELECT ON crm.saved TO {r.owner}", MV),
-        ("view_access", "REVOKE SELECT ON crm.results FROM app_owner",
-         "GRANT SELECT ON crm.results TO app_owner", VIEW, MV),
-        ("source_rls", "ALTER TABLE crm.results ENABLE ROW LEVEL SECURITY",
-         "ALTER TABLE crm.results DISABLE ROW LEVEL SECURITY", VIEW, MV),
-        ("view_dependency", "ALTER TABLE crm.results OWNER TO postgres",
-         "ALTER TABLE crm.results OWNER TO app_owner", VIEW, MV),
-        ("view_dependency", REPLACE + "SELECT id,label,updated_at FROM ONLY billing.balances",
-         REPLACE + QUERY, VIEW),
-        ("view_dependency", REPLACE + "SELECT id,label,updated_at FROM ONLY oracle_crm.clients",
-         REPLACE + QUERY, VIEW),
-        ("view_dependency", REPLACE + "SELECT 0 AS id,'bad'::text AS label, NULL::timestamp AS updated_at",
-         REPLACE + QUERY, VIEW),
-        ("view_expression", REPLACE + QUERY + " AND random()>0", REPLACE + QUERY, VIEW),
-        ("view_expression", REPLACE + QUERY.replace("order_items", '"order items"'), REPLACE + QUERY, VIEW),
-        ("view_expression", REPLACE + QUERY.replace(" ONLY", ""), REPLACE + QUERY, VIEW),
-        ("view_owner", "GRANT CREATE ON SCHEMA crm TO PUBLIC", "REVOKE CREATE ON SCHEMA crm FROM PUBLIC", VIEW, MV),
-    ]
-    if r.lab.mode == "split":
-        checks.append(("view_owner", "GRANT app_owner TO r10_crm WITH INHERIT FALSE, SET TRUE",
-                       "REVOKE app_owner FROM r10_crm", VIEW, MV))
-    for reason, change, restore, *tables in checks:
-        admin.execute(change)
+        admin.execute(f"REVOKE SELECT ON {table.source} FROM {r.owner}")
         try:
-            for table in tables:
-                r.register(table, reason, write=True)
-                r.load(table, reason)
-            print("registration + CALL refused", change, reason)
+            r.register(table, "view_select", write=True)
+            r.load(table, "view_select")
         finally:
-            admin.execute(restore)
-    # У definer и MV право чтения таблицы принадлежит владельцу проекта.
+            admin.execute(f"GRANT SELECT ON {table.source} TO {r.owner}")
+    # При security_invoker доступ к базе проверяет сам PostgreSQL во время чтения.
     admin.execute(f"REVOKE SELECT ON crm.results FROM {r.owner}")
     try:
         r.register(VIEW)
         r.register(MV)
         admin.execute("ALTER VIEW crm.secure SET (security_invoker=true)")
-        r.register(VIEW, "view_access")
-        r.load(VIEW, "view_access")
+        with r.lab.cur("runner", auto=False) as cur:
+            try:
+                cur.execute("CALL etl.load(%s)", (VIEW.id,))
+            except psycopg2.errors.InsufficientPrivilege as exc:
+                assert "results" in str(exc), exc
+            else:
+                raise AssertionError("прочитана таблица без SELECT при security_invoker")
     finally:
         admin.execute(f"GRANT SELECT ON crm.results TO {r.owner}")
-    r.register(VIEW)
-    admin.execute("ALTER VIEW crm.secure RESET (security_invoker)")
+        admin.execute("ALTER VIEW crm.secure RESET (security_invoker)")
     assert _snapshot(admin) == before and _results() == EXPECTED
     print("denials before DELETE, state and target unchanged, invoker checked")
 
 
-def _shared_role(r, admin):
-    # После положительного контроля DELETE снова отслеживаем даже отменённые попытки.
-    admin.execute("ALTER SEQUENCE crm.attempt RESTART")
+def _table_binding(r, admin):
+    table = next(_table_profiles(replace(VIEW, id="crm__direct", source="crm.results")))
+    r.register(table, write=True)
+    admin.execute("UPDATE etl.oracle_bindings SET view_source=0 WHERE id=%s", (table.id,))
+    issues = check_registered([table], connect=r.connect, grants=r.grants(table))
+    assert issues == {table.id: [Issue("source", "view_binding", "source")]}, issues
+    r.load(table, "view_binding")
+    r.register(table, write=True)
+    r.load(table)
+    assert one(admin, """SELECT status FROM etl.run_log JOIN etl.table_state USING (id)
+                         WHERE id=%s AND run_id=last_run_id""", (table.id,)) == "ok"
+    print("stale VIEW binding on table detected, repaired and loaded", table.id)
+
+
+def _source_binding(r, admin):
+    # Даже в пределах разрешённых схем перенос требует сверки с YAML.
     before = _snapshot(admin)
-    assert before[2] is False and _results() == EXPECTED
-    admin.execute("""
-        CREATE ROLE view_group NOLOGIN;
-        CREATE ROLE view_member NOLOGIN;
-        GRANT app_owner TO view_group WITH INHERIT FALSE, SET FALSE;
-        GRANT view_group, etl_runner TO view_member WITH INHERIT FALSE, SET FALSE
-    """)
-    try:
-        admin.execute("""SELECT rolname, rolcanlogin FROM pg_roles WHERE NOT rolsuper
-                         AND pg_has_role(oid, 'etl_runner', 'MEMBER')
-                         AND pg_has_role(oid, 'app_owner', 'MEMBER')""")
-        assert admin.fetchall() == [("view_member", False)]
-        for table in (VIEW, MV):
-            versions = _registration_versions(admin, table.id)
-            r.register(table, "view_owner", write=True)
-            r.load(table, "view_owner")
+    for table, kind in ((VIEW, "VIEW"), (MV, "MATERIALIZED VIEW")):
+        versions = _registration_versions(admin, table.id)
+        name = table.source.split(".")[1]
+        admin.execute(f"ALTER {kind} {table.source} RENAME TO renamed")
+        r.load(table, "view_binding")
+        admin.execute(f"ALTER {kind} crm.renamed RENAME TO {name}")
+        assert _registration_versions(admin, table.id) == versions
+        admin.execute(f"ALTER {kind} {table.source} SET SCHEMA reporting")
+        moved = replace(table, source="reporting." + name)
+        for current in (moved, table):
+            r.load(current, "view_binding")
+            issues = check_registered([current], connect=r.connect, grants=r.grants(current))
+            assert issues == {table.id: [Issue("source", "view_binding", "source")]}, issues
+            preview, = apply_config.apply([current], dry_run=True, connect=r.connect, grants=r.grants(current))
+            assert "подтверждение локального источника" in preview, preview
             assert _registration_versions(admin, table.id) == versions
-            assert _snapshot(admin) == before and _results() == EXPECTED
-            print("indirect NOLOGIN membership, apply and CALL refused before DELETE", table.id, "view_owner")
-    finally:
-        admin.execute("DROP ROLE view_member, view_group")
-    for table in (VIEW, MV):
+            r.register(current, write=True)
+            updated = _registration_versions(admin, table.id)
+            assert updated[0] == versions[0] and updated[1] != versions[1]
+            versions = updated
+            if current == moved:
+                admin.execute(f"ALTER {kind} {moved.source} SET SCHEMA crm")
+        # Проверяем OID независимо от схемы и имени. Потеря подтверждения
+        # источника не должна стирать регистрацию или привязку приёмника.
+        admin.execute("UPDATE etl.oracle_bindings SET view_source=0 WHERE id=%s", (table.id,))
+        r.load(table, "view_binding")
         r.register(table, write=True)
-        admin.execute("ALTER SEQUENCE crm.attempt RESTART")
-        assert one(admin, "SELECT is_called FROM crm.attempt") is False
-        r.load(table)
-        assert one(admin, """SELECT l.status, l.deleted, l.inserted FROM etl.run_log l
-                             JOIN etl.table_state s USING (id)
-                             WHERE id=%s AND l.run_id=s.last_run_id AND l.run_id>%s""",
-                   (table.id, before[1])) == ("ok", 2, 2)
-        assert one(admin, "SELECT is_called FROM crm.attempt") is True and _results() == EXPECTED
-        print("apply, check and CALL restored after NOLOGIN conflict", table.id)
+        restored = _registration_versions(admin, table.id)
+        r.register(table, write=True)
+        assert _registration_versions(admin, table.id) == restored
+        assert _snapshot(admin) == before and before[2] is False and _results() == EXPECTED
+        print("rename, move, wrong OID, re-confirm without changing state", table.id)
 
 
 def _waiting(r, admin, table, ddl, reason, *, registration):
@@ -341,7 +318,7 @@ def _waiting(r, admin, table, ddl, reason, *, registration):
 
 
 def _wait_before_read(r, admin):
-    # Блокировка самого представления не мешает GRANT на схему, пока
+    # Блокировка самого представления не мешает REVOKE на схему, пока
     # процедура ждёт вставки running. Деление на ноль выявит раннее чтение.
     before = _snapshot(admin)
     admin.execute(REPLACE + QUERY.replace("SELECT id,", "SELECT id/(id-id) AS id,"))
@@ -350,7 +327,7 @@ def _wait_before_read(r, admin):
         with ThreadPoolExecutor(1) as pool, r.lab.cur("admin", auto=False) as gate:
             gate.execute("LOCK TABLE etl.run_log IN SHARE MODE")
             holder = gate.connection.get_backend_pid()
-            future = pool.submit(r.load, VIEW, "view_owner")
+            future = pool.submit(r.load, VIEW, "view_select")
             try:
                 def waiting():
                     if future.done():
@@ -360,16 +337,16 @@ def _wait_before_read(r, admin):
                                WHERE NOT granted AND relation='etl.run_log'::regclass
                                AND mode='RowExclusiveLock' AND %s=ANY(pg_blocking_pids(pid)))""", (holder,))
                 wait_for(waiting)
-                gate.execute("GRANT CREATE ON SCHEMA crm TO PUBLIC")
+                gate.execute(f"REVOKE USAGE ON SCHEMA crm FROM {r.owner}")
                 gate.connection.commit()
                 future.result(timeout=10)
             finally:
                 gate.connection.rollback()
     finally:
-        admin.execute("REVOKE CREATE ON SCHEMA crm FROM PUBLIC")
+        admin.execute(f"GRANT USAGE ON SCHEMA crm TO {r.owner}")
         admin.execute(REPLACE + QUERY)
     assert _snapshot(admin) == before and _results() == EXPECTED
-    print("schema grant while waiting for running, stopped before reading VIEW")
+    print("schema revoke while waiting for running, stopped before reading VIEW")
 
 
 def _unknown(lab, admin):
@@ -405,11 +382,91 @@ def _unknown(lab, admin):
     print("lost COMMIT reply, ok + unknown, repeat blocked")
 
 
+def _analyst_views(r, admin):
+    # Схемы и роли созданы только на копии. У роли ядра нет доступа
+    # ни к исходным таблицам, ни к промежуточному представлению.
+    r.rule = replace(r.rule, sources=(*r.rule.sources, "reporting"))
+    table = replace(VIEW, id="crm__devices", source="reporting.v_devices")
+    query = """WITH devices AS (SELECT * FROM analytics.v_devices)
+               SELECT id, upper(label) AS label, updated_at FROM devices"""
+    admin.execute(f"""
+        CREATE ROLE analyst LOGIN;
+        CREATE ROLE publisher LOGIN;
+        CREATE SCHEMA inventory AUTHORIZATION app_owner;
+        CREATE SCHEMA analytics AUTHORIZATION analyst;
+        CREATE SCHEMA reporting AUTHORIZATION publisher;
+        SET ROLE app_owner;
+        CREATE TABLE inventory.devices(id int, label text, updated_at timestamp);
+        INSERT INTO inventory.devices VALUES
+            (41, 'ash', '2026-02-01'), (42, 'elm', '2026-02-02'), (43, 'oak', '2026-02-03');
+        ALTER TABLE inventory.devices ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY visible ON inventory.devices FOR SELECT TO analyst USING (id < 43);
+        GRANT USAGE ON SCHEMA inventory TO analyst;
+        GRANT SELECT ON inventory.devices TO analyst;
+        RESET ROLE;
+        SET ROLE analyst;
+        CREATE FUNCTION analytics.device_label(text) RETURNS text LANGUAGE sql
+            AS 'SELECT trim($1)';
+        CREATE VIEW analytics.v_devices AS
+            SELECT id, analytics.device_label(label) AS label, updated_at FROM inventory.devices;
+        GRANT USAGE ON SCHEMA analytics TO publisher;
+        GRANT SELECT ON analytics.v_devices TO publisher;
+        RESET ROLE;
+        SET ROLE publisher;
+        CREATE VIEW reporting.v_devices AS {query};
+        CREATE MATERIALIZED VIEW reporting.saved_devices AS SELECT * FROM reporting.v_devices;
+        GRANT USAGE ON SCHEMA reporting TO {r.owner};
+        GRANT SELECT ON reporting.v_devices, reporting.saved_devices TO {r.owner};
+        RESET ROLE;
+    """)
+    with r.lab.cur() as owner:
+        assert one(owner, """SELECT NOT has_schema_privilege('inventory','USAGE')
+                              AND NOT has_schema_privilege('analytics','USAGE')
+                              AND has_table_privilege('reporting.v_devices','SELECT')""")
+    initial = [[41, "ASH", "2026-02-01 00:00:00.000000"], [42, "ELM", "2026-02-02 00:00:00.000000"]]
+    r.register(table, write=True)
+    versions = _registration_versions(admin, table.id)
+    for rows in (initial, initial[1:]):
+        if rows != initial:
+            admin.execute(f"SET ROLE publisher; CREATE OR REPLACE VIEW reporting.v_devices AS {query} WHERE id=42; RESET ROLE")
+        r.load(table)
+        assert _results() == rows
+        assert _registration_versions(admin, table.id) == versions
+        assert one(admin, """SELECT status,inserted FROM etl.run_log l JOIN etl.table_state s USING (id)
+                             WHERE id=%s AND l.run_id=s.last_run_id""", (table.id,)) == ("ok", len(rows))
+        print("nested VIEW, RLS, apply/check/CALL, Oracle", rows)
+    admin.execute("ALTER POLICY visible ON inventory.devices USING (false)")
+    r.load(table)
+    assert _results() == []
+    print("empty visible RLS snapshot committed")
+    saved = replace(table, id="crm__saved_devices", source="reporting.saved_devices")
+    r.register(saved, write=True)
+    r.load(saved)
+    assert _results() == initial
+    print("materialized snapshot without access to underlying schemas", initial)
+    remote = replace(table, id="crm__remote", source="reporting.remote")
+    admin.execute(f"""
+        CREATE VIEW reporting.remote WITH (security_invoker=true) AS
+            SELECT id,label,updated_at FROM oracle_crm.clients;
+        GRANT SELECT ON reporting.remote TO {r.owner}
+    """)
+    with r.lab.cur() as owner:
+        owner.execute("""SELECT id,label,to_char(updated_at,'YYYY-MM-DD HH24:MI:SS.US')
+                         FROM oracle_crm.clients ORDER BY id""")
+        expected = [list(row) for row in owner.fetchall()]
+    r.register(remote, write=True)
+    r.load(remote)
+    assert len(expected) == 2 and _results() == expected
+    print("VIEW over FDW, Oracle", expected)
+
+
 def main():
     """Проверяет допуск, параллельный DDL, REFRESH и чтение их результата."""
     lab = ProgressLab()
     r = Registration(lab)
     with lab.cur("admin") as admin:
+        _table_binding(r, admin)
+        _analyst_views(r, admin)
         admin.execute(f"""
             SET ROLE app_owner;
             CREATE VIEW crm.secure AS {QUERY};
@@ -421,7 +478,7 @@ def main():
             r.register(table, write=True)
             r.load(table)
             assert _results() == EXPECTED
-            print("apply, check, direct CALL ok", table.id, lab.mode)
+            print("apply, check, direct CALL ok", table.id, "owner")
         admin.execute(f"""
             CREATE SEQUENCE crm.attempt;
             GRANT USAGE ON SEQUENCE crm.attempt TO {r.owner};
@@ -432,13 +489,30 @@ def main():
             CREATE TRIGGER before_delete BEFORE DELETE ON oracle_crm.results
             FOR EACH STATEMENT EXECUTE FUNCTION crm.notice_delete()
         """)
-        _profile_denials(r, admin)
-        _trust(r, admin)
-        _wait_before_read(r, admin)
+        # При прежних OID и маршруте запись или EXCEPT ALL могут стать
+        # несовместимыми. Последовательность выявляет DELETE даже при откате.
         before = _snapshot(admin)
+        assert not before[2]
+        for column, changed, original in (("label", "integer", "text"), ("id", "text", "integer")):
+            admin.execute(f"ALTER FOREIGN TABLE oracle_crm.results ALTER COLUMN {column} TYPE {changed}")
+            for table in (VIEW, MV):
+                r.load(table, "snapshot_types")
+            admin.execute(f"ALTER FOREIGN TABLE oracle_crm.results ALTER COLUMN {column} TYPE {original}")
+            assert _snapshot(admin) == before and _results() == EXPECTED
+        print("incompatible INSERT / EXCEPT ALL rejected before DELETE")
+        _profile_denials(r, admin)
+        _permissions(r, admin)
+        _source_binding(r, admin)
+        _wait_before_read(r, admin)
         for registration in (True, False):
-            _waiting(r, admin, VIEW, REPLACE + QUERY + " AND random()>0", "view_expression", registration=registration)
+            _waiting(r, admin, VIEW, REPLACE + QUERY + " AND id = 32", None, registration=registration)
+            assert _results() == (EXPECTED if registration else EXPECTED[1:])
             admin.execute(REPLACE + QUERY)
+            if not registration:
+                r.load(VIEW)
+            admin.execute("ALTER SEQUENCE crm.attempt RESTART")
+            before = _snapshot(admin)
+            assert before[2] is False
             _waiting(r, admin, MV, REFRESH + " WITH NO DATA", "view_unpopulated", registration=registration)
             admin.execute(REFRESH)
             assert _snapshot(admin) == before and _results() == EXPECTED
@@ -446,8 +520,6 @@ def main():
             _waiting(r, admin, MV, REFRESH, None, registration=registration)
         assert _results() == EXPECTED and _snapshot(admin)[2] is True
         print("verified DDL and REFRESH waits, DELETE positive control")
-        if lab.mode == "split":
-            _shared_role(r, admin)
         admin.execute("DROP TRIGGER before_delete ON oracle_crm.results")
         for table in (VIEW, MV):
             with lab.cur(auto=False) as owner:
@@ -455,8 +527,8 @@ def main():
                 locks = one(owner, """SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid()
                             AND mode='AccessShareLock' AND granted
                             AND relation IN (%s::regclass, 'crm.results'::regclass)""", (table.source,))
-                assert locks == 2
-        print("source and base AccessShareLock retained in both cases")
+                assert locks == (2 if table == VIEW else 1), locks
+        print("AccessShareLock retained, no lock on MV dependencies")
         _unknown(lab, admin)
         for table, kind in ((VIEW, "VIEW"), (MV, "MATERIALIZED VIEW")):
             saved = _snapshot(admin)

@@ -26,7 +26,7 @@ FIXTURES = ROOT / "tests/fixtures/r10"
 POLICY = load_policy(FIXTURES / "03/policy.json")
 FLOWS = tuple(f for name in ("crm", "billing")
               for f in load_project(name, "DEV", FIXTURES / "02/shared" / name / "etl/config"))
-CRM, RESULTS, BILLING, PAYMENTS, BALANCES = FLOWS
+CRM, RESULTS, BILLING, BALANCES, PAYMENTS = FLOWS
 
 
 class DdlFailure(psycopg2.Error):
@@ -49,8 +49,9 @@ class TestDdlColumns(unittest.TestCase):
         cur = connection.cursor.return_value.__enter__.return_value
         source = (1, "oracle_crm", "clients", "f", True)
         target = (2, "crm", "clients", "r", True)
-        cur.fetchone.side_effect = [source, (1,), (True,), target, target, (32,), (lag,)]
-        cur.fetchall.side_effect = [[(True,)], [(1, "oracle_crm", "clients", "crm_read", "R10_CRM", "CLIENTS")]]
+        cur.fetchone.side_effect = [source, (1,), (True,), target, (dict(oid=1, relation=["oracle_crm", "clients"], server="crm_read",
+                                                     schema="R10_CRM", table="CLIENTS", system="xe_dev", pdb="XEPDB1", endpoint="e"*64),), target, (32,), (lag,)]
+        cur.fetchall.side_effect = [[(True,)]]
         cur.__iter__.side_effect = [iter((name,) for name in columns),
                                     iter([("id", "integer", True, False, False),
                                           ("updated_at", "timestamp", True, True, True)])]
@@ -65,10 +66,9 @@ class TestDdlColumns(unittest.TestCase):
         cur.execute.side_effect = execute
         if end:
             getattr(connection, end).side_effect = DdlFailure("08006")
-        with (patch.object(config_db, "_open_registration", return_value=(connection, "runner")),
-              patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner"),
+        with (patch.object(config_db, "_verify"),
               patch.object(config_db.sql.Identifier, "as_string", lambda name, cur: ".".join(name.strings))):
-            result, = run_groups("generate_ddl", [replace(CRM, table=table)], POLICY, Mock(),
+            result, = run_groups("generate_ddl", [replace(CRM, table=table)], POLICY, Mock(return_value=connection),
                                  project="crm", flow_id=table.id)
         if query:
             self.assertEqual(occurrence, 0, query)
@@ -88,13 +88,13 @@ class TestDdlColumns(unittest.TestCase):
         return result
 
     def _expected(self, issue, *, group=False, status="failed"):
-        key = None if group else CRM.table.id
+        key = CRM.table.id
         return GroupResult("dwh", status, (message("generate_ddl", issue, key),), () if group else (key,))
 
     def test_sql_failure_reports_only_the_confirmed_stage_and_id(self):
         for query, occurrence, stage in (
             ("parse_ident", 1, "source"), ("etl.oracle_sources", 1, "source"),
-            ("parse_ident", 2, "target"), ("pg_foreign_server", 1, "source"),
+            ("parse_ident", 2, "target"), ("etl.flow_route", 1, "source"),
             ("etl.projected_attributes", 1, "load_cols"), ("parse_ident", 3, "target"),
             ("information_schema.columns", 1, "load_cols"), ("max_index_keys", 1, "key_cols"),
             ("PREPARE etl_ddl_key", 1, "key_cols"), ("isfinite(lag)", 1, "safety_lag"),
@@ -171,7 +171,7 @@ class TestDdlColumns(unittest.TestCase):
 
     def test_source_failure_hides_invalid_id_passed_outside_yaml(self):
         result = self._run("parse_ident", DdlFailure("42501"), flow_id="crm__private !")
-        self.assertEqual(result, self._expected(Issue("source", "db_error", sqlstate="42501"), group=True))
+        self.assertEqual(result.messages, (message("generate_ddl", Issue("source", "db_error", sqlstate="42501")),))
 
 
 class TestGroups(unittest.TestCase):
@@ -185,11 +185,13 @@ class TestGroups(unittest.TestCase):
                         delete_check_col="updated_at", delete_check_interval="2 months")
         grant = grant_for(POLICY, CRM)
         cursor = MagicMock()
-        cursor.fetchone.return_value = (dict(source=1, target=2, direction="oracle2pg"), True)
-        cursor.fetchall.return_value = [(3, "unknown", "orders", "other", "OTHER", "ORDERS")]
+        cursor.fetchone.side_effect = [(dict(source=1, target=2, direction="oracle2pg"), True),
+                                       (dict(oid=3, relation=["unknown", "orders"], server="other",
+                                             schema="OTHER", table="ORDERS", system="xe_dev", pdb="XEPDB1", endpoint="e"*64),)]
         relations = [(1, config_db.sql.Identifier(*grant.source)), (2, config_db.sql.Identifier(*grant.target))]
-        with patch.object(config_db, "_relation", side_effect=relations), self.assertRaises(PolicyError):
+        with patch.object(config_db, "_relation", side_effect=relations), self.assertRaises(config_db.DatabaseError) as rejected:
             config_db._project(cursor, table, [table.id], grant)
+        self.assertEqual(rejected.exception.issue.reason, "catalog_binding")
         self.assertFalse(any("etl.load_columns" in call.args[0] for call in cursor.execute.call_args_list))
 
     def test_no_implicit_connection_or_unapproved_registration(self):
@@ -215,12 +217,11 @@ class TestGroups(unittest.TestCase):
 
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
-        with (patch.object(config_db, "_open_registration", return_value=(connection, "runner")),
-              patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner")):
+        with (patch.object(config_db, "_verify")):
             for rows in ([], [(False,)], [(None,)]):
                 cursor.fetchall.return_value = rows
                 with (self.assertRaisesRegex(DatabaseError, "проектная установка"),
-                      transaction(connect=self.connect, rule=grant_for(POLICY, CRM).rule)):
+                      transaction(connect=Mock(return_value=connection), rule=grant_for(POLICY, CRM).rule)):
                     self.fail("Разрешена регистрация без обязательной привязки")
             connection.commit.assert_not_called()
 
@@ -236,13 +237,12 @@ class TestGroups(unittest.TestCase):
             if failure in ("commit", "rollback"):
                 getattr(connection, failure).side_effect = ConnectionError("private")
             with (self.subTest(failure=failure),
-                  patch.object(config_db, "_open_registration", return_value=(connection, "runner")),
-                  patch.object(config_db, "_verify"), patch.object(config_db, "assume_owner"),
+                  patch.object(config_db, "_verify"),
                   patch.object(apply_config, "_plan", return_value=({}, [CRM], ["applied"])),
                   patch.object(apply_config, "_write") as write):
                 if failure in ("write", "rollback"):
                     write.side_effect = RuntimeError("private")
-                result, = run_groups("apply", FLOWS, POLICY, self.connect,
+                result, = run_groups("apply", FLOWS, POLICY, Mock(return_value=connection),
                                      project="crm", flow_id=CRM.table.id)
                 self.assertEqual(result.status, status)
                 self.assertEqual(result.ok, failure is None)
@@ -271,15 +271,17 @@ class TestGroups(unittest.TestCase):
 
     def test_all_grants_checked_before_first_write(self):
         for wrong in (
-            replace(PAYMENTS, admin_conn_id=CRM.admin_conn_id),
+            replace(PAYMENTS, planning=replace(PAYMENTS.planning, postgres_conn_id=CRM.planning.postgres_conn_id)),
             replace(PAYMENTS, table=replace(PAYMENTS.table, target="crm.clients")),
             replace(PAYMENTS, env="STAGE"),
             replace(PAYMENTS, table=replace(PAYMENTS.table, id=CRM.table.id)),
         ):
             flows = tuple(wrong if f is PAYMENTS else f for f in FLOWS)
             result = run_groups("apply", flows, POLICY, self.connect, project="billing")
-            self.assertEqual([(r.postgres, r.status) for r in result],
-                             [("dwh", "rejected"), ("analytics", "rejected")])
+            self.assertEqual([r.postgres for r in result], ["dwh", "dwh", "analytics"])
+            self.assertEqual(result[-1].status, "rejected")
+            self.assertEqual(self.connect.call_count, 0 if wrong.env != "DEV" else 2)
+            self.connect.reset_mock()
             with self.assertRaises(PolicyError):
                 read_session(wrong, POLICY, self.connect)
         self.connect.assert_not_called()
@@ -327,7 +329,7 @@ class TestGroups(unittest.TestCase):
             sys.modules.pop("etl.airflow_dags.ora_pg_etl.core.scripts.check_db", None)
             sys.modules.pop("etl.airflow_dags.ora_pg_etl.core.scripts.pushdown", None)
             result = run_groups("check", FLOWS, POLICY, self.connect, project="billing")
-        self.assertEqual(len(result), 2)
+        self.assertEqual(len(result), 3)
         self.assertTrue(all(not r.ok and "pglast" in str(r.messages) for r in result))
         self.connect.assert_not_called()
 

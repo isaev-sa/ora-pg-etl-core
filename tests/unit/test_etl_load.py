@@ -234,6 +234,7 @@ class Operator(unittest.TestCase):
         self.check = self.enterContext(patch.object(factory.runtime, "check_load"))
         self.enterContext(patch.object(factory.runtime, "verify_runner"))
         self.enterContext(patch.object(factory.runtime, "lock_runner"))
+        self.enterContext(patch.object(factory.runtime, "verify_registered_route"))
         self.guard_cls = self.enterContext(patch.object(factory, "Guard"))
         self.guard = self.guard_cls.return_value
         self.guard.pending.return_value = False
@@ -252,6 +253,7 @@ class Operator(unittest.TestCase):
                                 load_mode="incremental" if profile in ("State-incremental", "Event-append")
                                 else "full", delete_check_mode="none")
         self.check.return_value = SimpleNamespace(
+            confirmed={},
             flow=SimpleNamespace(env="DEV", dag_id=ti.dag_id, table=table),
             dag_run=SimpleNamespace(run_type=kind, run_id=ti.run_id, conf={}),
             grant=SimpleNamespace(direction=direction, rule=SimpleNamespace(conn_id="pg_crm_dev")),

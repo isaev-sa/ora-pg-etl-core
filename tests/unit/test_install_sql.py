@@ -54,6 +54,8 @@ class InstallSQL(unittest.TestCase):
             ("001_initial.sql", "43b2d5abc9e8e1e70f0ed6ec8f9333f4412aac3872906df11f43758ff36165dd"),
             ("002_delete_check.sql", "129118ddddf90264ff1ee3623bfc97bad07f450e5206795bbc30b1fc167777f8"),
             ("003_role_mode.sql", "e906411c8072c85ac417b747ee9eb56575ce093ae340bc22e2acc68a707ee6ab"),
+            ("004_load_steps.sql", "fc16c7cf7bdab8b8d659b8eebd5ab64e5b7827277b7917d9d9e7813f6c141e8d"),
+            ("005_view_bindings.sql", "0f4f78c24e52d893c03a51431356ed35fbffa3a30d101ae8aa1f4b9c8dedea84"),
         ):
             with self.subTest(migration=name):
                 source = (installer.SQL / "migrations" / name).read_text(encoding="utf-8")
@@ -87,48 +89,25 @@ class InstallSQL(unittest.TestCase):
         command = "SET LOCAL lock_timeout = '5s';\n"
         schema.write_text(command + original, encoding="utf-8")
         result = installer.build(root)
-        self.assertLess(result.index(command), result.index("CREATE ROLE"))
-
-        # При изменении самого блока нельзя молча потерять новую команду.
-        schema.write_text(original.replace("SELECT format(", command + "SELECT format("),
+        self.assertLess(result.index(command), result.index("DO $prepare$"))
+        schema.write_text(original.replace("AS etl_original_path,", "AS new_path,"),
                           encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "блок psql"):
             installer.build(root)
 
-    def test_role_commands_with_comments(self):
+    def test_privilege_check_cannot_be_dropped(self):
         root = self.source_copy()
         source = root / "04_retention.sql"
         original = source.read_text(encoding="utf-8")
-        source.write_text(original.replace("CALL pg_temp.etl_apply_privileges", "/* Права */ CALL pg_temp.etl_apply_privileges"),
-                          encoding="utf-8")
-        result = installer.build(root)
-        self.assertEqual(result.count("SET LOCAL ROLE %I"), 1)
-        self.assertEqual(result.count("set_config('role', v_original_role, true)"), 1)
-        self.assertLess(result.index("SET LOCAL ROLE %I"), result.index("CALL pg_temp.etl_migrate"))
-        self.assertLess(result.index("CALL pg_temp.etl_apply_privileges"), result.index("set_config('role'"))
-        source.write_text(original.replace(installer.PSQL_RESTORE, ""), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "блок psql"):
-            installer.build(root)
-
-    def test_runner_check_cannot_be_dropped(self):
-        root = self.source_copy()
-        source = root / "04_retention.sql"
-        original = source.read_text(encoding="utf-8")
-        source.write_text(original.replace("CALL pg_temp.etl_apply_privileges(:'etl_runner'::text);", ""), encoding="utf-8")
+        source.write_text(original.replace(installer.APPLY_PRIVILEGES, ""), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "применение прав"):
             installer.build(root)
 
-    def test_role_change_is_explicit_and_one_time(self):
-        root = self.source_copy()
-        script = installer.build(root)
-        self.assertIn("v_allow_role_change boolean := false;", script)
-        self.assertLess(script.index(installer.MIGRATE), script.index("v_allow_role_change := false;"))
-        source = root / "01_schema.sql"
-        original = source.read_text(encoding="utf-8")
-        source.write_text(original.replace("\\set allow_role_change false", "\\set allow_role_change true"),
-                          encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "блок psql"):
-            installer.build(root)
+    def test_role_switch_parameters_absent(self):
+        script = installer.build(self.source_copy())
+        self.assertNotIn("SET LOCAL ROLE", script)
+        self.assertNotIn("v_allow_role_change", script)
+        self.assertNotIn("v_single_user_mode", script)
 
     def test_check_never_writes(self):
         with TemporaryDirectory() as directory:

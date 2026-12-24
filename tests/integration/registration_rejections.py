@@ -12,13 +12,13 @@ import yaml
 
 from lab import execute, pg, verify_mounts
 from r11_airflow import (
-    ADMIN, CRM, ROOT, SYNC, fingerprint, finished, log, meta, parsed, pause, record, trigger, version, wait, write,
+    ADMIN, CRM, read_flows, ROOT, SYNC, fingerprint, finished, log, meta, parsed, pause, record, trigger, version, wait, write,
 )
 from r11_faults import _task_log
 from sync_scheduler import _assert_private, _idle
 
 _CLIENT = "crm__clients"
-_ENV = CRM.parent / "envs/dev.yaml"
+_ENV = CRM / "crm__clients.yaml"
 
 
 def _labels():
@@ -46,10 +46,15 @@ def _reports(dag, run):
     prefix = "ETL_" + task.upper() + " "
     reports = [json.JSONDecoder().raw_decode(line.split(prefix, 1)[1])[0]
                for line in output.splitlines() if prefix in line]
-    keys = {(r["project"], r["postgres"]) for r in reports}
-    assert reports and len(keys) == len(reports)
+    assert reports
     log("registration reports", dag=dag, run=run, reports=reports)
-    return {(r["project"], r["postgres"]): r for r in reports}
+    # Отдельные отчёты по ID. Проверяем, что исправные соседи дошли до конца.
+    failed = [r for r in reports if r["status"] not in ("ok", "committed")]
+    assert all(r["status"] in ("failed", "busy", "unavailable") for r in failed)
+    result = {}
+    for report in sorted(reports, key=lambda x: (x in failed, x["status"] == "committed")):
+        result[report["project"], report["postgres"]] = report
+    return result
 
 
 def _scheduled():
@@ -102,7 +107,7 @@ def _busy(dag, run, operation):
 def _writers():
     original = _ENV.read_text(encoding="utf-8")
     dev = yaml.safe_load(original)
-    client, = [row for row in dev["integrations"] if row["id"] == _CLIENT]
+    client = dev["envs"]["DEV"]
     batch = client["retention_batch"]
     client["retention_batch"] += 1
     query = f"SELECT xmin,retention_batch FROM etl.table_config WHERE id='{_CLIENT}';"
@@ -135,8 +140,8 @@ def _writers():
 
 
 def _rejections():
-    original = CRM.read_text(encoding="utf-8")
-    base = yaml.safe_load(original)
+    original = read_flows(CRM)
+    base = read_flows(CRM)
     clients, products = [r for r in base if r["id"] in (_CLIENT, "crm__products")]
     # Три разные цели, в том числе конфликт отключённого соседа.
     history = products | dict(id="crm__history", target="crm.orders", profile="History-generation")
@@ -160,7 +165,8 @@ def _rejections():
                     _idle()
                     reports = _reports(SYNC, run)
                     crm = reports.pop(("crm", "dwh"))
-                    assert crm["status"] == "failed" and record(_CLIENT)["phase"] == "blocked"
+                    assert crm["status"] == "failed"
+                    assert record(_CLIENT)["phase"] == ("blocked" if reasons == conflicts else "ready")
                     assert set(reports) == {("billing", "dwh"), ("billing", "analytics")}
                     assert all(r["status"] == "ok" and "crm__" not in str(r) for r in reports.values())
                 else:
@@ -179,7 +185,7 @@ def _rejections():
     _labels()
     run = _scheduled()
     finished(SYNC, run)
-    assert _reports(SYNC, run)["crm", "dwh"]["status"] == "committed"
+    assert _reports(SYNC, run)["crm", "dwh"]["status"] == "ok"
     assert record(_CLIENT)["phase"] == "ready" and record("billing__clients") == neighbor
     assert meta("SELECT is_paused FROM dag WHERE dag_id='crm_load_clients'") == "t"
     log("project recovered on pause")

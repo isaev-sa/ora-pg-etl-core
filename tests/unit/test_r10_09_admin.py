@@ -1,5 +1,7 @@
 """Р11.08. Административные запросы и допуск без Airflow и сервера PostgreSQL."""
 
+from route_fixture import demo_route
+
 from contextlib import redirect_stdout
 from dataclasses import replace
 from io import StringIO
@@ -34,7 +36,7 @@ class TestAdmin(unittest.TestCase):
         snapshot = runtime.parse_projects(self.root)
         payments = next(f for f in snapshot.flows if f.table.id == _STATUS["flow_id"])
         # При неизвестном исходе сверка нужна и после отзыва допуска.
-        record = replace(runtime.candidate(payments, snapshot.policy), phase="blocked")
+        record = replace(runtime.candidate(payments, snapshot.policy, demo_route(payments)), phase="blocked")
         self.records = self.enterContext(patch.object(runtime, "records", return_value={record.flow_id: record}))
         self.names = {}
         self.bind()
@@ -163,8 +165,8 @@ class TestAdmin(unittest.TestCase):
             self.env.return_value = "DEV"
             with patch.dict(self.names, {"extra": "another version"}):
                 self.reject(_RELEASE)
-            dev = self.root / "billing/etl/config/envs/dev.yaml"
-            dev.write_text(dev.read_text().replace("0 10 ", "0 11 "), encoding="utf-8")
+            dev = self.root / "billing/etl/config/flows/billing__payments.yaml"
+            dev.write_text(dev.read_text().replace("0 * ", "0 11 "), encoding="utf-8")
             self.reject(_RELEASE)
             (self.root / "ora_pg_etl/policy.json").write_text("private", encoding="utf-8")
             self.reject(_RELEASE)
@@ -200,7 +202,7 @@ class TestAdmin(unittest.TestCase):
             status.assert_called_once_with("DEV", "billing__payments", read_session=db.read_session.return_value)
 
     def test_reconcile_requires_original_database(self):
-        path = self.root / "billing/etl/config/integrations.base.yaml"
+        path = self.root / "billing/etl/config/flows/billing__payments.yaml"
         path.write_text(path.read_text().replace("postgres: analytics", "postgres: dwh"), encoding="utf-8")
         self.bind()
         snapshot = runtime.parse_projects(self.root)

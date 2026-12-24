@@ -1,15 +1,5 @@
 postgres:
   dwh:
-    conn_id: pg_billing_stage
-    admin_conn_id: pg_billing_stage_admin
+    conn_id: pg_dwh_stage
   analytics:
-    role_mode: single
     conn_id: pg_analytics_stage
-
-integrations:
-  - id: billing__clients
-    enabled: true
-  - id: billing__payments
-    enabled: true
-  - id: billing__export_balances
-    enabled: true

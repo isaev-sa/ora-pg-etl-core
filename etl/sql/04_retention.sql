@@ -145,9 +145,10 @@ BEGIN
     v_target := v_config.target;
     PERFORM pg_advisory_xact_lock(4543564, v_target::oid::int);
 
-    -- Только после ожидания фиксируем правило. SHARE защищает и от появления
-    -- нового соседа, которого ещё не было в исходном снимке.
-    LOCK TABLE etl.table_config IN SHARE MODE;
+    -- После ожидания фиксируем состав соседей до конца порции. Прямой
+    -- DML берёт встречную блокировку цели через etl.guard_config.
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended(p_id, 0));
+    PERFORM pg_advisory_xact_lock_shared(4543565, v_target::oid::int);
     SELECT * INTO v_config FROM etl.table_config WHERE id = p_id COLLATE "default";
     -- Между порциями OID входит в уже принятое правило. Не берём второй
     -- ключ в той же транзакции, даже если новая цель сама по себе допустима.
@@ -264,46 +265,19 @@ $$;
 
 -- Права применяем ко всему ядру после последнего CREATE OR REPLACE и до
 -- общего COMMIT. Настройки ALTER DEFAULT PRIVILEGES владельца не меняем.
-CREATE PROCEDURE pg_temp.etl_apply_privileges(p_runner text) LANGUAGE plpgsql
+CREATE PROCEDURE pg_temp.etl_apply_privileges() LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $privileges$
 DECLARE
     v_owner oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
-    v_runner oid := (SELECT oid FROM pg_roles WHERE rolname = p_runner);
-    v_schema oid := 'etl'::regnamespace;
-    v_api regprocedure[] := ARRAY[
-        'etl.load(text,text,text,text)', 'etl.retention(text)',
-        'etl.retention_batch(text,timestamptz,text)',
-        'etl.log_load_error(text,timestamptz,text,text,text,text)'
-    ]::regprocedure[];
-    v_versions oid[] := ARRAY['etl.core_version'::regclass, 'etl.schema_migrations'::regclass];
+    v_protected oid[] := ARRAY['etl.core_version'::regclass, 'etl.schema_migrations'::regclass,
+                               'etl.oracle_server_identity'::regclass, 'etl.oracle_bulk_targets'::regclass,
+                               'etl.oracle_bulk_peers'::regclass];
     v_monitoring oid[] := ARRAY['etl.load_activity'::regclass, 'etl.active_loads'::regclass,
                                'etl.load_progress'::regclass, 'etl.load_step_history'::regclass];
     v_monitoring_routines regprocedure[] := pg_temp.etl_step_procedures() ||
         ARRAY['etl.load_step_codes()', 'etl.sample_loads()']::regprocedure[];
-    v_role record;
-    v_proc regprocedure;
     v_type name;
-    v_table regclass;
-    v_change boolean;
-    v_retired text;
 BEGIN
-    IF v_runner IS NULL OR NOT EXISTS (SELECT FROM pg_namespace WHERE oid = v_schema AND nspowner = v_owner)
-       OR EXISTS (SELECT FROM pg_class WHERE relnamespace = v_schema AND relowner <> v_owner)
-       OR EXISTS (SELECT FROM pg_proc WHERE pronamespace = v_schema AND proowner <> v_owner)
-       OR EXISTS (SELECT FROM pg_type WHERE typnamespace = v_schema AND typowner <> v_owner) THEN
-        RAISE EXCEPTION 'Проверьте исполнителя % и владение объектами схемы etl ролью %', p_runner, current_user;
-    END IF;
-    SELECT (owner_role, runner_role) IS DISTINCT FROM (current_user::text, p_runner),
-           CASE WHEN role_mode = 'split' AND runner_role NOT IN (p_runner, current_user::text) THEN runner_role END
-    INTO STRICT v_change, v_retired FROM etl.core_version WHERE singleton;
-    -- У прежнего исполнителя отзываем только штатные выдачи. Остальные
-    -- привилегии, в том числе через группы, должны пройти проверку ниже.
-    IF v_retired IS NOT NULL THEN
-        EXECUTE format('REVOKE USAGE ON SCHEMA etl FROM %I', v_retired);
-        FOREACH v_proc IN ARRAY v_api LOOP
-            EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM %I', v_proc, v_retired);
-        END LOOP;
-    END IF;
     -- У готовой схемы проверенные права владельца могли идти через PUBLIC.
     -- Сохраняем их при закрытии схемы, в том числе для повторной установки.
     GRANT USAGE, CREATE ON SCHEMA etl TO CURRENT_USER;
@@ -312,54 +286,27 @@ BEGIN
     REVOKE ALL ON ALL SEQUENCES IN SCHEMA etl FROM PUBLIC;
     REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA etl FROM PUBLIC;
 
-    IF v_owner <> v_runner THEN
-        -- При назначении нового исполнителя не стираем его прежние права.
-        -- В обычном init по-прежнему устраняем прямые лишние выдачи.
-        IF NOT v_change THEN
-            EXECUTE format('REVOKE CREATE ON SCHEMA etl FROM %I', p_runner);
-            EXECUTE format('REVOKE GRANT OPTION FOR USAGE ON SCHEMA etl FROM %I', p_runner);
-            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA etl FROM %I', p_runner);
-            EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA etl FROM %I', p_runner);
-            EXECUTE format('REVOKE GRANT OPTION FOR EXECUTE ON ALL ROUTINES IN SCHEMA etl FROM %I', p_runner);
-            -- На штатных вызовах не меняем порядок ACL при сторонних выдачах.
-            FOR v_proc IN
-                SELECT p.oid FROM pg_proc p WHERE p.pronamespace = v_schema AND p.oid <> ALL(v_api)
-                  AND EXISTS (SELECT FROM aclexplode(p.proacl) a WHERE a.grantee = v_runner)
-            LOOP
-                EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM %I', v_proc, p_runner);
-            END LOOP;
-        END IF;
-        EXECUTE format('GRANT USAGE ON SCHEMA etl TO %I', p_runner);
-        FOREACH v_proc IN ARRAY v_api LOOP
-            EXECUTE format('GRANT EXECUTE ON ROUTINE %s TO %I', v_proc, p_runner);
-        END LOOP;
-    ELSE
-        GRANT ALL ON ALL TABLES IN SCHEMA etl TO CURRENT_USER;
-        GRANT ALL ON ALL SEQUENCES IN SCHEMA etl TO CURRENT_USER;
-        GRANT EXECUTE ON ALL ROUTINES IN SCHEMA etl TO CURRENT_USER;
-    END IF;
+    GRANT ALL ON ALL TABLES IN SCHEMA etl TO CURRENT_USER;
+    GRANT ALL ON ALL SEQUENCES IN SCHEMA etl TO CURRENT_USER;
+    GRANT EXECUTE ON ALL ROUTINES IN SCHEMA etl TO CURRENT_USER;
     -- Отдельный тип load_result и типы строк таблиц и представлений имеют
     -- собственные права. Массивы используют права соответствующего элемента.
-    FOR v_type IN SELECT typname FROM pg_type WHERE typnamespace = v_schema AND typtype = 'c' LOOP
+    FOR v_type IN SELECT typname FROM pg_type WHERE typnamespace = 'etl'::regnamespace AND typtype = 'c' LOOP
         EXECUTE format('REVOKE USAGE ON TYPE etl.%I FROM PUBLIC', v_type);
-        IF v_owner <> v_runner AND NOT v_change THEN
-            EXECUTE format('REVOKE USAGE ON TYPE etl.%I FROM %I', v_type, p_runner);
-        ELSIF v_owner = v_runner THEN
-            EXECUTE format('GRANT USAGE ON TYPE etl.%I TO CURRENT_USER', v_type);
-        END IF;
+        EXECUTE format('GRANT USAGE ON TYPE etl.%I TO CURRENT_USER', v_type);
     END LOOP;
 
     -- Права других ролей не отзываем. При конфликте с защитой истории
     -- откатываем установку целиком, в том числе выдачи по умолчанию.
     IF EXISTS (
         SELECT FROM (
-            SELECT relacl AS acl FROM pg_class WHERE oid = ANY(v_versions)
+            SELECT relacl AS acl FROM pg_class WHERE oid = ANY(v_protected)
             UNION ALL
-            SELECT attacl FROM pg_attribute WHERE attrelid = ANY(v_versions)
+            SELECT attacl FROM pg_attribute WHERE attrelid = ANY(v_protected)
         ) g, aclexplode(g.acl) a
         WHERE a.grantee <> v_owner AND a.privilege_type <> 'SELECT'
     ) THEN
-        RAISE EXCEPTION 'Посторонней роли разрешён доступ к таблицам версий ETL с правом изменения'
+        RAISE EXCEPTION 'Посторонней роли разрешён доступ к таблицам версий или подтверждённых серверов и выделенных целей ETL с правом изменения'
             USING HINT = 'Проверьте права на таблицы и колонки и ALTER DEFAULT PRIVILEGES.';
     END IF;
 
@@ -378,85 +325,17 @@ BEGIN
             USING HINT = 'Проверьте права на объекты и колонки и ALTER DEFAULT PRIVILEGES.';
     END IF;
 
-    -- ADMIN OPTION может прийти через INHERIT без SET. Дальше исполнитель
-    -- сможет выдать себе новую роль и продолжить переходы через SET ROLE.
-    FOR v_role IN
-        WITH RECURSIVE reachable(oid, active) AS (
-            SELECT oid, oid = v_runner FROM pg_roles
-            WHERE (oid = v_runner AND oid <> v_owner) OR rolname = v_retired
-            UNION
-            SELECT m.roleid, r.active FROM pg_auth_members m JOIN reachable r
-              ON (m.member = r.oid AND m.set_option)
-              OR (m.admin_option AND pg_has_role(r.oid, m.member, 'USAGE'))
-        )
-        SELECT oid, rolname, active FROM pg_roles JOIN reachable USING (oid)
-        UNION ALL SELECT 0::oid, 'PUBLIC'::name, false
-    LOOP
-        IF pg_has_role(v_role.oid, v_owner, 'USAGE') OR EXISTS (
-            SELECT FROM pg_roles WHERE rolname IN (
-                'pg_read_all_data', 'pg_write_all_data', 'pg_maintain',
-                'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program'
-            ) AND pg_has_role(v_role.oid, oid, 'USAGE')
-        ) THEN
-            RAISE EXCEPTION 'Роли % доступна роль владельца или привилегированная роль PostgreSQL', v_role.rolname;
-        END IF;
-        IF has_schema_privilege(v_role.oid, v_schema, 'CREATE,USAGE WITH GRANT OPTION')
-           OR (NOT v_role.active AND has_schema_privilege(v_role.oid, v_schema, 'USAGE')) THEN
-            RAISE EXCEPTION 'У роли % остались лишние права на схему etl', v_role.rolname;
-        END IF;
-        SELECT oid INTO v_table FROM pg_class
-        WHERE relnamespace = v_schema AND relkind IN ('r','v','p','f','m') AND (
-            has_table_privilege(v_role.oid, oid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
-            OR has_any_column_privilege(v_role.oid, oid, 'SELECT,INSERT,UPDATE,REFERENCES')
-        ) LIMIT 1;
-        IF v_table = ANY(v_versions) THEN
-            RAISE EXCEPTION 'У роли % остался доступ к таблицам версий ETL', v_role.rolname;
-        ELSIF v_table IS NOT NULL THEN
-            RAISE EXCEPTION 'У роли % остался доступ к %', v_role.rolname, v_table;
-        END IF;
-        -- Планировщик может проверить права раньше фильтра по relkind.
-        -- Передаём функции только OID из каталога последовательностей.
-        IF EXISTS (SELECT FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid
-                   WHERE c.relnamespace = v_schema
-                     AND has_sequence_privilege(v_role.oid, s.seqrelid, 'SELECT,UPDATE,USAGE'))
-           OR EXISTS (SELECT FROM pg_type WHERE typnamespace = v_schema
-                      AND has_type_privilege(v_role.oid, oid, 'USAGE')) THEN
-            RAISE EXCEPTION 'У роли % остался доступ к последовательности или типу etl', v_role.rolname;
-        END IF;
-        SELECT oid INTO v_proc FROM pg_proc WHERE pronamespace = v_schema
-          AND has_function_privilege(v_role.oid, oid, 'EXECUTE')
-          AND (NOT v_role.active OR oid <> ALL(v_api)
-               OR has_function_privilege(v_role.oid, oid, 'EXECUTE WITH GRANT OPTION')) LIMIT 1;
-        IF v_proc IS NOT NULL THEN
-            RAISE EXCEPTION 'У роли % осталось EXECUTE на %. Проверьте членство в ролях.', v_role.rolname, v_proc;
-        END IF;
-    END LOOP;
-    IF v_change THEN
-        -- При смене только исполнителя передача владения не нужна. Но даже
-        -- тогда его логин с SET без INHERIT может сделать ранее разрешённое
-        -- представление недоступным по правилу validate_local_view.
-        IF v_owner <> v_runner AND EXISTS (
-            SELECT FROM etl.table_config f
-            JOIN pg_class c ON c.oid = f.source AND c.relkind IN ('v','m')
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            CROSS JOIN pg_roles a
-            WHERE f.direction = 'pg2oracle' AND NOT a.rolsuper
-              AND pg_has_role(a.oid, v_runner, 'MEMBER')
-              AND pg_has_role(a.oid, n.nspowner, 'MEMBER')
-        ) THEN
-            RAISE EXCEPTION 'Исполнитель % или его логин входит в роль владельца схемы представления', p_runner;
-        END IF;
-        UPDATE etl.core_version SET role_mode = CASE WHEN v_owner = v_runner THEN 'single' ELSE 'split' END,
-            owner_role = current_user, runner_role = p_runner WHERE singleton;
+    -- REVOKE на таблицы не должен оставлять доступ через отдельную колонку.
+    IF EXISTS (SELECT FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid,
+                      aclexplode(a.attacl) g WHERE c.relnamespace = 'etl'::regnamespace AND g.grantee = 0) THEN
+        RAISE EXCEPTION 'У PUBLIC остались права на колонки схемы etl';
     END IF;
 END;
 $privileges$;
 
-CALL pg_temp.etl_apply_privileges(:'etl_runner'::text);
-DROP PROCEDURE pg_temp.etl_apply_privileges(text);
+CALL pg_temp.etl_apply_privileges();
+DROP PROCEDURE pg_temp.etl_apply_privileges();
 DROP FUNCTION pg_temp.etl_step_procedures();
 
-SELECT CASE WHEN pg_catalog.current_setting('role') <> :'etl_original_role'
-            THEN pg_catalog.set_config('role', :'etl_original_role', true) END AS etl_original_role,
-       pg_catalog.set_config('quote_all_identifiers', :'etl_original_quote', true) AS etl_original_quote,
+SELECT pg_catalog.set_config('quote_all_identifiers', :'etl_original_quote', true) AS etl_original_quote,
        pg_catalog.set_config('search_path', :'etl_original_path', true) AS etl_original_path \gset

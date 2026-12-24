@@ -1,5 +1,6 @@
+\set lab_etl_login airflow_fdw
 SELECT current_database() = 'dwh' AS dwh,
-       current_database() = 'dwh' AND NOT :{?prepare_only} AS register_fixtures,
+
        current_database() <> :'db' OR system_identifier::text IS DISTINCT FROM :'installation' AS wrong_db
 FROM pg_catalog.pg_control_system()
 \gset
@@ -28,72 +29,87 @@ FROM pg_catalog.pg_control_system()
   \set filter_schemas '["filter_billing"]'
 \endif
 
+\getenv app APP_SCHEMA
+\getenv src READ_SCHEMA
+\getenv dst WRITE_SCHEMA
+\getenv ora LAB_OWNER
+
+-- Сеанс администратора готовит схемы, FDW-серверы и права.
 BEGIN;
-\if :{?prepare_only}
-  \ir prepare.psql
-\else
-  \set lab_upgrade false
-  \if :{?matrix}
-    -- В матрице SQL init повторяется при каждом prepare(). Установщик
-    -- и проверка маршрутов должны откатываться вместе при подмене.
-    \ir prepare.psql
-    \if :dwh
-      \set single_user_mode true
-      \set etl_runner airflow_fdw
-      SET LOCAL SESSION AUTHORIZATION airflow_fdw;
-    \else
-      SET LOCAL SESSION AUTHORIZATION r10_analytics_admin;
-    \endif
-  \endif
-  \i /etl/01_schema.sql
-  \i /etl/02_load_oracle2pg.sql
-  \i /etl/03_load_pg2oracle.sql
-  \i /etl/04_retention.sql
-  -- Сохраняем прямой USAGE прежних стендов. В Р12 admin находит владельца
-  -- в каталогах и переходит в его роль до обращения к объектам схемы etl.
-  \if :{?matrix}
-    SET LOCAL SESSION AUTHORIZATION DEFAULT;
-  \elif :dwh
-    GRANT USAGE ON SCHEMA etl TO r10_crm_admin, r10_billing_admin, "R10 odd@:#? admin";
-  \else
-    GRANT USAGE ON SCHEMA etl TO r10_analytics_admin;
-  \endif
-\endif
 CREATE EXTENSION IF NOT EXISTS oracle_fdw;
 SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', d.objid::regprocedure)
 FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
 WHERE d.classid = 'pg_proc'::regclass AND d.refclassid = 'pg_extension'::regclass
   AND e.extname = 'oracle_fdw' AND d.deptype = 'e'
 \gexec
-GRANT EXECUTE ON FUNCTION public.oracle_close_connections() TO :"etl_owner";
+GRANT EXECUTE ON FUNCTION public.oracle_close_connections() TO :"lab_etl_login";
 
 -- Все пароли Oracle тестовые, mappings только для владельца ядра.
 CREATE SERVER IF NOT EXISTS billing_read FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
-CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER billing_read
+CREATE USER MAPPING IF NOT EXISTS FOR :"lab_etl_login" SERVER billing_read
     OPTIONS (user 'BILLING_READER', password 'TestBillRead');
-GRANT USAGE ON FOREIGN SERVER billing_read TO :"etl_owner";
-CREATE SCHEMA IF NOT EXISTS oracle_billing AUTHORIZATION :"etl_owner";
-CREATE SCHEMA IF NOT EXISTS filter_billing AUTHORIZATION :"etl_owner";
+GRANT USAGE ON FOREIGN SERVER billing_read TO :"lab_etl_login";
+CREATE SCHEMA IF NOT EXISTS oracle_billing AUTHORIZATION :"lab_etl_login";
+CREATE SCHEMA IF NOT EXISTS filter_billing AUTHORIZATION :"lab_etl_login";
 CREATE SCHEMA IF NOT EXISTS billing AUTHORIZATION app_owner;
-GRANT USAGE ON SCHEMA billing TO :"etl_owner";
+GRANT USAGE ON SCHEMA billing TO :"lab_etl_login";
 
 \if :dwh
   CREATE SERVER IF NOT EXISTS crm_read FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
   CREATE SERVER IF NOT EXISTS crm_write FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
   CREATE SERVER IF NOT EXISTS billing_write FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver :'dbserver');
-  CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER crm_read
+  CREATE USER MAPPING IF NOT EXISTS FOR :"lab_etl_login" SERVER crm_read
       OPTIONS (user 'CRM_READER', password 'TestCrmRead');
-  CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER crm_write
+  CREATE USER MAPPING IF NOT EXISTS FOR :"lab_etl_login" SERVER crm_write
       OPTIONS (user 'CRM_WRITER', password 'TestCrmWrite');
-  CREATE USER MAPPING IF NOT EXISTS FOR :"etl_owner" SERVER billing_write
+  CREATE USER MAPPING IF NOT EXISTS FOR :"lab_etl_login" SERVER billing_write
       OPTIONS (user 'BILLING_WRITER', password 'TestBillWrite');
-  GRANT USAGE ON FOREIGN SERVER crm_read, crm_write, billing_write TO :"etl_owner";
-  CREATE SCHEMA IF NOT EXISTS oracle_crm AUTHORIZATION :"etl_owner";
-  CREATE SCHEMA IF NOT EXISTS filter_crm AUTHORIZATION :"etl_owner";
+  GRANT USAGE ON FOREIGN SERVER crm_read, crm_write, billing_write TO :"lab_etl_login";
+  CREATE SCHEMA IF NOT EXISTS oracle_crm AUTHORIZATION :"lab_etl_login";
+  CREATE SCHEMA IF NOT EXISTS filter_crm AUTHORIZATION :"lab_etl_login";
   CREATE SCHEMA IF NOT EXISTS crm AUTHORIZATION app_owner;
-  GRANT USAGE ON SCHEMA crm TO :"etl_owner";
+  GRANT USAGE ON SCHEMA crm TO :"lab_etl_login";
 
-  SET LOCAL ROLE :"etl_owner";
+\endif
+\if :dwh
+  \ir lab-admin.sql
+\else
+  -- В analytics проверяем установку владельцем в подготовленной схеме.
+  CREATE SCHEMA IF NOT EXISTS etl AUTHORIZATION :"lab_etl_login";
+\endif
+COMMIT;
+
+\connect - app_owner
+BEGIN;
+\if :dwh
+  CREATE TABLE IF NOT EXISTS crm.clients (id int PRIMARY KEY, label text, updated_at timestamp);
+  CREATE TABLE IF NOT EXISTS crm.products (LIKE crm.clients INCLUDING ALL);
+  CREATE TABLE IF NOT EXISTS crm.orders (LIKE crm.clients INCLUDING ALL);
+  CREATE TABLE IF NOT EXISTS billing.clients (LIKE crm.clients INCLUDING ALL);
+  CREATE TABLE IF NOT EXISTS crm.results (LIKE crm.clients INCLUDING ALL);
+  CREATE TABLE IF NOT EXISTS billing.balances (LIKE crm.clients INCLUDING ALL);
+  GRANT SELECT, INSERT, UPDATE, DELETE ON crm.clients TO :"lab_etl_login";
+  GRANT SELECT, INSERT, UPDATE ON crm.products, crm.orders, billing.clients TO :"lab_etl_login";
+  GRANT SELECT ON crm.results, billing.balances TO :"lab_etl_login";
+  CREATE TABLE IF NOT EXISTS billing.lab_seed (id int PRIMARY KEY);
+  SELECT NOT EXISTS (SELECT FROM billing.lab_seed WHERE id=1) AS seed \gset
+  \if :seed
+    INSERT INTO crm.results VALUES (31, 'ash', '2026-01-07'), (32, 'elm', '2026-01-08');
+    INSERT INTO billing.balances VALUES (41, 'bay', '2026-01-09'), (42, 'sea', '2026-01-10');
+    INSERT INTO billing.lab_seed VALUES (1);
+  \endif
+  \ir lab-app.sql
+\else
+  CREATE TABLE IF NOT EXISTS billing.payments (payment_id int PRIMARY KEY, label text, updated_at timestamp);
+  GRANT SELECT, INSERT, UPDATE ON billing.payments TO :"lab_etl_login";
+\endif
+COMMIT;
+
+-- Владелец подключается напрямую. SQL ядра и регистрация фикстур
+-- используют одну транзакцию вместе со сверкой привязок.
+\connect - airflow_fdw
+BEGIN;
+\if :dwh
   CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.clients (id int, label text, updated_at timestamp)
       SERVER crm_read OPTIONS (schema 'R10_CRM', table 'CLIENTS');
   CREATE FOREIGN TABLE IF NOT EXISTS oracle_crm.products (id int, label text, updated_at timestamp)
@@ -110,39 +126,12 @@ GRANT USAGE ON SCHEMA billing TO :"etl_owner";
   ) SERVER billing_write OPTIONS (schema 'R10_BILLING', table 'BALANCES');
   CREATE OR REPLACE VIEW filter_crm.clients AS SELECT * FROM oracle_crm.clients WHERE id > 1;
   CREATE OR REPLACE VIEW filter_billing.clients AS SELECT * FROM oracle_billing.clients WHERE id > 11;
-
-  SET LOCAL ROLE app_owner;
-  CREATE TABLE IF NOT EXISTS crm.clients (id int PRIMARY KEY, label text, updated_at timestamp);
-  CREATE TABLE IF NOT EXISTS crm.products (LIKE crm.clients INCLUDING ALL);
-  CREATE TABLE IF NOT EXISTS crm.orders (LIKE crm.clients INCLUDING ALL);
-  CREATE TABLE IF NOT EXISTS billing.clients (LIKE crm.clients INCLUDING ALL);
-  CREATE TABLE IF NOT EXISTS crm.results (LIKE crm.clients INCLUDING ALL);
-  CREATE TABLE IF NOT EXISTS billing.balances (LIKE crm.clients INCLUDING ALL);
-  GRANT SELECT, INSERT, UPDATE, DELETE ON crm.clients TO :"etl_owner";
-  GRANT SELECT, INSERT, UPDATE ON crm.products, crm.orders, billing.clients TO :"etl_owner";
-  GRANT SELECT ON crm.results, billing.balances TO :"etl_owner";
-  CREATE TABLE IF NOT EXISTS billing.lab_seed (id int PRIMARY KEY);
-  SELECT NOT EXISTS (SELECT FROM billing.lab_seed WHERE id=1) AS seed \gset
-  \if :seed
-    INSERT INTO crm.results VALUES (31, 'ash', '2026-01-07'), (32, 'elm', '2026-01-08');
-    INSERT INTO billing.balances VALUES (41, 'bay', '2026-01-09'), (42, 'sea', '2026-01-10');
-    INSERT INTO billing.lab_seed VALUES (1);
-  \endif
+  \ir lab-foreign.sql
 \else
-  SET LOCAL ROLE :"etl_owner";
   CREATE FOREIGN TABLE IF NOT EXISTS oracle_billing.payments (payment_id int, label text, updated_at timestamp)
       SERVER billing_read OPTIONS (schema 'R10_BILLING', table 'PAYMENTS');
   CREATE OR REPLACE VIEW filter_billing.payments AS SELECT * FROM oracle_billing.payments WHERE payment_id > 21;
-  SET LOCAL ROLE app_owner;
-  CREATE TABLE IF NOT EXISTS billing.payments (payment_id int PRIMARY KEY, label text, updated_at timestamp);
-  GRANT SELECT, INSERT, UPDATE ON billing.payments TO :"etl_owner";
 \endif
-RESET ROLE;
-
-\if :lab_upgrade
-  \ir upgrade.psql
-\endif
-
 -- IF NOT EXISTS сохраняет и неверную привязку. Проверяем сервер, mapping
 -- и удалённый объект без печати опций и без доступа к рабочим строкам.
 WITH expected(db, rel, srv, remote_owner, remote_name, mapping) AS (
@@ -153,26 +142,34 @@ WITH expected(db, rel, srv, remote_owner, remote_name, mapping) AS (
          ('dwh', 'oracle_crm.results', 'crm_write', 'R10_CRM', 'RESULTS', 'CRM_WRITER'),
          ('dwh', 'oracle_billing.balances', 'billing_write', 'R10_BILLING', 'BALANCES', 'BILLING_WRITER'),
          ('analytics', 'oracle_billing.payments', 'billing_read', 'R10_BILLING', 'PAYMENTS', 'BILLING_READER')
-),
-owners(name) AS (
-  SELECT :'etl_owner' UNION ALL SELECT 'airflow_fdw' WHERE :'lab_upgrade'::boolean
 )
 SELECT EXISTS (
-  SELECT FROM expected e CROSS JOIN owners o WHERE e.db=current_database() AND NOT EXISTS (
+  SELECT FROM expected e WHERE e.db=current_database() AND NOT EXISTS (
     SELECT FROM pg_foreign_table t JOIN pg_foreign_server s ON s.oid=t.ftserver
     JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw
-    JOIN pg_user_mapping m ON m.umserver=s.oid
+    JOIN pg_user_mappings m ON m.srvid=s.oid
     WHERE t.ftrelid=to_regclass(e.rel) AND s.srvname=e.srv AND w.fdwname='oracle_fdw'
       AND ('dbserver=' || :'dbserver')=ANY(s.srvoptions)
       AND ('schema=' || e.remote_owner)=ANY(t.ftoptions)
       AND ('table=' || e.remote_name)=ANY(t.ftoptions)
-      AND m.umuser=format('%I', o.name)::regrole AND ('user=' || e.mapping)=ANY(m.umoptions)
+      AND m.umuser=current_user::regrole AND ('user=' || e.mapping)=ANY(m.umoptions)
   )
 ) AS wrong_binding \gset
 \if :wrong_binding
   DO $$ BEGIN RAISE EXCEPTION 'Проверьте привязки oracle_fdw на тестовом томе'; END $$;
 \endif
-\if :register_fixtures
-  \ir lab.sql
+\if :{?prepare_only}
+\else
+  \i /etl/01_schema.sql
+  \i /etl/02_load_oracle2pg.sql
+  \i /etl/03_load_pg2oracle.sql
+  \i /etl/04_retention.sql
+  \getenv lab_pdb LAB_PDB
+  -- Эталонный адрес известен из описания стенда независимо от srvoptions.
+  SELECT etl.confirm_oracle_server(srv, 'xe_dev', :'lab_pdb', :'dbserver')
+  FROM (SELECT DISTINCT unnest(read_servers || write_servers) AS srv FROM etl.oracle_policy) servers;
+  \if :dwh
+    \ir lab.sql
+  \endif
 \endif
 COMMIT;

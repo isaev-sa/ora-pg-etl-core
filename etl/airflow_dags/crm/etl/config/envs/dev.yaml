@@ -1,13 +1,3 @@
 postgres:
   dwh:
-    conn_id: pg_crm_dev
-    admin_conn_id: pg_crm_dev_admin
-
-integrations:
-  - id: crm__clients
-    enabled: true
-    schedule: "0 9 * * *"
-    retention_interval: 3 days
-    retention_batch: 1000
-  - id: crm__export_results
-    enabled: true
+    conn_id: pg_dwh_dev

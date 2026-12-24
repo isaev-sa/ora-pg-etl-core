@@ -26,7 +26,7 @@ ora_pg_etl/                     общий код, служебные DAG и э�
 crm/etl/
 ├── dag_crm_etl.py              одна фабрика на проект
 └── config/
-    ├── integrations.base.yaml  список потоков для всех сред
+    ├── flows/                 один файл на поток
     └── envs/
         ├── dev.yaml            подключения и изменения для DEV
         ├── stage.yaml          для STAGE
@@ -40,7 +40,7 @@ PostgreSQL выполняет загрузку, хранит состояние 
 
 | Служебный DAG | Что делает |
 |---|---|
-| `ora_pg_etl_sync` | Каждую минуту проверяет изменения и регистрирует их по группам «проект и БД» |
+| `ora_pg_etl_sync` | Каждую минуту проверяет изменения и регистрирует их отдельно по ID |
 | `ora_pg_etl_admin` | По запросу оператора проверяет конфигурацию, готовит DDL, выполняет ручную регистрацию или сверку |
 | `ora_pg_etl_retention` | В 03:00 по Москве очищает локальные приёмники с правилом хранения |
 
@@ -57,22 +57,23 @@ PostgreSQL выполняет загрузку, хранит состояние 
 
 ### State-incremental
 
-**1. Добавьте запись** в конец списка `crm/etl/config/integrations.base.yaml`.
+**1. Создайте файл** `crm/etl/config/flows/crm__orders.yaml`.
 Оставьте поток выключенным по умолчанию, чтобы его случайно не запланировали
 в STAGE и PROD.
 
+Файл `flows/crm__orders.yaml`.
+
 ```yaml
-- id: crm__orders
-  postgres: dwh
-  direction: oracle2pg
-  source: oracle_crm.orders
-  target: crm.orders
-  profile: State-incremental
-  key_cols: [id]
-  watermark_col: updated_at
-  schedule: "0 * * * *"
-  timezone: Europe/Moscow
-  enabled: false
+postgres: dwh
+direction: oracle2pg
+source: oracle_crm.orders
+target: crm.orders
+profile: State-incremental
+key_cols: [id]
+watermark_col: updated_at
+schedule: "0 * * * *"
+timezone: Europe/Moscow
+enabled: false
 ```
 
 Ядро читает изменения по `updated_at`, добавляет новые заказы и обновляет
@@ -80,25 +81,12 @@ PostgreSQL выполняет загрузку, хранит состояние 
 исчез из источника, его строка в приёмнике остаётся, пока не включена
 [сверка удалений](#сверка-удалений-по-ключу).
 
-**2. Включите поток в DEV.** В `crm/etl/config/envs/dev.yaml` добавьте
-только последние две строки примера в существующий список `integrations`.
-Сохраните другие потоки и подключения. Так выглядит файл демопроекта после правки.
+**2. Включите поток в DEV.** Добавьте в тот же файл следующий раздел.
+Подключение `dwh` уже описано в `crm/etl/config/envs/dev.yaml`.
 
 ```yaml
-postgres:
-  dwh:
-    conn_id: pg_crm_dev
-    admin_conn_id: pg_crm_dev_admin
-
-integrations:
-  - id: crm__clients
-    enabled: true
-    schedule: "0 9 * * *"
-    retention_interval: 3 days
-    retention_batch: 1000
-  - id: crm__export_results
-    enabled: true
-  - id: crm__orders
+envs:
+  DEV:
     enabled: true
 ```
 
@@ -127,68 +115,32 @@ python -m ora_pg_etl.core.scripts.check --offline
 и `PROD` соответствуют файлам `dev.yaml`, `stage.yaml` и `prod.yaml`.
 Передавать среду через параметры запуска нельзя.
 
-Базовый файл — список записей. Объявите в нём каждый поток один раз с полным
-`id` и логическим именем `postgres`. Файл среды — словарь с двумя обязательными
-разделами `postgres` и `integrations`.
+Имя файла без расширения задаёт полный ID. Внутри задайте базовые поля и
+необязательные переопределения `envs`. В файле среды оставьте только подключения.
 
 | Поле файла среды | Тип и назначение |
 |---|---|
 | `postgres` | Словарь логических БД с идентификаторами Airflow Connections |
-| `postgres.<БД>.role_mode` | Строка, `split` по умолчанию или явно выбранный `single` |
-| `postgres.<БД>.conn_id` | Строка, подключение для загрузки и очистки. В `single` используется для всех операций |
-| `postgres.<БД>.admin_conn_id` | Строка, отдельное подключение для регистрации и проверки. Обязательно в `split`, запрещено в `single` |
-| `integrations` | Список изменений по полному `id`. Если изменений нет, укажите `integrations: []` |
-
-Ниже показан только раздел `postgres` из
-[файла Billing для STAGE](../billing/etl/config/envs/stage.yaml).
-В `dwh` пользователи загрузки и регистрации разделены.
-В `analytics` все операции выполняет владелец ядра `airflow_fdw`.
+| `postgres.<БД>.conn_id` | ID общего Connection для всех проектов одной физической БД |
 
 ```yaml
 postgres:
   dwh:
-    conn_id: pg_billing_stage
-    admin_conn_id: pg_billing_stage_admin
+    conn_id: pg_dwh_stage
   analytics:
-    role_mode: single
     conn_id: pg_analytics_stage
 ```
 
-Режим задаётся при установке ядра в физическую БД. Согласуйте его с
-доверенной командой для всех проектов и логических имён той же БД.
-Под каждым логином Airflow выполните запрос для своей среды.
-
-```sql
-SELECT system_identifier::text AS installation, current_database() AS "database"
-FROM pg_catalog.pg_control_system();
-```
-
-В `policy.json` запишите оба значения строками. Все БД одного кластера
-имеют общий `installation`. Имя `postgres` берётся из YAML. Демонстрационные
-идентификаторы замените фактическими перед первым запуском.
-
-В [демополитике](policy.json) для каждой записи `split` указаны два ID
-и отпечатки `runner_sha256` и `admin_sha256`. В разных проектах одной БД
-пары могут различаться. Если `pg_billing_stage` и `pg_billing_stage_admin`
-ведут к одному логину, проверка отклонит пару даже при разных ID.
-Пропуск `admin_conn_id` без явного `role_mode: single` тоже вызовет ошибку.
-
-В `single` все проекты одной БД используют один Connection и логин.
-В политике укажите `role_mode: single`, `conn_id` и `login_sha256` вместо
-полей пары. В обоих режимах вычисляйте SHA-256 точного имени логина
-в UTF-8. Запишите отпечаток в виде 64 строчных шестнадцатеричных цифр.
-Схемы и разрешённые маршруты
-чтения и записи по-прежнему задаются для каждого проекта отдельно.
-
-**В `single` исполнитель может изменять конфигурацию, состояние и журнал.**
-Доступ к Connection, его секретам и запуску кода с этими правами разрешайте
-только доверенным администраторам ядра. Смена режима требует повторной
-регистрации, проверки и ручного включения затронутых DAG.
+[Политика](policy.json) указывает тот же ID и `login_sha256`.
+Устаревшие `role_mode` и `admin_conn_id` отклоняются. Используйте
+[инструкцию подключения](../../../docs/airflow-dags.md#доступ-к-подключениям).
+Доступ к Connection разрешён доверенной команде. При изменении регистрации
+требуются проверка и ручное включение затронутых DAG.
 
 Фабрика накладывает поля выбранной среды поверх базы. Пропущенное поле
 наследуется, указанный список заменяется целиком. В примере `crm__orders`
 наследует расписание из базы, а `crm__clients` получает своё расписание DEV.
-Новый ID только в файле среды, повтор ID в одном списке или повтор ключа
+Поле `id` внутри файла, неверное имя среды или повтор ключа
 в словаре приведёт к ошибке. В записи потока нельзя задавать `postgres_conn_id`.
 
 Возьмите имена БД и подключений из согласованной политики. В ней допустимы
@@ -218,20 +170,21 @@ FROM pg_catalog.pg_control_system();
 
 ### State-full
 
-Эта запись **уже есть** в базовом файле CRM. Она выгружает данные из
+Эта запись **уже есть** в проекте CRM. Она выгружает данные из
 локальной таблицы в Oracle через внешнюю таблицу. Второй раз её не добавляйте.
 
+Файл `flows/crm__export_results.yaml`.
+
 ```yaml
-- id: crm__export_results
-  postgres: dwh
-  direction: pg2oracle
-  source: crm.results
-  target: oracle_crm.results
-  profile: State-full
-  key_cols: [id]
-  schedule: "0 6 * * *"
-  timezone: Europe/Moscow
-  enabled: false
+postgres: dwh
+direction: pg2oracle
+source: crm.results
+target: oracle_crm.results
+profile: State-full
+key_cols: [id]
+schedule: "0 6 * * *"
+timezone: Europe/Moscow
+enabled: false
 ```
 
 В каждом полном снимке ключ должен быть уникален. Повтор неизменившегося
@@ -241,17 +194,18 @@ FROM pg_catalog.pg_control_system();
 
 ### State-replace
 
+Файл `flows/crm__product_catalog.yaml`.
+
 ```yaml
-- id: crm__product_catalog
-  postgres: dwh
-  direction: oracle2pg
-  source: oracle_crm.products
-  target: crm.product_catalog
-  profile: State-replace
-  load_cols: [id, label]
-  schedule: "0 4 * * *"
-  timezone: Europe/Moscow
-  enabled: false
+postgres: dwh
+direction: oracle2pg
+source: oracle_crm.products
+target: crm.product_catalog
+profile: State-replace
+load_cols: [id, label]
+schedule: "0 4 * * *"
+timezone: Europe/Moscow
+enabled: false
 ```
 
 **Успешный пустой снимок очистит приёмник.** Каждый запуск удаляет все
@@ -261,25 +215,47 @@ FROM pg_catalog.pg_control_system();
 
 При экспорте в Oracle для этого профиля можно задать в `source`
 [локальное представление](../../README.md#локальные-представления-для-выгрузки-в-oracle),
-например `crm.v_export_results`. Согласуйте с администратором схему с именем
-проекта и запрос с `ONLY` для каждой таблицы. Для `MATERIALIZED VIEW`
+например `reporting.v_devices`. Согласуйте схему `reporting` в `sources`
+и доступ владельца ядра к представлению. Допускаются вложенные VIEW
+разных владельцев. Сверьте полноту выборки с учётом RLS. Для `MATERIALIZED VIEW`
 договоритесь с владельцем об обновлении до выгрузки. Ядро берёт сохранённые
 данные. После `WITH NO DATA` загрузка прервётся до удаления.
 
-### Event-append
+Для выделенной Oracle-таблицы можно включить `oracle_bulk_delete`.
+Ниже приведён пример YAML для уже подтверждённого маршрута. Используйте
+его вместо прежнего описания только после миграции данных потока и
+[подготовки прав и точной цели](../../README.md#массовое-удаление-при-замене-снимка-в-oracle).
 
 ```yaml
-- id: crm__events
-  postgres: dwh
-  direction: oracle2pg
-  source: oracle_crm.events
-  target: crm.events
-  profile: Event-append
-  watermark_col: occurred_at
-  safety_lag: 0
-  schedule: "*/10 * * * *"
-  timezone: Europe/Moscow
-  enabled: false
+postgres: dwh
+direction: pg2oracle
+source: crm.results
+target: oracle_crm.results
+profile: State-replace
+oracle_bulk_delete: true
+schedule: "0 6 * * *"
+timezone: Europe/Moscow
+enabled: false
+```
+
+Значение по умолчанию `false` использует PK Oracle и `key` на всех его
+колонках. Смена флага требует регистрации и ручного включения DAG.
+
+### Event-append
+
+Файл `flows/crm__events.yaml`.
+
+```yaml
+postgres: dwh
+direction: oracle2pg
+source: oracle_crm.events
+target: crm.events
+profile: Event-append
+watermark_col: occurred_at
+safety_lag: 0
+schedule: "*/10 * * * *"
+timezone: Europe/Moscow
+enabled: false
 ```
 
 Используйте источник, в который события только добавляют. Ядро вставляет
@@ -291,16 +267,17 @@ FROM pg_catalog.pg_control_system();
 
 ### History-diff
 
+Файл `flows/crm__client_versions.yaml`.
+
 ```yaml
-- id: crm__client_versions
-  postgres: dwh
-  direction: oracle2pg
-  source: oracle_crm.clients
-  target: crm.client_versions
-  profile: History-diff
-  schedule: "0 1 * * *"
-  timezone: Europe/Moscow
-  enabled: false
+postgres: dwh
+direction: oracle2pg
+source: oracle_crm.clients
+target: crm.client_versions
+profile: History-diff
+schedule: "0 1 * * *"
+timezone: Europe/Moscow
+enabled: false
 ```
 
 Ядро сравнивает хеши **всех колонок источника**, включая поля вне
@@ -311,16 +288,17 @@ FROM pg_catalog.pg_control_system();
 
 ### History-generation
 
+Файл `flows/crm__daily_orders.yaml`.
+
 ```yaml
-- id: crm__daily_orders
-  postgres: dwh
-  direction: oracle2pg
-  source: oracle_crm.orders
-  target: crm.daily_orders
-  profile: History-generation
-  schedule: "0 0 * * *"
-  timezone: Europe/Moscow
-  enabled: false
+postgres: dwh
+direction: oracle2pg
+source: oracle_crm.orders
+target: crm.daily_orders
+profile: History-generation
+schedule: "0 0 * * *"
+timezone: Europe/Moscow
+enabled: false
 ```
 
 Выделите отдельный приёмник с колонками `load_id bigint` и `loaded_at timestamptz`.
@@ -334,8 +312,8 @@ FROM pg_catalog.pg_control_system();
 [Имена и расписание](#имена-и-расписание) · [Колонки и инкремент](#колонки-и-граница-инкремента) ·
 [Сверка удалений](#сверка-удалений-по-ключу) · [Очистка](#очистка-по-сроку-хранения) · [Режимы профиля](#режимы-профиля)
 
-Поля `id` и `postgres` обязательны в базе. Наличие остальных обязательных
-полей проверяется после объединения с [файлом среды](#настройки-окружений).
+Поле `postgres` обязательно в базе. Наличие остальных обязательных
+полей проверяется после объединения с [полями выбранной среды](#настройки-окружений).
 Чтобы очистить унаследованное значение, укажите в переопределении `null`,
 если поле это допускает.
 
@@ -343,7 +321,7 @@ FROM pg_catalog.pg_control_system();
 
 | Поле | Тип | Обязательно или по умолчанию | Правило и пример |
 |---|---|---|---|
-| `id` | Строка | В каждой записи | Полный ID `<project>__<flow_id>`, например `crm__orders`. Проект совпадает с именем каталога |
+| Имя файла без `.yaml` | Строка | Для каждого потока | Полный ID `<project>__<flow_id>`, например `crm__orders`. Проект совпадает с именем каталога |
 | `postgres` | Строка | В базе | Логическая БД из словаря среды, например `dwh` |
 | `direction` | Строка | `oracle2pg` | `oracle2pg` для импорта из Oracle, `pg2oracle` для экспорта |
 | `source` | Строка | Да | При импорте внешняя таблица или разрешённое фильтрующее представление, например `oracle_crm.orders`. При экспорте локальная таблица, для [State-replace](#state-replace) также VIEW или MATERIALIZED VIEW |
@@ -444,6 +422,8 @@ delete_check_period_mode: calendar_month
 | `delete_check_col` | `null` | Переносимая колонка приёмника типа `date`, `timestamp` или `timestamptz`. При явном `load_cols` включите её в список |
 | `delete_check_interval` | `null` | Положительный интервал, например `14 days` или `2 months`. Для `calendar_month` задайте целое число месяцев |
 | `delete_check_period_mode` | `rolling` | Скользящий период в UTC или `calendar_month` с начала месяца по Москве |
+| `delete_check_strategy` | `batches` | Поиск порциями до 500 полных ключей. Для `oracle2pg` с `State-incremental` и `by_key_period` доступен `range` |
+| `oracle_bulk_delete` | `false` | Один Oracle DELETE для подтверждённой выделенной цели `pg2oracle / State-replace` |
 
 Например, при старте 17 декабря в 12:00 UTC интервал `2 months` в режиме
 `rolling` начинается 17 октября в 12:00 UTC. В режиме `calendar_month`
@@ -451,22 +431,53 @@ delete_check_period_mode: calendar_month
 Обе границы включены. Строки с `NULL` и датой после начала запуска пропускаются.
 Тип `date` сравнивается по дням, `timestamp` трактуется в зоне расчёта.
 
-Период ограничивает только выбор кандидатов в приёмнике. Если у заказа в источнике
-изменили дату на более раннюю, его ключ по-прежнему защищает строку от удаления.
-Вставки и обновления выполняются по правилам профиля. Для возврата удалённой
-строки при инкрементальной загрузке её метка должна попасть в дельту.
+При `batches` период ограничивает выбор кандидатов в приёмнике, а каждый
+полный ключ ищется по всему отфильтрованному источнику. Если у заказа
+исправили дату, ключ без даты по-прежнему защищает существующую строку.
 
-При импорте из Oracle с `State-incremental` и `by_key_period` проверьте, что
-фильтр по всем частям ключа можно передать в Oracle. Если ключ вычисляется
-локальной функцией PostgreSQL, проверка плана при регистрации отклонит поток.
-Для числовых ключей используйте точные типы, например `bigint` или `numeric`.
-Округление в `real` или `double precision` может скрыть существующий ключ.
-Ограничения приведены в [инструкции по настройке](../../README.md#профили-и-параметры-yaml).
+При `range` дата периода должна входить в ключ. Например, у подготовленного
+источника заказов с независимой меткой изменения подойдёт такой YAML.
 
-Проверяйте число удалений в `etl.run_log.deleted`. Для отключения сверки в одной
-среде задайте `delete_check_mode: none`, обнулите колонку и интервал через `null`
-и верните `delete_check_period_mode: rolling`. Смена настройки требует проверки
-и ручного включения DAG. Через `dag_run.conf` менять режим сверки нельзя.
+```yaml
+profile: State-incremental
+key_cols: [id, order_date]
+watermark_col: updated_at
+delete_check_mode: by_key_period
+delete_check_col: order_date
+delete_check_interval: 2 months
+delete_check_period_mode: calendar_month
+delete_check_strategy: range
+```
+
+Ядро читает дельту по watermark, исключает её ключи из кандидатов и при
+непустом остатке запрашивает ключевые колонки источника за те же границы
+одним SELECT. План проверяется при регистрации и перед чтением. Обе границы
+и фильтр VIEW должны присутствовать в `Oracle query`. `oracle_fdw` 2.7.0 может
+добавить в физическую проекцию колонки, от которых зависит предикат VIEW.
+При сравнении стратегий записывайте фактическую проекцию `Oracle query`
+и объём передачи вместе с числом исполненных чтений. Время шагов смотрите в `etl.load_step_history` по `check_keys`, фактические
+удаления — в `etl.run_log.deleted`. Watermark меняется только по дельте.
+
+При обеих стратегиях ядро подтверждает фактические типы ключей по
+`SYS.ALL_TAB_COLUMNS` через mapping источника. Установщик создаёт служебную
+foreign table словаря для каждого разрешённого сервера чтения. Укажите
+схему и имя объекта Oracle в опциях source foreign table. Для фильтрующего
+VIEW используйте прямую проекцию каждой части ключа и `security_invoker`
+или владельца ядра как владельца VIEW. Колонки Oracle DATE и TIMESTAMP в ключе
+должны храниться как `timestamp without time zone` с достаточной точностью
+в FDW, VIEW и цели. Для числовых ключей используйте точные типы с достаточным
+диапазоном. Для ключа `VARCHAR2` требуются UTF-8 в PostgreSQL, совместимая
+кодировка Oracle-клиента, детерминированное сравнение и отключённое
+`strip_zeros`. Ключи `NVARCHAR2` отклоняются, поскольку точность передачи
+строковых литералов при поиске порциями не подтверждена. Усечение времени,
+зональные преобразования и округление ключа блокируют загрузку. Если ключи уже переносились с потерей точности, сверяйте
+и восстанавливайте их до включения удалений.
+
+Для отключения сверки в одной среде задайте `delete_check_mode: none`,
+обнулите колонку и интервал через `null`, верните `delete_check_period_mode:
+rolling` и `delete_check_strategy: batches`. Смена стратегии требует новой
+регистрации и ручного включения DAG. Стратегия задаётся в YAML или прямой
+регистрации SQL.
 
 ### Очистка по сроку хранения
 
@@ -518,7 +529,7 @@ delete_check_period_mode: calendar_month
 
 Сначала проверьте, какие поля переопределены в каждой среде. Например, чтобы
 перенести запуск `crm__clients` в DEV с 09:00 на 10:00, измените `schedule`
-в **существующей** записи `crm/etl/config/envs/dev.yaml` на `"0 10 * * *"`.
+в разделе `envs.DEV` файла `crm/etl/config/flows/crm__clients.yaml` на `"0 10 * * *"`.
 Изменение базового расписания на этот запуск не повлияет.
 
 | Изменение | Что произойдёт после доставки |
@@ -527,7 +538,7 @@ delete_check_period_mode: calendar_month
 | `load_cols`, `safety_lag`, параметры сверки удалений или хранения | Потребуются повторная регистрация, проверка и ручное включение. Для новых колонок оцените необходимость дозагрузки старых данных |
 | `enabled: false` | Загрузка и очистка потока остановятся. Состояние сохранится |
 | Возврат `enabled: true` | Дождитесь проверки и нового разбора DAG. Оператор снимает паузу вручную |
-| Удаление записи из базы и всех переопределений | Планирование прекратится. Регистрация, данные и история сохранятся |
+| Удаление файла потока | Планирование прекратится. Регистрация, данные и история сохранятся |
 
 **Отдельно согласуйте миграцию** при смене проекта, физической БД или маршрута.
 Если уже накоплено состояние, нельзя правкой YAML заменить источник, приёмник,
@@ -593,7 +604,7 @@ SELECT last_run_id, last_watermark FROM etl.table_state WHERE id = 'crm__orders'
 
 | Признак | Что делать |
 |---|---|
-| Ошибка YAML, неизвестный ID или БД | Ошибка блокирует весь проект. Проверьте файл и среду из сообщения, полный ID, отступы и раздел `postgres` |
+| Ошибка YAML, неизвестный ID или БД | Ошибка блокирует поток или все зависимые от повреждённого подключения потоки. Проверьте файл и среду из сообщения, полный ID, отступы и раздел `postgres` |
 | Ошибка политики или подключения | Сверьте с доверенной командой режим БД, подключения, схемы, направление и разрешённые объекты. Проверьте, что оператор выбрал допустимую среду |
 | DAG отсутствует | Проверьте доставку YAML, значение `enabled` после объединения и ошибки импорта фабрики. При ошибке общей политики или среды могут блокироваться все проекты |
 | В `ETL_SYNC` статус `busy` | Дождитесь следующего цикла. При повторении попросите оператора проверить занятость БД, активные задачи и незавершённую сверку |
@@ -630,7 +641,7 @@ SELECT last_run_id, last_watermark FROM etl.table_state WHERE id = 'crm__orders'
 
 - **Проект и среды.** Название проекта, полный ID потока, нужные среды и
   логическая БД. Для нового проекта запросите фабрику
-  `<project>/etl/dag_<project>_etl.py`, базовый YAML и три файла сред.
+  `<project>/etl/dag_<project>_etl.py`, каталог `config/flows` и три файла сред.
 - **Маршрут.** Направление, физическая БД PostgreSQL, схемы и таблицы,
   система Oracle, PDB, владелец и имя таблицы. Согласуйте режим и подключения
   для каждой среды, запросите разрешение в политике, сервер FDW, сопоставление

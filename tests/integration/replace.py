@@ -256,7 +256,7 @@ def check_views():
         INSERT INTO viewlab.sales VALUES (10,2,3),(10,2,3),(20,3,5),(30,4,8),(40,1,10);
         CREATE VIEW viewlab.daily AS {PROJECTION};
         CREATE MATERIALIZED VIEW viewlab.cached AS {PROJECTION};
-        CREATE VIEW viewlab.nested AS SELECT id, label FROM ONLY viewlab.items;
+        CREATE VIEW viewlab.nested AS {PROJECTION};
         GRANT USAGE ON SCHEMA viewlab TO :"owner";
         GRANT SELECT ON ALL TABLES IN SCHEMA viewlab TO :"owner";
         SET LOCAL ROLE :"owner";
@@ -315,11 +315,11 @@ def check_views():
         replace = 'SET ROLE :"app_owner"; CREATE OR REPLACE VIEW viewlab.daily AS '
         pg(replace + "SELECT id,label FROM ONLY viewlab.nested;")
         assert oid and pg(oid_query) == oid
-        _view_error(DAILY, "etl_view_dependency")
+        check_run(DAILY, filtered)
         pg(replace + PROJECTION.replace("> 10", "> 100") + ";")
         assert pg(oid_query) == oid
         check_run(DAILY, [])
-        print("same VIEW oid", oid, "nested rejected, empty snapshot committed")
+        print("same VIEW oid", oid, "nested accepted, empty snapshot committed")
         seed(CACHED)
         pg('SET ROLE :"app_owner"; UPDATE viewlab.items SET active=false; REFRESH MATERIALIZED VIEW viewlab.cached;')
         check_run(CACHED, [])

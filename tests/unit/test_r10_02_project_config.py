@@ -17,9 +17,9 @@ else:
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DB = {"conn_id": "runner", "admin_conn_id": "admin"}
+DB = {"conn_id": "runner"}
 ROW = BASE | {"enabled": False}
-ENV = {"postgres": {"dwh": DB}, "integrations": []}
+ENV = {"postgres": {"dwh": DB}}
 
 
 class Examples(unittest.TestCase):
@@ -30,13 +30,13 @@ class Examples(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp) / "crm/etl/config"
             (directory / "envs").mkdir(parents=True)
-            (directory / "integrations.base.yaml").write_text(base)
+            (directory / "flows").mkdir()
+            (directory / "flows/crm__orders.yaml").write_text(base)
             (directory / "envs/dev.yaml").write_text(override)
             flow, = load_project("crm", "DEV", directory)
             self.assertTrue(flow.table.enabled)
             self.assertEqual(flow.dag_id, "crm_load_orders")
             self.assertEqual(flow.table.load_mode, "incremental")
-            self.assertEqual(flow.admin_conn_id, "pg_crm_dev_admin")
 
     def test_autonomous(self):
         script = """
@@ -59,13 +59,20 @@ class Project(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.directory = self.write()
-        self.base = self.directory / "integrations.base.yaml"
+        self.base = self.directory / "flows/crm__demo.yaml"
         self.env = self.directory / "envs/dev.yaml"
 
     def write(self, project="crm", rows=(ROW,), override=ENV):
         directory = self.root / project / "etl/config"
         (directory / "envs").mkdir(exist_ok=True, parents=True)
-        (directory / "integrations.base.yaml").write_text(yaml.safe_dump(rows), encoding="utf-8")
+        folder = directory / "flows"
+        folder.mkdir(exist_ok=True)
+        for path in folder.glob("*.yaml"):
+            path.unlink()
+        for row in rows:
+            data = row.copy()
+            key = data.pop("id")
+            (folder / f"{key}.yaml").write_text(yaml.safe_dump(data))
         (directory / "envs/dev.yaml").write_text(yaml.safe_dump(override), encoding="utf-8")
         return directory
 
@@ -82,10 +89,10 @@ class Project(unittest.TestCase):
 
     def test_merge_postgres_and_null(self):
         custom = ROW | {"safety_lag": "1 hour", "load_cols": ["id"], "enabled": True}
-        self.write(rows=[custom, ROW | {"id": "crm__next"}], override={
-            "postgres": {"dwh": DB, "other": {"conn_id": "other", "admin_conn_id": "owner"}},
-            "integrations": [{"id": "crm__next", "enabled": True},
-                             {"id": "crm__demo", "enabled": False, "postgres": "other", "safety_lag": None}],
+        self.write(rows=[
+            custom | {"envs": {"DEV": dict(enabled=False, postgres="other", safety_lag=None)}},
+            ROW | {"id": "crm__next", "envs": {"DEV": {"enabled": True}}}], override={
+            "postgres": {"dwh": DB, "other": {"conn_id": "other"}},
         })
         first, second = self.read()
         self.assertEqual((first.table.id, second.table.id), ("crm__demo", "crm__next"))
@@ -93,8 +100,8 @@ class Project(unittest.TestCase):
         self.assertEqual(first.table.load_cols, ("id",))
         self.assertFalse(first.table.enabled)
         self.assertTrue(second.table.enabled)
-        self.assertEqual((first.postgres, first.planning.postgres_conn_id, first.admin_conn_id),
-                         ("other", "other", "owner"))
+        self.assertEqual((first.postgres, first.planning.postgres_conn_id),
+                         ("other", "other"))
         self.assertEqual(second.planning.postgres_conn_id, "runner")
 
     def test_profiles_and_disabled(self):
@@ -115,12 +122,12 @@ class Project(unittest.TestCase):
                            ("profile", "unknown"), ("enabled", None), ("postgres", None),
                            ("postgres_conn_id", "lab"), ("admin_conn_id", "admin"), ("password", "secret_marker")):
             with self.subTest(key=key):
-                self.write(override=ENV | {"integrations": [{"id": ROW["id"], key: value}]})
-                self.reject("dev.yaml", ROW["id"], key)
+                self.write(rows=[ROW | {"envs": {"DEV": {key: value}}}])
+                self.reject("flows/", ROW["id"], key)
         self.write(rows=[ROW | {"profile": "History-diff", "direction": "pg2oracle"}])
         self.reject(ROW["id"], "direction")
-        self.write(rows=[ROW | {"schedule": False}], override=ENV | {"integrations": [ROW]})
-        self.reject("integrations.base.yaml", ROW["id"], "schedule")
+        self.write(rows=[ROW | {"schedule": False}], override=ENV)
+        self.reject("flows/crm__demo.yaml", ROW["id"], "schedule")
 
     def test_invalid_routes_and_no_legacy_fallback(self):
         for field in DB:
@@ -131,56 +138,52 @@ class Project(unittest.TestCase):
             incomplete = {k: v for k, v in DB.items() if k != field}
             self.write(override=ENV | {"postgres": {"dwh": incomplete}})
             self.reject("dev.yaml", ROW["id"], field)
-        self.write(override=ENV | {"postgres": {"dwh": {"conn_id": "x" * 250, "admin_conn_id": "y" * 250}}})
-        self.assertEqual(len(self.read()[0].admin_conn_id), 250)
-        self.write(override=ENV | {"postgres": {"dwh": DB, "unused": {"conn_id": "runner"}}})
+        self.write(override=ENV | {"postgres": {"dwh": {"conn_id": "x" * 250}}})
+        self.assertEqual(len(self.read()[0].planning.postgres_conn_id), 250)
+        self.write(override=ENV | {"postgres": {"dwh": DB, "unused": {"conn_id": "runner", "admin_conn_id": "secret_marker"}}})
         self.reject("unused", "admin_conn_id")
         self.write(override=ENV | {"postgres": {}})
         self.reject("dev.yaml", "postgres", ROW["id"])
         self.write(rows=[{k: v for k, v in ROW.items() if k != "postgres"}],
-                   override=ENV | {"integrations": [ROW]})
-        self.reject("integrations.base.yaml", "postgres", ROW["id"])
+                   override=ENV)
+        self.reject("flows/crm__demo.yaml", "postgres", ROW["id"])
         self.write(rows=[ROW | {"postgres_conn_id": "lab"}])
         self.reject("postgres_conn_id")
 
     def test_invalid_structure_and_ids(self):
-        for override, field in (([], "словарь"), ({"postgres": {}}, "integrations"),
-                                ({"integrations": []}, "postgres"), (ENV | {"postgres": []}, "postgres"),
-                                (ENV | {"integrations": None}, "integrations"), (ENV | {"extra": 1}, "extra"),
-                                (ENV | {"integrations": [{"id": "crm__absent"}]}, "crm__absent"),
-                                (ENV | {"integrations": [ROW, ROW]}, "повтор id"),
+        for override, field in (([], "словарь"), ({"postgres": {}}, "postgres"),
+                                ({}, "postgres"), (ENV | {"postgres": []}, "postgres"),
+                                (ENV | {"integrations": []}, "перенесите"), (ENV | {"extra": 1}, "extra"),
                                 (ENV | {"postgres": {"dwh": DB | {"password": "secret_marker"}}}, "password"),
                                 (ENV | {"postgres": {True: DB}}, "postgres")):
-            with self.subTest(field=field):
-                self.write(override=override)
-                self.reject("dev.yaml", field)
-        for flow_id in (None, True, 123, [], "", "other__demo", "crm__", "demo", "crm__a/b", "crm__a b"):
-            with self.subTest(flow_id=flow_id):
-                self.write(rows=[ROW | {"id": flow_id}])
-                self.reject("integrations.base.yaml", "id")
-        self.write(rows=[ROW, ROW])
-        self.reject(ROW["id"], "повтор id")
+            self.write(override=override)
+            self.reject("dev.yaml", field)
+        for flow_id in ("", "other__demo", "crm__", "demo", "crm__a b"):
+            self.write(rows=[ROW | {"id": flow_id}])
+            self.reject("flows/", "id")
+        for extra in ({"envs": {"dev": {}}}, {"envs": {"QA": {}}}, {"envs": {"DEV": {"id": "new"}}}):
+            self.write(rows=[ROW | extra])
+            self.reject("неизвестное поле")
+        (self.directory / "integrations.base.yaml").write_text("[]")
+        self.reject("перенесите")
 
     def test_duplicates_syntax_and_tags(self):
         for data, expected in (
-            ("postgres: {}\n'postgres': {}\nintegrations: []", "повтор"),
-            ("postgres: {dwh: {}, 'dwh': {}}\nintegrations: []", "повтор"),
-            ("postgres: {dwh: {conn_id: a, conn_id: b}}\nintegrations: []", "повтор"),
-            ("postgres: {}\nintegrations: [{id: crm__demo, id: crm__demo}]", "повтор"),
-            ("postgres: {}\nintegrations: [{id: crm__demo, enabled: true, 'enabled': false}]", "повтор"),
-            ("postgres: {}\nintegrations: [{id: crm__demo, <<: {enabled: true}}]", "имя поля"),
-            ("postgres: !!python/object:builtins.dict {}\nintegrations: []", "словарь"),
-            ("postgres: {}\nintegrations: &rows [*rows]", "словарь"),
+            ("postgres: {}\n'postgres': {}", "повтор"),
+            ("postgres: {dwh: {}, 'dwh': {}}", "повтор"),
+            ("postgres: {dwh: {conn_id: a, conn_id: b}}", "повтор"),
+            ("postgres: !!python/object:builtins.dict {}", "словарь"),
             ("[secret_marker", "YAML"),
         ):
-            with self.subTest(data=data):
-                self.env.write_text(data, encoding="utf-8")
-                self.reject("dev.yaml", expected)
+            self.env.write_text(data)
+            self.reject("dev.yaml", expected)
         self.env.write_bytes(b"\xff")
         self.reject("dev.yaml", "UTF-8")
         self.write()
-        self.base.write_text("- id: crm__demo\n  postgres: dwh\n  postgres: other\n", encoding="utf-8")
-        self.reject("integrations.base.yaml", "повтор", "postgres")
+        for data, reason in (("postgres: dwh\npostgres: other\n", "повтор"),
+                             ("<<: {enabled: true}", "имя поля"), ("&rows [*rows]", "словарь")):
+            self.base.write_text(data)
+            self.reject("flows/", reason)
 
     def test_path_and_selected_environment(self):
         for env in (None, True, [], "", "dev", " DEV", "QA", "../DEV", "STAGE", "PROD"):

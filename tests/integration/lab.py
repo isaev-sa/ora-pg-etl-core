@@ -10,6 +10,11 @@ if not __debug__:
     raise SystemExit("Проверки требуют Python без -O и PYTHONOPTIMIZE")
 
 
+def compose(*args):
+    """Возвращает вывод Docker Compose для выделенного тестового проекта."""
+    return subprocess.check_output(["docker", "compose", *args], text=True, timeout=30).strip()
+
+
 def execute(service, *args, sql="", failure=False, stderr_log=None):
     """Возвращает вывод Compose, при необходимости сохраняет stderr даже при ошибке."""
     try:
@@ -32,15 +37,9 @@ def execute(service, *args, sql="", failure=False, stderr_log=None):
 # Переменные psql на этом соединении нужны для имён объектов в SQL-пробах.
 # Для установки ядра init открывает собственный сеанс с тремя массивами.
 PG_COMMAND = ["postgres", "bash", "-ec", """
-        # В single контрольные запреты проверяются на неиспользуемой etl_runner.
-        restricted=$ETL_RUNNER
-        runner_login=r10_crm
-        if [[ "$1" = dwh && "${R12_MODE:-}" = single ]]; then
-            ETL_OWNER=airflow_fdw ETL_RUNNER=airflow_fdw runner_login=airflow_fdw
-        fi
         PGTZ=UTC psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" \
-          -v ora="$LAB_OWNER" -v runner_login="$runner_login" \
-          -v app="$APP_SCHEMA" -v restricted="$restricted" -v runner="$ETL_RUNNER" -v owner="$ETL_OWNER" \
+          -v ora="$LAB_OWNER" -v runner_login="$ETL_OWNER" \
+          -v app="$APP_SCHEMA" -v restricted="$ETL_RESTRICTED" -v runner="$ETL_OWNER" -v owner="$ETL_OWNER" \
           -v src="$READ_SCHEMA" -v dst="$WRITE_SCHEMA" -v filt="$FILTER_SCHEMA" \
           -v app_owner="$APP_OWNER" -v rs="$READ_SERVER" -v ws="$WRITE_SERVER"
     """, "--", "dwh"]
@@ -250,7 +249,7 @@ def _check_snapshot(path):
 
 
 def main():
-    """Проверяет обе БД и обе роли Airflow без изменения данных или регистрации."""
+    """Проверяет обе БД и подключения Airflow без изменения данных или регистрации."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xe", action="store_true", help="дополнительный прогон на Oracle XE 21c")
     parser.add_argument("--snapshot", type=Path, help="сверить все пакеты с журналом specs/req.txt")
@@ -269,8 +268,7 @@ def main():
         counts = pg(sql, database=database).splitlines()
         print(database, dict(zip(sources, map(int, counts), strict=True)))
     probe = Path(__file__).with_name("lab_probe.py").read_text(encoding="utf-8")
-    for role in ("runner", "admin"):
-        print(execute("airflow", "python", "-", role, sql=probe))
+    print(execute("airflow", "python", "-", sql=probe))
 
 
 if __name__ == "__main__":

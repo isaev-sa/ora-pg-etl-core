@@ -36,32 +36,42 @@ CREATE OR REPLACE FUNCTION etl.confirm_oracle_target(
     p_id text, p_target oid, p_server text, p_schema text, p_table text
 )
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_source oid;
+    v_schema text;
+    v_name text;
 BEGIN
-    IF NOT EXISTS (
-        SELECT FROM etl.table_config c JOIN etl.oracle_routes r ON r.oid = c.target
-        WHERE c.id = p_id AND c.direction = 'pg2oracle' AND r.oid = p_target
-          AND r.server_name = p_server AND r.remote_schema = p_schema AND r.remote_table = p_table
-    ) THEN
+    -- В той же транзакции фиксируем проверенный источник. У таблиц
+    -- локальной привязки нет, в том числе после смены типа источника.
+    SELECT v.oid, n.nspname, v.relname INTO v_source, v_schema, v_name
+    FROM etl.table_config c JOIN etl.oracle_routes r ON r.oid = c.target
+    LEFT JOIN pg_class v ON v.oid = c.source AND v.relkind IN ('v','m')
+    LEFT JOIN pg_namespace n ON n.oid = v.relnamespace
+    WHERE c.id = p_id AND c.direction = 'pg2oracle' AND r.oid = p_target
+      AND r.server_name = p_server AND r.remote_schema = p_schema AND r.remote_table = p_table;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'Поток %: назначение oracle_fdw не совпадает с политикой', p_id
             USING CONSTRAINT = 'etl_oracle_binding';
     END IF;
-    INSERT INTO etl.oracle_bindings AS b (id, target, server_name, remote_schema, remote_table)
-    VALUES (p_id, p_target, p_server, p_schema, p_table)
+    INSERT INTO etl.oracle_bindings AS b
+        (id, target, server_name, remote_schema, remote_table, view_source, view_schema, view_name)
+    VALUES (p_id, p_target, p_server, p_schema, p_table, v_source, v_schema, v_name)
     ON CONFLICT (id) DO UPDATE SET target = excluded.target, server_name = excluded.server_name,
-        remote_schema = excluded.remote_schema, remote_table = excluded.remote_table
-    WHERE (b.target, b.server_name, b.remote_schema, b.remote_table)
-        IS DISTINCT FROM (p_target, p_server, p_schema, p_table);
+        remote_schema = excluded.remote_schema, remote_table = excluded.remote_table,
+        view_source = excluded.view_source, view_schema = excluded.view_schema, view_name = excluded.view_name
+    WHERE (b.target, b.server_name, b.remote_schema, b.remote_table,
+           b.view_source, b.view_schema COLLATE "C", b.view_name COLLATE "C")
+        IS DISTINCT FROM (p_target, p_server, p_schema, p_table, v_source, v_schema, v_name);
+    PERFORM etl.certify_oracle_write_peer(p_target);
 END;
 $$;
 
--- PREPARE выполняет разбор и переписывание без планирования и чтения строк.
--- В PostgreSQL 17 LOCK TABLE недоступен для MATERIALIZED VIEW. Разбор ссылки
--- на него не раскрывает определение, поэтому отдельно удерживаем и его базы.
+-- При разборе SELECT PostgreSQL сам раскрывает VIEW под нужными блокировками.
+-- У материализованного представления читаем только сохранённые строки. На схемы
+-- исходных таблиц у владельца ядра может не быть даже USAGE.
 CREATE OR REPLACE FUNCTION etl.lock_local_view(p_source oid)
-RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET row_security = on AS $$
 DECLARE
-    v_oid oid;
-    v_relations oid[] := ARRAY[p_source];
     v_name text;
     v_statement text := 'etl_view_lock';
 BEGIN
@@ -69,186 +79,448 @@ BEGIN
     WHILE EXISTS (SELECT FROM pg_prepared_statements WHERE name = v_statement) LOOP
         v_statement := gen_random_uuid()::text;
     END LOOP;
-    WHILE cardinality(v_relations) > 0 LOOP
-        v_oid := v_relations[1];
-        v_relations := v_relations[2:];
-        SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT v_name
-        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = v_oid;
-        EXECUTE format('PREPARE %I AS SELECT FROM ONLY %s', v_statement, v_name);
-        EXECUTE format('DEALLOCATE %I', v_statement);
-        IF to_regclass(v_name) IS DISTINCT FROM v_oid THEN
-            RAISE EXCEPTION 'Объект % изменился при блокировке (OID %)', v_name, v_oid
-                USING CONSTRAINT = 'etl_object_changed';
-        END IF;
-        IF v_oid = p_source THEN
-            -- После ожидания DDL читаем зависимости новым снимком READ COMMITTED.
-            v_relations := ARRAY(
-                SELECT DISTINCT d.refobjid FROM pg_class c
-                JOIN pg_rewrite r ON r.ev_class = c.oid AND r.rulename = '_RETURN'
-                JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
-                                AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> c.oid
-                WHERE c.oid = p_source AND c.relkind = 'm' ORDER BY d.refobjid
-            );
-        END IF;
-    END LOOP;
-END;
-$$;
-
--- Проверяет выражения _RETURN, не планируя запрос и не вызывая чужой код.
--- Отсутствующее или непроверяемое определение даёт false. Владельцев, права,
--- схемы и состояние таблиц вызывающая сторона проверяет под блокировками.
-CREATE OR REPLACE FUNCTION etl.safe_view_expression(p_source oid)
-RETURNS boolean LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
-DECLARE
-    v_rule oid;
-    v_tree text COLLATE "C";
-    v_types constant oid[] := ARRAY[
-        'bool'::regtype, 'int2'::regtype, 'int4'::regtype, 'int8'::regtype,
-        'numeric'::regtype, 'text'::regtype, 'varchar'::regtype,
-        'date'::regtype, 'timestamp'::regtype
-    ]::oid[];
-BEGIN
-    SELECT oid, ev_action::text INTO v_rule, v_tree
-    FROM pg_rewrite
-    WHERE ev_class = p_source AND rulename = '_RETURN' AND ev_type = '1' AND is_instead;
-
-    -- pg_depend пропускает системные объекты. Проверяем структуру pg_node_tree
-    -- PostgreSQL 17. outToken экранирует пробелы, скобки и обратную косую черту
-    -- в именах. Такие имена отклоняем, значения CONST хранятся как числа.
-    IF current_setting('server_version_num')::int / 10000 <> 17
-       OR v_tree IS NULL OR strpos(v_tree, chr(92)) > 0
-       OR NOT starts_with(v_tree, '({QUERY :commandType 1 ') THEN
-        RETURN false;
+    SELECT format('%I.%I', n.nspname, c.relname) INTO STRICT v_name
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = p_source;
+    EXECUTE format('PREPARE %I AS SELECT FROM ONLY %s', v_statement, v_name);
+    EXECUTE format('DEALLOCATE %I', v_statement);
+    IF to_regclass(v_name) IS DISTINCT FROM p_source THEN
+        RAISE EXCEPTION 'Объект % изменился при блокировке (OID %)', v_name, p_source
+            USING CONSTRAINT = 'etl_object_changed';
     END IF;
-
-    RETURN (
-        -- Берём заголовок каждого узла до первого дочернего. После вложенных
-        -- ALIAS и arg отдельно читаем rtekind и resulttype соответственно.
-        WITH nodes AS (
-            SELECT coalesce(m[1], m[2]) AS tag, m[3] AS fields
-            FROM regexp_matches(v_tree, '(?:[{]([^{} ]*)| :(rtekind|resulttype))([^{}]*)', 'g') m
-        ), operators AS (
-            -- До FirstUnpinnedObjectId допускаем только указанные операции.
-            SELECT o.oid, p.oid AS fn
-            FROM pg_operator o JOIN pg_proc p ON p.oid = o.oprcode
-            WHERE o.oid < 12000 AND p.oid < 12000 AND p.provolatile = 'i'
-              AND o.oprnamespace = 'pg_catalog'::regnamespace
-              AND o.oprname IN ('=', '<>', '<', '<=', '>', '>=', '+', '-', '*', '/', '%', '||')
-              AND (o.oprleft = 0 OR o.oprleft = ANY(v_types))
-              AND o.oprright = ANY(v_types) AND o.oprresult = ANY(v_types)
-        )
-        SELECT count(*) FILTER (WHERE tag = 'QUERY') = 1
-           AND count(*) FILTER (WHERE tag = 'RANGETBLENTRY') = count(*) FILTER (WHERE tag = 'rtekind')
-           AND count(*) FILTER (WHERE tag = 'RELABELTYPE') = count(*) FILTER (WHERE tag = 'resulttype')
-           AND count(*) FILTER (WHERE tag = 'rtekind' AND starts_with(fields, ' 0 ')) > 0
-           AND bool_and((CASE
-               WHEN tag IN ('QUERY', 'RANGETBLENTRY', 'ALIAS', 'RANGETBLREF', 'JOINEXPR', 'FROMEXPR',
-                            'TARGETENTRY', 'BOOLEXPR', 'BOOLEANTEST', 'NULLTEST', 'RELABELTYPE') THEN true
-               WHEN tag = 'rtekind' AND starts_with(fields, ' 2 :jointype ') THEN true
-               -- ONLY исключает потомков, даже присоединённых после проверки.
-               WHEN tag IN ('rtekind', 'RTEPERMISSIONINFO') THEN EXISTS (
-                   SELECT FROM pg_depend d JOIN pg_class c ON c.oid = d.refobjid
-                   WHERE d.classid = 'pg_rewrite'::regclass AND d.objid = v_rule
-                     AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
-                     AND c.oid = substring(fields FROM '^(?: 0)? :relid ([0-9]+) :inh false ')::oid
-                     AND c.oid >= 16384 AND c.relkind = 'r'
-               )
-               WHEN tag = 'VAR' THEN
-                   substring(fields FROM '^ :varno [0-9]+ :varattno [1-9][0-9]* :vartype ([0-9]+) ')::oid = ANY(v_types)
-               WHEN tag = 'CONST' THEN substring(fields FROM '^ :consttype ([0-9]+) ')::oid = ANY(v_types)
-               WHEN tag = 'resulttype' THEN substring(fields FROM '^ ([0-9]+) ')::oid = ANY(v_types)
-               WHEN tag = 'OPEXPR' THEN EXISTS (
-                   SELECT FROM operators o
-                   WHERE o.oid = substring(fields FROM '^ :opno ([0-9]+) ')::oid
-                     AND o.fn = substring(fields FROM ' :opfuncid ([0-9]+) ')::oid
-               )
-               WHEN tag = 'SORTGROUPCLAUSE' THEN
-                   substring(fields FROM ' :eqop ([0-9]+) ')::oid IN (SELECT oid FROM operators)
-                   AND substring(fields FROM ' :sortop ([0-9]+) ')::oid IN (SELECT oid FROM operators)
-               WHEN tag = 'AGGREF' THEN EXISTS (
-                   SELECT FROM pg_proc p
-                   WHERE p.oid = substring(fields FROM '^ :aggfnoid ([0-9]+) ')::oid
-                     AND p.oid < 12000 AND p.pronamespace = 'pg_catalog'::regnamespace
-                     AND p.prokind = 'a' AND p.proname IN ('sum', 'count')
-               )
-               -- Например, умножение integer на numeric требует приведения.
-               WHEN tag = 'FUNCEXPR' THEN fields ~ ' :funcformat [12] ' AND EXISTS (
-                   SELECT FROM pg_cast c
-                   WHERE c.castfunc = substring(fields FROM '^ :funcid ([0-9]+) ')::oid
-                     AND c.oid < 12000 AND c.castfunc < 12000 AND c.castmethod = 'f'
-                     AND c.castsource = ANY(v_types) AND c.casttarget = ANY(v_types)
-               )
-               ELSE false
-           END) IS TRUE)
-        FROM nodes
-    );
 END;
 $$;
 
--- Доверие задаёт администратор БД, назначая владельца схемы проекта.
--- Та же граница действует при прямом CALL без доступа к политике Airflow.
+-- Авторы представлений и их зависимостей доверенные. Права на внутренние
+-- объекты проверяет PostgreSQL с учётом security_invoker каждого уровня.
 CREATE OR REPLACE FUNCTION etl.validate_local_view(p_id text, p_source oid)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_issue text;
-    v_relations oid[];
-    v_view record;
 BEGIN
-    SELECT c.*, n.nspname, n.nspowner, n.nspacl,
-           coalesce((SELECT option_value::boolean FROM pg_options_to_table(c.reloptions)
-                     WHERE option_name = 'security_invoker'), false) AS invoker
-    INTO STRICT v_view FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    SELECT CASE
+        WHEN c.relpersistence <> 'p' OR n.nspname IN ('etl', 'information_schema')
+          OR starts_with(n.nspname, 'pg_') THEN 'etl_source_kind'
+        WHEN NOT has_schema_privilege(n.oid, 'USAGE')
+          OR NOT has_table_privilege(c.oid, 'SELECT') THEN 'etl_view_select'
+        WHEN NOT c.relispopulated THEN 'etl_view_unpopulated'
+    END INTO STRICT v_issue
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.oid = p_source AND c.relkind IN ('v','m');
-
-    v_relations := ARRAY(
-        SELECT DISTINCT d.refobjid FROM pg_rewrite r
-        JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
-                        AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> p_source
-        WHERE r.ev_class = p_source AND r.rulename = '_RETURN'
-    );
-    v_issue := CASE
-        WHEN v_view.nspname::text COLLATE "C" <> split_part(p_id, '__', 1)
-          OR split_part(p_id, '__', 2) = '' OR p_id COLLATE "C" ~ '___|__.*__'
-          OR v_view.nspname IN ('public','etl','information_schema')
-          OR starts_with(v_view.nspname, 'pg_') THEN 'etl_view_project'
-        WHEN v_view.relowner <> v_view.nspowner
-          OR NOT EXISTS (SELECT FROM pg_roles WHERE oid = v_view.nspowner AND NOT rolcanlogin
-                         AND NOT has_database_privilege(oid, current_database(), 'CREATE'))
-          OR EXISTS (SELECT FROM aclexplode(v_view.nspacl) a
-                     WHERE a.privilege_type = 'CREATE' AND a.grantee <> v_view.nspowner)
-          OR EXISTS (
-              SELECT FROM etl.core_version e CROSS JOIN pg_roles a
-              WHERE e.role_mode = 'split' AND NOT a.rolsuper
-                AND pg_has_role(a.oid, e.runner_role, 'MEMBER')
-                AND pg_has_role(a.oid, v_view.nspowner, 'MEMBER')
-          ) THEN 'etl_view_owner'
-        WHEN NOT has_schema_privilege(v_view.relnamespace, 'USAGE')
-          OR NOT has_schema_privilege(v_view.relowner, v_view.relnamespace, 'USAGE')
-          OR NOT has_table_privilege(p_source, 'SELECT') THEN 'etl_view_select'
-        WHEN NOT v_view.relispopulated THEN 'etl_view_unpopulated'
-        WHEN cardinality(v_relations) = 0 OR EXISTS (
-            SELECT FROM unnest(v_relations) d(rel) LEFT JOIN pg_class t ON t.oid = d.rel
-            WHERE t.oid IS NULL OR t.relkind <> 'r' OR t.relnamespace <> v_view.relnamespace
-                OR t.relowner <> v_view.nspowner OR t.relpersistence <> 'p'
-                OR EXISTS (SELECT FROM pg_inherits WHERE inhparent = t.oid OR inhrelid = t.oid)
-        ) THEN 'etl_view_dependency'
-        WHEN EXISTS (SELECT FROM pg_class WHERE oid = ANY(v_relations)
-                     AND (relrowsecurity OR relforcerowsecurity)) THEN 'etl_source_rls'
-        WHEN EXISTS (SELECT FROM unnest(v_relations) d(rel)
-                     WHERE NOT has_table_privilege(v_view.relowner, d.rel, 'SELECT')
-                        OR (v_view.invoker AND NOT has_table_privilege(d.rel, 'SELECT')))
-            THEN 'etl_view_access'
-        -- Встроенные операции не всегда имеют строку в pg_depend. В обратную
-        -- сторону любая зависимость вне таблиц запрещена даже у сохранённого MV.
-        WHEN EXISTS (SELECT FROM pg_rewrite r JOIN pg_depend d
-                     ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
-                     WHERE r.ev_class = p_source AND r.rulename = '_RETURN'
-                       AND d.refclassid <> 'pg_class'::regclass)
-          OR NOT etl.safe_view_expression(p_source) THEN 'etl_view_expression'
-    END;
     IF v_issue IS NOT NULL THEN
         RAISE EXCEPTION 'Поток %: недопустимый локальный источник % (%)', p_id, p_source::regclass, v_issue
             USING CONSTRAINT = v_issue;
+    END IF;
+END;
+$$;
+
+-- Для массового пути допускаем только именованную таблицу на подтверждённом
+-- сервере с персональным USER MAPPING владельца. Реквизиты mapping не читаем.
+CREATE OR REPLACE FUNCTION etl.oracle_bulk_route(p_target oid)
+RETURNS etl.oracle_bulk_targets LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_route etl.oracle_bulk_targets;
+BEGIN
+    SELECT r.oid, s.oid, i.endpoint_sha256, i.system_name, i.pdb_name, r.remote_schema, r.remote_table, m.umid
+    INTO v_route.target, v_route.server_oid, v_route.endpoint_sha256, v_route.system_name, v_route.pdb_name,
+        v_route.remote_schema, v_route.remote_table, v_route.mapping_oid
+    FROM etl.oracle_routes r
+    JOIN pg_foreign_table f ON f.ftrelid = r.oid
+    JOIN pg_foreign_server s ON s.oid = f.ftserver
+    JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
+      AND i.endpoint_sha256 = encode(sha256(convert_to(
+            (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
+            'UTF8')), 'hex')
+    JOIN pg_user_mappings m ON m.srvid = s.oid AND m.umuser = current_user::regrole
+    WHERE r.oid = p_target AND r.remote_schema <> '' AND r.remote_table <> ''
+      AND left(ltrim(r.remote_table), 1) <> '('
+      AND r.remote_schema COLLATE "C" !~ '["[:cntrl:]]' AND r.remote_table COLLATE "C" !~ '["[:cntrl:]]'
+      -- Не используем режимы Oracle, отличные от принятого SERIALIZABLE.
+      AND NOT EXISTS (SELECT FROM pg_options_to_table(s.srvoptions)
+                      WHERE option_name = 'isolation_level' AND option_value <> 'serializable');
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Не удалось подтвердить точную цель и mapping Oracle для %', p_target::regclass
+            USING CONSTRAINT = 'etl_bulk_route';
+    END IF;
+    RETURN v_route;
+END;
+$$;
+
+-- Находим функцию расширения с прямым EXECUTE и закрытым доступом PUBLIC.
+CREATE OR REPLACE FUNCTION etl.oracle_execute_schema()
+RETURNS name LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT n.nspname
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+    JOIN pg_proc p ON p.pronamespace = n.oid
+    JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+        AND d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
+    WHERE e.extname = 'oracle_fdw' AND p.proname = 'oracle_execute' AND p.prokind = 'f'
+      AND p.proargtypes = ARRAY['name'::regtype::oid, 'text'::regtype::oid]::oidvector
+      AND p.prorettype = 'void'::regtype AND NOT p.proretset
+      AND has_schema_privilege(n.oid, 'USAGE')
+      AND NOT EXISTS (
+          SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+      )
+      AND EXISTS (
+          SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+          WHERE a.grantee = current_user::regrole AND a.privilege_type = 'EXECUTE'
+      );
+$$;
+
+-- Здесь формируются только проверка, блокировка цели и фиксированный
+-- DELETE с проверкой счётчика.
+CREATE OR REPLACE FUNCTION etl.oracle_bulk_execute(
+    p_route etl.oracle_bulk_targets, p_lock boolean, p_deleted bigint DEFAULT NULL
+) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_schema name := etl.oracle_execute_schema();
+    v_server name;
+    v_target text;
+    v_command text;
+BEGIN
+    IF v_schema IS NULL THEN
+        RAISE EXCEPTION 'Для массового удаления требуется прямой EXECUTE на oracle_execute(name,text) и закрытый доступ PUBLIC'
+            USING CONSTRAINT = 'etl_bulk_execute';
+    END IF;
+    IF NOT has_table_privilege(p_route.target, 'SELECT') OR NOT has_table_privilege(p_route.target, 'DELETE')
+       OR NOT has_any_column_privilege(p_route.target, 'INSERT') THEN
+        RAISE EXCEPTION 'Для массового удаления нужны SELECT, INSERT и DELETE на foreign table'
+            USING CONSTRAINT = 'etl_bulk_privilege';
+    END IF;
+    IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = p_route.target AND (tgtype & 8) <> 0 AND tgenabled <> 'D') THEN
+        RAISE EXCEPTION 'На foreign table включён триггер DELETE'
+            USING CONSTRAINT = 'etl_bulk_trigger';
+    END IF;
+    SELECT srvname INTO STRICT v_server FROM pg_foreign_server WHERE oid = p_route.server_oid;
+    -- Oracle использует прописные имена без кавычек. Экранируем даже
+    -- идентификаторы из проверенного маршрута при построении команды.
+    v_target := format('"%s"."%s"', replace(p_route.remote_schema, '"', '""'),
+                                     replace(p_route.remote_table, '"', '""'));
+    v_command := format($oracle$
+        DECLARE
+            v_owner CONSTANT VARCHAR2(128) := '%s';
+            v_table CONSTANT VARCHAR2(128) := '%s';
+            v_db CONSTANT VARCHAR2(128) := '%s';
+            v_pdb CONSTANT VARCHAR2(128) := '%s';
+            v_user CONSTANT VARCHAR2(128) := '%s';
+            v_found NUMBER;
+        BEGIN
+            IF SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME') IS NULL OR SYS_CONTEXT('USERENV', 'CON_NAME') IS NULL
+               OR NLSSORT(SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), 'NLS_SORT=BINARY') <> NLSSORT(v_db, 'NLS_SORT=BINARY')
+               OR NLSSORT(SYS_CONTEXT('USERENV', 'CON_NAME'), 'NLS_SORT=BINARY') <> NLSSORT(v_pdb, 'NLS_SORT=BINARY')
+               OR NLSSORT(SYS_CONTEXT('USERENV', 'SESSION_USER'), 'NLS_SORT=BINARY') <> NLSSORT(v_user, 'NLS_SORT=BINARY')
+            THEN
+                RAISE_APPLICATION_ERROR(-20901, 'ETL bulk: Oracle database, PDB or user differs');
+            END IF;
+            %s
+            SELECT COUNT(*) INTO v_found
+            FROM SYS.ALL_OBJECTS o JOIN SYS.ALL_TABLES t ON (t.owner = o.owner AND t.table_name = o.object_name)
+            WHERE o.object_id = %s AND o.object_type = 'TABLE' AND o.subobject_name IS NULL
+              AND NLSSORT(o.owner, 'NLS_SORT=BINARY') = NLSSORT(v_owner, 'NLS_SORT=BINARY')
+              AND NLSSORT(o.object_name, 'NLS_SORT=BINARY') = NLSSORT(v_table, 'NLS_SORT=BINARY')
+              AND t.temporary = 'N' AND t.nested = 'NO'
+              AND NOT EXISTS (SELECT 1 FROM SYS.ALL_MVIEWS m WHERE m.owner = t.owner AND m.mview_name = t.table_name)
+              AND NOT EXISTS (SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES e WHERE e.owner = t.owner AND e.table_name = t.table_name);
+            IF v_found <> 1 THEN
+                RAISE_APPLICATION_ERROR(-20902, 'ETL bulk: physical table differs or is unsupported');
+            END IF;
+            IF NLSSORT(v_owner, 'NLS_SORT=BINARY') <> NLSSORT(v_user, 'NLS_SORT=BINARY') THEN
+                SELECT COUNT(DISTINCT privilege) INTO v_found FROM SYS.ALL_TAB_PRIVS
+                WHERE table_schema = v_owner AND table_name = v_table AND grantee = v_user
+                  AND privilege IN ('SELECT', 'INSERT', 'DELETE');
+                IF v_found <> 3 THEN
+                    RAISE_APPLICATION_ERROR(-20903, 'ETL bulk: direct Oracle SELECT, INSERT and DELETE required');
+                END IF;
+            END IF;
+            SELECT COUNT(*) INTO v_found FROM SYS.DBA_TRIGGERS
+            WHERE table_owner = v_owner AND table_name = v_table
+              AND status = 'ENABLED' AND INSTR(triggering_event, 'DELETE') > 0;
+            IF v_found <> 0 THEN
+                RAISE_APPLICATION_ERROR(-20904, 'ETL bulk: enabled Oracle DELETE trigger');
+            END IF;
+            SELECT COUNT(*) INTO v_found FROM SYS.DBA_CONSTRAINTS child
+            JOIN SYS.DBA_CONSTRAINTS parent
+              ON parent.owner = child.r_owner AND parent.constraint_name = child.r_constraint_name
+            WHERE parent.owner = v_owner AND parent.table_name = v_table AND child.constraint_type = 'R'
+              AND child.status = 'ENABLED' AND child.delete_rule IN ('CASCADE', 'SET NULL');
+            IF v_found <> 0 THEN
+                RAISE_APPLICATION_ERROR(-20905, 'ETL bulk: incoming Oracle foreign key modifies child');
+            END IF;
+            SELECT COUNT(*) INTO v_found FROM SYS.DBA_POLICIES
+            WHERE object_owner = v_owner AND object_name = v_table AND enable = 'YES';
+            IF v_found <> 0 THEN
+                RAISE_APPLICATION_ERROR(-20906, 'ETL bulk: active Oracle row security policy');
+            END IF;
+            %s
+        END;
+    $oracle$, replace(p_route.remote_schema, '''', ''''''), replace(p_route.remote_table, '''', ''''''),
+        replace(p_route.database_name, '''', ''''''), replace(p_route.pdb_name, '''', ''''''),
+        replace(p_route.oracle_user, '''', ''''''),
+        CASE WHEN p_lock OR p_deleted IS NOT NULL
+             THEN format('LOCK TABLE %s IN EXCLUSIVE MODE NOWAIT;', v_target) ELSE '' END,
+        p_route.object_id,
+        CASE WHEN p_deleted IS NOT NULL THEN format($delete$
+                DELETE FROM %s;
+                IF SQL%%ROWCOUNT <> %s THEN
+                    RAISE_APPLICATION_ERROR(-20907, 'ETL bulk: deleted row count differs');
+                END IF;
+             $delete$, v_target, p_deleted)
+             ELSE '' END);
+    EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema) USING v_server, v_command;
+END;
+$$;
+
+-- Подтверждение выделенной таблицы вводит доверенная команда после сверки
+-- физического объекта Oracle. Повторный вызов не заменяет прежний допуск.
+CREATE OR REPLACE FUNCTION etl.confirm_oracle_bulk_target(
+    p_target oid, p_database text, p_oracle_user text, p_object_id bigint
+) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_route etl.oracle_bulk_targets;
+BEGIN
+    IF nullif(btrim(p_database), '') IS NULL OR nullif(btrim(p_oracle_user), '') IS NULL
+       OR p_object_id IS NULL OR p_object_id <= 0 THEN
+        RAISE EXCEPTION 'Укажите DB_UNIQUE_NAME, Oracle SESSION_USER и OBJECT_ID таблицы'
+            USING CONSTRAINT = 'etl_bulk_route';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4543565, p_target::int);
+    PERFORM etl.lock_relation(p_target::regclass, true);
+    v_route := etl.oracle_bulk_route(p_target);
+    v_route.database_name := p_database;
+    v_route.oracle_user := p_oracle_user;
+    v_route.object_id := p_object_id;
+    PERFORM etl.oracle_bulk_execute(v_route, false);
+    INSERT INTO etl.oracle_bulk_targets SELECT (v_route).* ON CONFLICT DO NOTHING;
+    IF EXISTS (
+        SELECT FROM etl.oracle_bulk_targets b WHERE b.target <> p_target
+        AND (b.database_name, b.pdb_name, b.object_id) = (p_database, v_route.pdb_name, p_object_id)
+    ) THEN
+        RAISE EXCEPTION 'У физической таблицы Oracle уже есть другой допуск к массовому удалению'
+            USING CONSTRAINT = 'etl_bulk_shared';
+    END IF;
+    IF NOT EXISTS (SELECT FROM etl.oracle_bulk_targets b WHERE b.target = p_target
+                   AND to_jsonb(b) = to_jsonb(v_route)) THEN
+        RAISE EXCEPTION 'Цель отличается от ранее подтверждённой выделенной таблицы Oracle'
+            USING CONSTRAINT = 'etl_bulk_route';
+    END IF;
+    PERFORM etl.certify_oracle_bulk_peers(v_route);
+END;
+$$;
+
+-- Проверяем допуск заново при регистрации и после получения блокировки
+-- приёмника во время загрузки. Удаление выполняется только после снимка.
+CREATE OR REPLACE FUNCTION etl.check_oracle_bulk_target(p_config etl.table_config)
+RETURNS etl.oracle_bulk_targets LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_route etl.oracle_bulk_targets := etl.oracle_bulk_route(p_config.target);
+BEGIN
+    SELECT b.database_name, b.oracle_user, b.object_id
+    INTO v_route.database_name, v_route.oracle_user, v_route.object_id
+    FROM etl.oracle_bulk_targets b
+    WHERE (b.target, b.server_oid, b.endpoint_sha256, b.system_name, b.pdb_name, b.remote_schema,
+           b.remote_table, b.mapping_oid)
+        = (v_route.target, v_route.server_oid, v_route.endpoint_sha256, v_route.system_name,
+           v_route.pdb_name, v_route.remote_schema, v_route.remote_table, v_route.mapping_oid);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Поток %: выделенная таблица Oracle или mapping не подтверждены', p_config.id
+            USING CONSTRAINT = 'etl_bulk_route';
+    END IF;
+    IF EXISTS (
+        SELECT FROM etl.projected_attributes(p_config) a
+        WHERE NOT has_column_privilege(p_config.target, a.attnum, 'INSERT')
+    ) THEN
+        RAISE EXCEPTION 'Поток %: для проекции снимка требуется INSERT на foreign table', p_config.id
+            USING CONSTRAINT = 'etl_bulk_privilege';
+    END IF;
+    RETURN v_route;
+END;
+$$;
+
+-- Oracle сам разрешает имя и локальные синонимы под mapping проверяемого
+-- маршрута. Адрес сервера и логическое имя системы не участвуют в сравнении.
+CREATE OR REPLACE FUNCTION etl.check_oracle_write_peer(
+    p_schema name, p_server text, p_owner text, p_table text, p_targets etl.oracle_bulk_targets[]
+) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_objects text;
+    v_command text;
+BEGIN
+    SELECT string_agg(format('(''%s'',''%s'',%s)', replace(b.database_name, chr(39), repeat(chr(39), 2)),
+                             replace(b.pdb_name, chr(39), repeat(chr(39), 2)), b.object_id), ', ')
+    INTO v_objects FROM unnest(p_targets) b;
+
+    v_command := format($oracle$
+        DECLARE
+            v_db VARCHAR2(128) := SYS_CONTEXT('USERENV','DB_UNIQUE_NAME');
+            v_pdb VARCHAR2(128) := SYS_CONTEXT('USERENV','CON_NAME');
+            v_owner VARCHAR2(128);
+            v_name VARCHAR2(128);
+            v_part2 VARCHAR2(128);
+            v_link VARCHAR2(128);
+            v_type NUMBER;
+            v_object NUMBER;
+            v_matches NUMBER;
+        BEGIN
+            IF v_db IS NULL OR v_pdb IS NULL THEN
+                RAISE_APPLICATION_ERROR(-20909, 'ETL bulk: Oracle database or PDB could not be verified');
+            END IF;
+            SELECT MAX(object_id) INTO v_object FROM SYS.ALL_OBJECTS
+            WHERE owner = '%s' AND object_name = '%s' AND subobject_name IS NULL AND object_type = 'TABLE';
+            IF v_object IS NULL THEN
+                SYS.DBMS_UTILITY.NAME_RESOLVE('%s', 0, v_owner, v_name, v_part2, v_link, v_type, v_object);
+                SELECT COUNT(*) INTO v_matches FROM SYS.ALL_OBJECTS
+                WHERE object_id = v_object AND subobject_name IS NULL AND object_type = 'TABLE';
+                IF v_link IS NOT NULL OR v_matches <> 1 THEN
+                    RAISE_APPLICATION_ERROR(-20909, 'ETL bulk: other Oracle write route does not resolve to a local table');
+                END IF;
+            END IF;
+            SELECT COUNT(*) INTO v_matches FROM SYS.DUAL WHERE (v_db, v_pdb, v_object) IN (%s);
+            IF v_matches <> 0 THEN
+                RAISE_APPLICATION_ERROR(-20908, 'ETL bulk: another Oracle write route uses a reserved physical table');
+            END IF;
+        END;
+    $oracle$, replace(p_owner, '''', ''''''), replace(p_table, '''', ''''''),
+        replace(format('"%s"."%s"', replace(p_owner, '"', '""'), replace(p_table, '"', '""')), '''', ''''''),
+        v_objects);
+    EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', p_schema) USING p_server, v_command;
+END;
+$$;
+
+-- Фиксируем свойства, от которых зависит физическое назначение peer.
+-- Ротация пароля того же логина не меняет подтверждённую привязку.
+CREATE OR REPLACE FUNCTION etl.oracle_write_peer_signature(p_target oid)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT jsonb_build_array(
+        s.oid, s.srvname, i.endpoint_sha256, i.system_name, i.pdb_name, r.remote_schema, r.remote_table, m.umid,
+        (SELECT option_value FROM pg_options_to_table(m.umoptions) WHERE option_name = 'user')
+    )
+    FROM etl.oracle_routes r
+    JOIN pg_foreign_table f ON f.ftrelid = r.oid
+    JOIN pg_foreign_server s ON s.oid = f.ftserver
+    JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
+      AND i.endpoint_sha256 = encode(sha256(convert_to(
+          (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
+          'UTF8')), 'hex')
+    JOIN pg_user_mappings m ON m.srvid = s.oid AND m.umuser = current_user::regrole
+    WHERE r.oid = p_target;
+$$;
+
+-- Только подтверждённые записи могут легально писать через etl.load.
+CREATE OR REPLACE FUNCTION etl.oracle_write_peers(
+    p_target oid, p_replaced text[] DEFAULT ARRAY[]::text[]
+) RETURNS TABLE (target oid) LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT DISTINCT r.oid
+    FROM etl.oracle_routes r JOIN etl.table_config c ON c.target = r.oid
+    WHERE r.oid <> p_target AND c.direction = 'pg2oracle' AND c.id <> ALL(p_replaced)
+      AND c.registered_route = etl.flow_route(c.source, c.target, c.direction);
+$$;
+
+-- Подтверждение выделенной цели получает доказательства независимости
+-- уже зарегистрированных маршрутов. Дальнейший bulk CALL сверяет
+-- локальные подписи и подключается только к своей Oracle-цели.
+CREATE OR REPLACE FUNCTION etl.certify_oracle_bulk_peers(p_bulk etl.oracle_bulk_targets)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_schema name := etl.oracle_execute_schema();
+    v_peer record;
+BEGIN
+    FOR v_peer IN
+        SELECT r.*, etl.oracle_write_peer_signature(r.oid) AS signature
+        FROM etl.oracle_write_peers(p_bulk.target) p JOIN etl.oracle_routes r ON r.oid = p.target
+    LOOP
+        PERFORM etl.check_oracle_write_peer(v_schema, v_peer.server_name, v_peer.remote_schema, v_peer.remote_table,
+                                            ARRAY[p_bulk]);
+        INSERT INTO etl.oracle_bulk_peers AS p (bulk_target, peer_target, bulk_identity, peer_signature)
+        VALUES (p_bulk.target, v_peer.oid, jsonb_build_array(p_bulk.database_name, p_bulk.pdb_name, p_bulk.object_id),
+                v_peer.signature)
+        ON CONFLICT (bulk_target, peer_target) DO UPDATE
+        SET bulk_identity = excluded.bulk_identity, peer_signature = excluded.peer_signature
+        WHERE (p.bulk_identity, p.peer_signature) IS DISTINCT FROM (excluded.bulk_identity, excluded.peer_signature);
+    END LOOP;
+END;
+$$;
+
+-- Обычный маршрут с зарегистрированным подтверждением проверяет только
+-- собственный mapping. При отзыве EXECUTE допускаются ранее проверенные
+-- привязки с прежней локальной подписью.
+CREATE OR REPLACE FUNCTION etl.check_oracle_write_peer_for_target(p_target oid)
+RETURNS etl.oracle_bulk_targets[] LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_schema name;
+    v_targets etl.oracle_bulk_targets[];
+    v_peer record;
+BEGIN
+    SELECT ARRAY(SELECT b FROM etl.oracle_bulk_targets b WHERE b.target <> p_target) INTO v_targets;
+    IF cardinality(v_targets) = 0 THEN
+        RETURN v_targets;
+    END IF;
+    v_schema := etl.oracle_execute_schema();
+    IF v_schema IS NULL THEN
+        IF EXISTS (
+            SELECT FROM unnest(v_targets) b
+            WHERE EXISTS (
+                SELECT FROM etl.table_config c WHERE c.target = b.target AND c.oracle_bulk_delete AND c.enabled
+            ) AND NOT EXISTS (
+                SELECT FROM etl.oracle_bulk_peers p
+                WHERE p.bulk_target = b.target AND p.peer_target = p_target
+                  AND p.bulk_identity = jsonb_build_array(b.database_name, b.pdb_name, b.object_id)
+                  AND p.peer_signature = etl.oracle_write_peer_signature(p_target)
+            )
+        ) THEN
+            RAISE EXCEPTION 'Нельзя подтвердить независимость приёмника Oracle % от выделенных целей', p_target::regclass
+                USING CONSTRAINT = 'etl_bulk_peer';
+        END IF;
+        -- Прежний допуск разрешает CALL, но не подтверждает новые пары.
+        RETURN ARRAY[]::etl.oracle_bulk_targets[];
+    END IF;
+    SELECT r.* INTO STRICT v_peer FROM etl.oracle_routes r WHERE r.oid = p_target;
+    PERFORM etl.check_oracle_write_peer(v_schema, v_peer.server_name, v_peer.remote_schema, v_peer.remote_table, v_targets);
+    RETURN v_targets;
+END;
+$$;
+
+-- Сохраняем доказательство только после фактической проверки своего
+-- назначения Oracle. Повтор обычной регистрации обновляет его при
+-- изменении сервера или mapping.
+CREATE OR REPLACE FUNCTION etl.certify_oracle_write_peer(p_target oid)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_signature jsonb := etl.oracle_write_peer_signature(p_target);
+    v_targets etl.oracle_bulk_targets[] := etl.check_oracle_write_peer_for_target(p_target);
+BEGIN
+    INSERT INTO etl.oracle_bulk_peers AS p (bulk_target, peer_target, bulk_identity, peer_signature)
+    SELECT b.target, p_target, jsonb_build_array(b.database_name, b.pdb_name, b.object_id), v_signature
+    FROM unnest(v_targets) b
+    ON CONFLICT (bulk_target, peer_target) DO UPDATE
+    SET bulk_identity = excluded.bulk_identity, peer_signature = excluded.peer_signature
+    WHERE (p.bulk_identity, p.peer_signature) IS DISTINCT FROM (excluded.bulk_identity, excluded.peer_signature);
+END;
+$$;
+
+-- Чтение локальных подтверждений отделяет ошибку удалённого соседа от
+-- активной загрузки. Неподтверждённое новое назначение требует регистрации.
+CREATE OR REPLACE FUNCTION etl.check_oracle_write_exclusivity(
+    p_config etl.table_config, p_replaced text[] DEFAULT ARRAY[]::text[]
+) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF p_config.direction <> 'pg2oracle' THEN
+        RETURN;
+    END IF;
+    IF p_config.oracle_bulk_delete IS NOT TRUE THEN
+        PERFORM etl.check_oracle_write_peer_for_target(p_config.target);
+        RETURN;
+    END IF;
+    IF EXISTS (
+        SELECT FROM etl.oracle_write_peers(p_config.target, p_replaced) v
+        WHERE NOT EXISTS (
+            SELECT FROM etl.oracle_bulk_peers p JOIN etl.oracle_bulk_targets b ON b.target = p.bulk_target
+            WHERE p.bulk_target = p_config.target AND p.peer_target = v.target
+              AND p.bulk_identity = jsonb_build_array(b.database_name, b.pdb_name, b.object_id)
+              AND p.peer_signature = etl.oracle_write_peer_signature(v.target)
+        )
+    ) THEN
+        RAISE EXCEPTION 'Поток %: новый или изменённый маршрут записи требует повторного подтверждения', p_config.id
+            USING CONSTRAINT = 'etl_bulk_peer';
     END IF;
 END;
 $$;
@@ -302,7 +574,7 @@ BEGIN
             USING CONSTRAINT = v_issue;
     END IF;
     -- Идентификация строки нужна только способам записи с DELETE.
-    IF p_config.write_mode IN ('replace', 'upsert') AND NOT EXISTS (
+    IF p_config.write_mode IN ('replace', 'upsert') AND p_config.oracle_bulk_delete IS NOT TRUE AND NOT EXISTS (
         SELECT FROM pg_attribute a
         WHERE a.attrelid = p_config.target AND NOT a.attisdropped AND a.attnum > 0
           AND etl.oracle_key(a.attfdwoptions)

@@ -9,9 +9,6 @@ import re
 from .config import _RELATION, _qualified
 
 
-ROLE_MODES = ("split", "single")
-
-
 class PolicyError(ValueError):
     """Отказ без включения значений из файла или ответа сервера."""
 
@@ -76,8 +73,17 @@ class Binding:
 
 
 @dataclass(frozen=True)
+class ReadSchema:
+    """Разрешённая пара локальной схемы и схемы Oracle на одном сервере."""
+
+    local_schema: str
+    server: str
+    schema: str
+
+
+@dataclass(frozen=True)
 class Rule:
-    """Правило после проверки. В single обе операции используют один ID и отпечаток."""
+    """Правило для одного подключения к физической БД."""
 
     project: str
     env: str
@@ -85,9 +91,7 @@ class Rule:
     installation: str
     database: str
     conn_id: str
-    admin_conn_id: str
-    runner_sha256: str
-    admin_sha256: str
+    login_sha256: str
     sources: tuple[str, ...]
     targets: tuple[str, ...]
     reads: tuple[Binding, ...]
@@ -95,7 +99,8 @@ class Rule:
     # Система и PDB задаются доверенной командой. Даже при прежних именах
     # сервера и таблицы их смена должна отменять прежнее подтверждение.
     destinations: tuple[tuple[str, str, str], ...]
-    role_mode: str = "split"
+
+    read_schemas: tuple[ReadSchema, ...] = ()
 
     @property
     def identity(self):
@@ -119,12 +124,57 @@ SESSION_SQL = """
 """
 
 
-def verify_session(rule: Rule, facts, *, admin: bool):
-    """Проверяет результат SESSION_SQL до SET ROLE. При несовпадении вызывает PolicyError."""
-    expected = rule.admin_sha256 if admin else rule.runner_sha256
+def verify_session(rule: Rule, facts):
+    """Сверяет БД и точный логин владельца. При подмене вызывает PolicyError."""
     _require(isinstance(facts, tuple) and len(facts) == 4 and facts[:2] == rule.identity
              and facts[2] == facts[3] and isinstance(facts[2], str)
-             and sha256(facts[2].encode()).hexdigest() == expected, "идентичность БД или роли")
+             and sha256(facts[2].encode()).hexdigest() == rule.login_sha256, "идентичность БД или роли")
+
+
+# Сначала проверяем владельца схемы, процедур и таблиц через каталог.
+# Только после этого читаем версию из самой схемы etl.
+OWNER_SQL = """
+    SELECT l.rolcanlogin AND n.nspowner = l.oid
+       AND pg_catalog.has_schema_privilege(l.oid, n.oid, 'USAGE')
+       AND pg_catalog.has_database_privilege(l.oid, pg_catalog.current_database(), 'CONNECT')
+       AND pg_catalog.has_database_privilege(l.oid, pg_catalog.current_database(), 'TEMPORARY')
+       AND NOT EXISTS (SELECT FROM pg_catalog.pg_class c
+                       WHERE c.relnamespace = n.oid AND c.relowner <> l.oid)
+       AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc p
+                       WHERE p.pronamespace = n.oid AND p.proowner <> l.oid)
+       AND NOT EXISTS (SELECT FROM pg_catalog.pg_type t
+                       WHERE t.typnamespace = n.oid AND t.typowner <> l.oid)
+       AND 4 = (SELECT count(*) FROM pg_catalog.pg_class c
+                WHERE c.relnamespace = n.oid AND c.relkind = 'r'
+                  AND c.relname IN ('core_version','schema_migrations','table_config','oracle_policy')
+                  AND pg_catalog.has_table_privilege(l.oid, c.oid, 'SELECT'))
+       AND 4 = (SELECT count(*) FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace = n.oid AND p.oid IN (
+                    pg_catalog.to_regprocedure('etl.load(pg_catalog.text,pg_catalog.text,pg_catalog.text,pg_catalog.text)'),
+                    pg_catalog.to_regprocedure('etl.retention(pg_catalog.text)'),
+                    pg_catalog.to_regprocedure('etl.retention_batch(pg_catalog.text,pg_catalog.timestamptz,pg_catalog.text)'),
+                    pg_catalog.to_regprocedure('etl.log_load_error(pg_catalog.text,pg_catalog.timestamptz,pg_catalog.text,pg_catalog.text,pg_catalog.text,pg_catalog.text)'))
+                  AND ((p.proname = 'retention_batch' AND p.prokind = 'f')
+                       OR (p.proname <> 'retention_batch' AND p.prokind = 'p'))
+                  AND p.prosecdef = (p.proname <> 'retention')
+                  AND pg_catalog.has_function_privilege(l.oid, p.oid, 'EXECUTE')), CURRENT_TIMESTAMP
+    FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles l ON l.rolname = current_user
+    WHERE n.nspname = 'etl'
+"""
+VERSION_SQL = """
+    SELECT owner_role, singleton AND schema_revision = 10 AND release_version = '0.8.0'
+    FROM etl.core_version
+"""
+
+
+def verify_owner(cursor, login):
+    """Возвращает время начала транзакции. При отказе до CALL вызывает PolicyError."""
+    cursor.execute(OWNER_SQL)
+    row = cursor.fetchone()
+    _require(row and len(row) == 2 and row[0] is True, "владелец или права ядра")
+    cursor.execute(VERSION_SQL)
+    _require(cursor.fetchall() == [(login, True)], "владелец или версия ядра")
+    return row[1]
 
 
 def _unique(index, key, value, field):
@@ -144,24 +194,10 @@ def load_policy(path: str | Path) -> tuple[Rule, ...]:
         content = Path(path).read_bytes()
     except (OSError, ValueError):
         raise PolicyError("Ошибка чтения политики доступа") from None
-    return parse_policy(content)
-
-
-def _normalize_logins(row):
-    _require(isinstance(row, dict), "состав полей")
-    mode = row.setdefault("role_mode", "split")
-    _require(mode in ROLE_MODES, "неизвестный role_mode")
-    common = "project env postgres installation database role_mode conn_id sources targets reads writes"
-    if mode == "single":
-        # На входе запрещаем даже пустые поля split. Внутри пакета проверка
-        # каждого сеанса по его назначению остаётся общей для двух режимов.
-        _fields(row, common + " login_sha256")
-        digest = row.pop("login_sha256")
-        row.update(admin_conn_id=row["conn_id"], runner_sha256=digest, admin_sha256=digest)
-        return (("single", row["conn_id"], digest),)
-    _fields(row, common + " admin_conn_id runner_sha256 admin_sha256")
-    return (("runner", row["conn_id"], row["runner_sha256"]),
-            ("admin", row["admin_conn_id"], row["admin_sha256"]))
+    try:
+        return parse_policy(content)
+    except PolicyError as exc:
+        raise PolicyError(f"{Path(path).name}: {exc}") from None
 
 
 def parse_policy(content: bytes) -> tuple[Rule, ...]:
@@ -172,35 +208,48 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
         raise PolicyError("Ошибка чтения политики доступа") from None
     _require(isinstance(rows, list) and rows, "список разрешений")
     rules, sessions, physical, objects, servers, databases = {}, {}, {}, {}, {}, {}
-    roles, single_connections = {}, {}
     for row in rows:
-        logins = _normalize_logins(row)
+        _require(isinstance(row, dict), "состав полей")
+        for obsolete in ("role_mode", "admin_conn_id", "admin_sha256", "runner_sha256"):
+            _require(obsolete not in row, f"устаревшее поле {obsolete}")
+        _fields(row, "project env postgres installation database conn_id login_sha256 sources targets reads writes")
         key = tuple(_token(row[k]) for k in ("project", "env", "postgres"))
         _require(key not in rules and row["env"] in ("DEV", "STAGE", "PROD"), "маршрут")
         db = _installation(row["installation"]), _string(row["database"])
-        _unique(databases, db, (row["env"], row["role_mode"]), "среда БД или role_mode")
-        for kind, conn_id, digest in logins:
-            _require(isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest), "SHA-256 роли")
-            _unique(roles, (db, digest), kind, "разделение ролей")
-            _unique(sessions, _token(conn_id), (db, kind, digest), "назначение Connection")
-            if kind == "single":
-                _unique(single_connections, db, conn_id, "разные Connection для БД в single")
+        login = row["login_sha256"]
+        _require(isinstance(login, str) and re.fullmatch("[a-f0-9]{64}", login), "login_sha256")
+        conn_id = _token(row["conn_id"])
+        _unique(databases, db, (row["env"], conn_id, login), "разные среда, Connection или логин одной БД")
+        _unique(sessions, conn_id, (db, login), "назначение Connection")
         values = dict(row, sources=_schemas(row["sources"]), targets=_schemas(row["targets"]))
         destinations = set()
+        read_schemas = set()
         for mode in ("reads", "writes"):
             _require(isinstance(row[mode], list), mode)
             bindings = []
             for item in row[mode]:
-                _fields(item, "relation server system pdb schema table")
+                broad = isinstance(item, dict) and "local_schema" in item
+                if broad:
+                    _require(mode == "reads", "local_schema только для чтения")
+                    _fields(item, "local_schema server system pdb schema")
+                else:
+                    _fields(item, "relation server system pdb schema table")
+                server = _string(item["server"])
+                destination = _token(item["system"]), _string(item["pdb"])
+                _unique(servers, (db, server), destination, "назначение сервера")
+                destinations.add((server, *destination))
+                schema = _string(item["schema"])
+                if broad:
+                    local = _string(item["local_schema"])
+                    _require(local in values["sources"] and not any(c in local + schema for c in "*?%"),
+                             "local_schema или схема Oracle")
+                    permission = ReadSchema(local, server, schema)
+                    _require(permission not in read_schemas, "повтор local_schema")
+                    read_schemas.add(permission)
+                    continue
                 obj = relation(item["relation"])
                 _require(obj[0] in values["sources" if mode == "reads" else "targets"], mode)
-                server = _string(item["server"])
-                remote = (_token(item["system"]), _string(item["pdb"]),
-                          _string(item["schema"]), _string(item["table"]))
-                # Общий сервер ведёт в одну систему и PDB даже у разных проектов.
-                # Разрешения на сами объекты проверяются отдельно в reads и writes.
-                _unique(servers, (db, server), remote[:2], "назначение сервера")
-                destinations.add((server, *remote[:2]))
+                remote = (*destination, schema, _string(item["table"]))
                 _unique(objects, (db, obj), (server, remote), "назначение foreign table")
                 if mode == "writes":
                     # Конкуренция разрешается общей блокировкой только на одном локальном OID.
@@ -208,33 +257,44 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
                 bindings.append(Binding(obj, server, *remote[2:]))
             _require(len(set(bindings)) == len(bindings), "повтор объекта")
             values[mode] = tuple(bindings)
-        _require(values["reads"] or values["writes"], "нет разрешённых направлений")
+        values["read_schemas"] = tuple(sorted(read_schemas, key=lambda x: (x.local_schema, x.server, x.schema)))
         rules[key] = Rule(**values, destinations=tuple(sorted(destinations)))
     return tuple(rules.values())
 
 
-def connection_rule(policy, *, project, env, postgres, conn_id, admin_conn_id, role_mode) -> Rule:
+def connection_rule(policy, *, project, env, postgres, conn_id) -> Rule:
     """Возвращает согласованное правило логической БД или вызывает PolicyError."""
     rule = next((r for r in policy if (r.project, r.env, r.postgres) == (project, env, postgres)), None)
     _require(rule is not None, "проект, среда или БД")
-    _require(rule.role_mode == role_mode, "расхождение role_mode в YAML и политике")
-    _require((rule.conn_id, rule.admin_conn_id) == (conn_id, admin_conn_id), "подключения к БД")
+    _require(rule.conn_id == conn_id, "подключение к БД")
     return rule
 
 
-def authorize(policy, *, project, env, postgres, conn_id, admin_conn_id, flow_id,
-              direction, source, target, retention=False, role_mode="split") -> Grant:
+def authorize(policy, *, project, env, postgres, conn_id, flow_id,
+              direction, source, target, retention=False) -> Grant:
     """Разрешает эффективное направление и объекты до подключения или вызывает PolicyError."""
     rule = connection_rule(policy, project=project, env=env, postgres=postgres,
-                           conn_id=conn_id, admin_conn_id=admin_conn_id, role_mode=role_mode)
+                           conn_id=conn_id)
     _require(isinstance(flow_id, str) and flow_id.startswith(project + "__")
              and len(flow_id) > len(project) + 2, "проект или поток")
     src, dst = relation(source), relation(target)
     _require(src[0] in rule.sources and dst[0] in rule.targets, "схема вне проекта")
-    _require(direction == "oracle2pg" and rule.reads or
+    _require(direction == "oracle2pg" and (rule.reads or rule.read_schemas) or
              direction == "pg2oracle" and not retention and any(
                  b.relation == dst for b in rule.writes), "направление или назначение")
     return Grant(rule, flow_id, direction, src, dst, retention)
+
+
+def read_allowed(rule, binding):
+    """Проверяет конкретный объект из каталога, включая фактическое имя таблицы Oracle."""
+    exact = [entry for entry in rule.reads if entry.relation == binding.relation]
+    if exact:
+        return binding in exact
+    # table у oracle_fdw также может быть произвольным SELECT в скобках.
+    # Разрешение схемы распространяется только на имена хранимых объектов.
+    return (isinstance(binding.table, str) and bool(binding.table.strip())
+            and not binding.table.lstrip().startswith("(")
+            and ReadSchema(binding.relation[0], binding.server, binding.schema) in rule.read_schemas)
 
 
 def verify_catalog(grant: Grant, *, source: Name, target: Name, bindings, view=False):
@@ -242,7 +302,7 @@ def verify_catalog(grant: Grant, *, source: Name, target: Name, bindings, view=F
     _require((source, target) == (grant.source, grant.target), "подмена объекта")
     facts = set(bindings)
     if grant.direction == "oracle2pg":
-        _require(facts and facts.issubset(grant.rule.reads)
+        _require(facts and all(read_allowed(grant.rule, b) for b in facts)
                  and (view or {b.relation for b in facts} == {source}), "источник FDW")
     else:
         _require(not view and len(facts) == 1 and facts.issubset(grant.rule.writes)

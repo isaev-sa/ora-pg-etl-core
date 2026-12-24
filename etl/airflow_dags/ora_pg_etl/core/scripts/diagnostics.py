@@ -18,7 +18,7 @@ class Issue:
 
 _FIELDS = {f.name for f in fields(TableConfig)}
 _STAGES = _FIELDS | {
-    "objects", "relations", "session", "policy", "transaction", "state", "registration",
+    "config", "objects", "relations", "session", "policy", "transaction", "state", "registration",
     "delete_check", "retention", "pushdown", "permissions", "dependencies", "binding",
 }
 
@@ -33,17 +33,15 @@ _RELATIONS = {
     "view_schema": ("source", "source"),
     "view_dependencies": ("source", "source"),
     "view_select": ("source", "source"),
+    "view_binding": ("source", "source"),
     "object_changed": ("source", "source"),
-    "view_project": ("source", "source"),
-    "view_owner": ("source", "source"),
-    "view_access": ("source", "source"),
     "view_unpopulated": ("source", "source"),
-    "view_dependency": ("source", "source"),
-    "view_expression": ("source", "source"),
     "source_rls": ("source", "source"),
     "oracle_key": ("target", "target"),
     "delete_shared": ("delete_check", "target"),
     "history_shared": ("target", "target"),
+    "bulk_shared": ("oracle_bulk_delete", "target"),
+    "bulk_mode": ("oracle_bulk_delete", "oracle_bulk_delete"),
 }
 _FDW = {"fdw_kind", "fdw_server", "fdw_usage", "fdw_mapping", "fdw_select", "fdw_insert",
         "fdw_readonly", "fdw_dblink", "fdw_route"}
@@ -59,6 +57,7 @@ _COLUMNS = {
     "safety_lag": ("safety_lag", "safety_lag"),
     "delete_period_mode": ("delete_check", "delete_check_period_mode"),
     "delete_col": ("delete_check", "delete_check_col"),
+    "delete_strategy": ("delete_check", "delete_check_strategy"),
     "delete_interval": ("delete_check", "delete_check_interval"),
     "delete_period": ("delete_check", "delete_check_mode"),
     "delete_profile": ("delete_check", "profile"),
@@ -67,6 +66,7 @@ _COLUMNS = {
     "delete_trigger": ("delete_check", "target"),
     "delete_isolation": ("delete_check", "delete_check_mode"),
     "delete_plan": ("delete_check", "key_cols"),
+    "delete_range_plan": ("delete_check", "delete_check_strategy"),
 }
 _RETENTION = {
     "retention_mode": ("retention", "retention_mode"),
@@ -82,9 +82,44 @@ _RETENTION = {
 _CORE = {
     "relations": _RELATIONS, "load_cols": _COLUMNS, "retention": _RETENTION,
     "binding": {"oracle_binding": ("target", "target")},
+    "oracle_bulk_delete": {
+        "bulk_route": ("oracle_bulk_delete", "target"),
+        "bulk_execute": ("oracle_bulk_delete", "oracle_bulk_delete"),
+        "bulk_privilege": ("oracle_bulk_delete", "target"),
+        "bulk_peer": ("oracle_bulk_delete", "target"),
+        "bulk_trigger": ("oracle_bulk_delete", "target"),
+    },
+}
+
+_ORACLE_BULK = {
+    "20901": "bulk_remote_identity",
+    "20902": "bulk_remote_object",
+    "20903": "bulk_remote_privilege",
+    "20904": "bulk_remote_trigger",
+    "20905": "bulk_remote_cascade",
+    "20906": "bulk_remote_policy",
+    "20908": "bulk_remote_alias",
+    "20909": "bulk_remote_ambiguous",
 }
 
 _MESSAGES = {
+    "bulk_shared": "для массового удаления выделите отдельную таблицу Oracle одному потоку",
+    "bulk_mode": "массовое удаление допустимо для pg2oracle State-replace",
+    "bulk_route": "сверьте приёмник, PDB и mapping с допуском confirm_oracle_bulk_target",
+    "bulk_execute": "выдайте владельцу ядра прямой EXECUTE на oracle_execute(name,text) и закройте доступ PUBLIC",
+    "bulk_privilege": "проверьте права SELECT, INSERT и DELETE на foreign table",
+    "bulk_peer": "подтвердите новый или изменившийся маршрут записи через admin",
+    "bulk_trigger": "сверьте активные триггеры DELETE на foreign table",
+    "bulk_remote_identity": "сверьте DB_UNIQUE_NAME, PDB и SESSION_USER Oracle с подтверждёнными значениями",
+    "bulk_remote_object": "сверьте OBJECT_ID и порядок настройки выделенной физической таблицы Oracle",
+    "bulk_remote_privilege": "проверьте прямые Oracle SELECT, INSERT и DELETE у пользователя write mapping",
+    "bulk_remote_trigger": "сверьте активные триггеры DELETE на физической таблице Oracle",
+    "bulk_remote_cascade": "у цели есть входящий каскад Oracle DELETE или SET NULL",
+    "bulk_remote_policy": "на физической таблице Oracle включена политика строк",
+    "bulk_remote_alias": "второй маршрут записи ведёт к выделенной таблице Oracle",
+    "bulk_remote_ambiguous": "сверьте неоднозначное назначение второго Oracle-маршрута",
+    "bulk_remote": "подключитесь тем же mapping и проверьте таблицу Oracle, сведения словаря, права, "
+                   "триггеры DELETE, входящие каскады и политики строк",
     "object_name": "проверьте полное имя и схему постоянного прикладного объекта",
     "object_missing": "объект отсутствует. Проверьте имя и схему",
     "schema_usage": "нет USAGE на схему. Проверьте права владельца ядра",
@@ -97,14 +132,9 @@ _MESSAGES = {
     "target_inheritance": "используйте приёмник без наследования",
     "view_schema": "схема VIEW отсутствует в filter_schemas. Сверьте доверенные схемы установки",
     "view_dependencies": "проверьте, что VIEW напрямую зависит от одной foreign table oracle_fdw",
+    "view_binding": "сверьте OID, схему и имя представления с политикой и повторите регистрацию",
     "view_select": "проверьте право SELECT на представление и USAGE на схему",
-    "view_project": "проверьте имя схемы локального представления и префикс ID проекта",
-    "view_owner": "проверьте владельца локального представления и доверенную роль схемы проекта",
-    "view_access": "проверьте SELECT на базовые таблицы для владельца и при security_invoker для роли ядра",
     "view_unpopulated": "материализованное представление не заполнено. Владелец источника должен выполнить REFRESH",
-    "view_dependency": "проверьте прямые зависимости от обычных таблиц схемы проекта без наследования",
-    "view_expression": "проверьте ONLY для каждой таблицы, встроенные операции, типы и экранирование имён "
-                       "и псевдонимов в определении представления",
     "fdw_kind": "проверьте, что foreign table использует oracle_fdw",
     "fdw_server": "проверьте сервер FDW в списке разрешённых для этого направления",
     "fdw_usage": "нет USAGE на сервер FDW. Проверьте права владельца VIEW или вызывающей роли",
@@ -114,6 +144,7 @@ _MESSAGES = {
     "fdw_readonly": "проверьте опцию readonly приёмника Oracle",
     "fdw_dblink": "используйте объект Oracle без dblink",
     "fdw_route": "маршрут oracle_fdw не подтверждён. Сверьте объект, сервер, права и mapping",
+    "route_changed": "фактический маршрут FDW отличается от регистрации. Сверьте объект и назначение сервера",
     "catalog_binding": "привязка Oracle не соответствует разрешению проекта. Сверьте объект и маршрут FDW",
     "oracle_binding": "не удалось подтвердить приёмник Oracle. Сверьте настройки маршрута записи",
     "oracle_key": "для upsert и replace проверьте опцию key на колонках PK приёмника Oracle",
@@ -129,17 +160,19 @@ _MESSAGES = {
     "watermark_col": "проверьте наличие колонки в источнике. Ожидается timestamp without time zone",
     "safety_lag": "проверьте конечный неотрицательный интервал без сдвига границы вперёд",
     "delete_shared": "для сверки удалений выделите отдельный приёмник",
+    "delete_strategy": "выберите batches или range. Для range нужен oracle2pg State-incremental by_key_period и дата в key_cols",
+    "delete_range_plan": "проверьте обе включённые границы даты и неизменный фильтр VIEW в Oracle query",
     "delete_period_mode": "проверьте delete_check_period_mode. Допустимы rolling и calendar_month",
     "delete_col": "проверьте delete_check_col в проекции и тип даты или времени в приёмнике",
     "delete_interval": "проверьте положительный delete_check_interval и соответствие режиму периода",
     "delete_period": "задавайте параметры периода только для by_key_period",
     "delete_profile": "для сверки удалений используйте State-upsert",
     "delete_privilege": "для сверки удалений требуется DELETE на приёмнике. Проверьте права владельца ядра",
-    "delete_precision": "сверьте типы ключей и исключите потерю точности real или double precision",
+    "delete_precision": "сверьте точность всех частей ключа по фактическим типам Oracle, FDW, VIEW и приёмника",
     "delete_trigger": "проверьте триггеры, правила и каскады DELETE на приёмнике",
     "delete_isolation": "для единого снимка проверьте isolation_level сервера oracle_fdw",
     "delete_explain": "не удалось построить план поиска ключей. Проверьте VIEW, типы ключей и доступ к FDW",
-    "delete_plan": "проверьте передачу всех частей ключа в Oracle query при поиске по порции ключей",
+    "delete_plan": "проверьте прямую проекцию всех частей ключа и передачу условий в Oracle query",
     "retention_mode": "проверьте режим retention_mode",
     "retention_interval": "проверьте конечный положительный retention_interval и сдвиг порога в прошлое",
     "retention_calendar": "проверьте календарную границу и целое число месяцев или лет в retention_interval",
@@ -153,8 +186,7 @@ _MESSAGES = {
     "retention_owners": "несколько владельцев retention. Оставьте одного владельца общей цели",
     "retention_incompatible": "несовместимая цель retention. Для всех потоков цели проверьте oracle2pg и upsert",
     "temp": "для снимков требуется TEMP в БД. Проверьте права владельца ядра",
-    "source_rls": "проверьте RLS источника. Для локального представления проверьте ENABLE и FORCE "
-                  "на базовых таблицах, даже если политики не созданы",
+    "source_rls": "проверьте RLS источника",
     "target_rls": "проверьте активную политику RLS приёмника",
     "lock_target": "проверьте право блокировки приёмника в SHARE ROW EXCLUSIVE",
     "delete": "проверьте право DELETE на приёмнике для замены строк",
@@ -175,14 +207,17 @@ _MESSAGES = {
     "orphan_state": "есть состояние без конфигурации. Сверьте историю и исходную регистрацию",
     "state_change": "при наличии состояния нельзя менять {field}. Используйте новый ID или отдельную миграцию",
     "state_binding": "при наличии состояния нельзя менять привязку Oracle. Сверьте исходный маршрут",
+    "yaml": "проверьте файл потока, профиль, cron и настройки среды",
+    "filename": "ожидается обычный файл flows/<project>__<flow_id>.yaml",
+    "stale": "параметры или разрешения изменились после постановки в очередь",
     "policy": "проверьте правила проекта, направление, подключения и общие цели",
     "policy_flow": "политика не разрешает поток. Сверьте направление, объекты и маршрут проекта",
-    "policy_connection": "политика не подтверждает подключение. Сверьте среду, режим и подключения",
+    "policy_connection": "политика не подтверждает подключение. Сверьте среду и conn_id",
     "policy_names": "совпадение имён. Проверьте уникальность ID и dag_id",
     "policy_scope": "операция отклонена до работы с БД. Проверьте отказы остальных потоков",
     "session": "проверьте подключение, идентичность БД и логины сеанса",
-    "owner": "проверьте владельца ядра и право перехода в его роль",
-    "mode": "сверьте режим, роли и версию установки с политикой",
+    "owner": "проверьте версию ядра, владельца и его права",
+    "mode": "сверьте версию установки с политикой",
     "runner": "проверьте права роли исполнителя и её логина",
     "installation": "требуется проектная установка SQL-ядра. Проверьте режим установки",
     "busy": "конфигурация или состояние заняты. Дождитесь завершения операции",
@@ -241,6 +276,10 @@ def sql_issue(exc, stage, field=None):
         cause = _CORE.get(stage, {}).get(reason)
         if cause:
             return Issue(cause[0], reason, cause[1], state)
+    if stage == "oracle_bulk_delete":
+        oracle_code = re.search(r"\bORA-(2090[1-689]):", getattr(diag, "message_detail", None) or "")
+        reason = _ORACLE_BULK[oracle_code[1]] if oracle_code else "bulk_remote"
+        return Issue(stage, reason, field, state)
     return Issue(stage, "db_error", None if stage == "relations" else field, state)
 
 

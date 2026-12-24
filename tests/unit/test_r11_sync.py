@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from route_fixture import demo_route
+
 from etl.airflow_dags.ora_pg_etl.core import runtime, sync
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_db import GroupResult
 
@@ -43,7 +45,7 @@ class Cycles(unittest.TestCase):
     def run_db(self, op, flows, policy, connect, *, project, postgres, ids):
         self.calls.append((op, project, postgres, ids))
         status = self.status.get((op, postgres), "committed" if op == "apply" else "ok")
-        return (GroupResult(postgres, status, ()),)
+        return (GroupResult(postgres, status, (), confirmed={f.table.id: demo_route(f) for f in flows if f.table.id in ids}),)
 
     def cycle(self, **kwargs):
         self.calls.clear()
@@ -60,7 +62,7 @@ class Cycles(unittest.TestCase):
     def test_noop_schedule_and_registration(self):
         self.assertTrue(all(r.ok for r in self.cycle()))
         self.assertEqual(len(self.memory), 6)
-        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(len(self.calls), 12)
         self.assertEqual(self.paused, set(self.memory))
         self.cycle()
         self.assertFalse(self.calls or self.paused)
@@ -76,19 +78,14 @@ class Cycles(unittest.TestCase):
         self.assertEqual([c[3] for c in self.calls], [{old.flow_id}]*2)
         self.assertNotEqual(self.memory[old.flow_id].generation, old.generation)
 
-    def test_role_mode_change_only_replaces_affected_generations(self):
+    def test_login_change_only_replaces_affected_generations(self):
         original = self.snapshot
-        billing, crm = original.projects
         key = "billing__payments"
-        # Имя БД и подключение исполнителя прежние. Меняются режим и
-        # административное подключение только у analytics.
-        flows = tuple(replace(f, role_mode="single", admin_conn_id=f.planning.postgres_conn_id)
-                      if f.table.id == key else f for f in billing.flows)
-        policy = tuple(replace(r, role_mode="single", admin_conn_id=r.conn_id, admin_sha256=r.runner_sha256)
+        policy = tuple(replace(r, login_sha256="1" * 64)
                        if r.env == "DEV" and r.postgres == "analytics" else r for r in original.policy)
-        single = replace(original, projects=(replace(billing, flows=flows), crm), policy=policy)
+        changed = replace(original, policy=policy)
         self.cycle()
-        for snapshot in (single, original):
+        for snapshot in (changed, original):
             previous = self.memory.copy()
             self.snapshot = snapshot
             self.assertTrue(all(r.ok for r in self.cycle()))
@@ -117,9 +114,10 @@ class Cycles(unittest.TestCase):
 
         with patch.object(runtime, "records", side_effect=read):
             self.assertEqual(sum(not r.ok for r in self.cycle()), 1)
-            self.assertEqual({c[1] for c in self.calls}, {"billing"})
+            self.assertEqual({c[1] for c in self.calls}, {"crm", "billing"})
+            self.assertEqual(len(self.calls), 10)
             self.assertTrue(all(r.ok for r in self.cycle(operation="check", project="billing")))
-            self.assertEqual(len(self.calls), 2)
+            self.assertEqual(len(self.calls), 3)
             self.assertEqual({c[1] for c in self.calls}, {"billing"})
             self.assertNotIn("crm__clients", self.memory)
 
@@ -163,7 +161,7 @@ class Cycles(unittest.TestCase):
         self.cycle()
         old = self.memory["crm__clients"]
         self.db.run_groups = Mock(return_value=(GroupResult("dwh", "failed", (), (old.flow_id,)),))
-        self.cycle(operation="check", project="crm")
+        self.cycle(operation="check", flow_id=old.flow_id)
         self.assertEqual(self.paused, {old.flow_id})
         self.assertEqual(self.memory[old.flow_id].phase, "blocked")
         self.db.run_groups = self.run_db
@@ -175,20 +173,18 @@ class Cycles(unittest.TestCase):
     def test_manual_apply_repairs_only_reported_drift(self):
         self.cycle()
         before = self.memory.copy()
-        group = {f.table.id for f in self.snapshot.projects[1].flows}
-        for failed, expected in [(("crm__clients",), {"crm__clients"}), ((), group)]:
-            with self.subTest(failed=failed):
-                self.db.run_groups = Mock(side_effect=[
-                    (GroupResult("dwh", "failed", (), failed),),
-                    (GroupResult("dwh", "committed", ()),),
-                    (GroupResult("dwh", "ok", ()),),
-                ])
-                result, = self.cycle(operation="apply", project="crm")
-                self.assertTrue(result.ok)
-                self.assertEqual(self.paused, expected)
-                self.assertEqual({key for key in before if before[key] != self.memory[key]}, expected)
-                self.assertEqual([c.kwargs["ids"] for c in self.db.run_groups.call_args_list],
-                                 [group, expected, expected])
+        key = "crm__clients"
+        def drift(action, *args, **kw):
+            if action == "check" and kw["ids"] == {key} and not self.paused:
+                return (GroupResult("dwh", "failed", (), (key,)),)
+            return self.run_db(action, *args, **kw)
+        self.db.run_groups = Mock(side_effect=drift)
+        results = self.cycle(operation="apply", project="crm")
+        self.assertTrue(all(r.ok for r in results))
+        self.assertEqual(self.paused, {key})
+        self.assertEqual({k for k in before if before[k] != self.memory[k]}, {key})
+        self.assertEqual([c.kwargs["ids"] for c in self.db.run_groups.call_args_list],
+                         [{key}] * 3 + [{"crm__export_results"}, {"crm__products"}])
 
     def test_missing_registration_with_marker_cannot_acquire_new_database(self):
         self.marker.return_value = {"attempt_id": "pending"}
@@ -216,6 +212,7 @@ class Cycles(unittest.TestCase):
 
     def test_lifecycle(self):
         original = self.snapshot
+        billing, crm = original.projects
         self.cycle()
         old = self.memory["crm__clients"]
         self.edit_crm(table=replace(original.projects[1].flows[0].table, enabled=False))
@@ -224,7 +221,6 @@ class Cycles(unittest.TestCase):
         self.snapshot = original
         self.cycle()
         self.assertNotEqual(self.memory[old.flow_id].generation, old.generation)
-        billing, crm = original.projects
         for errors, phase in (((), "removed"), (("unavailable",), "blocked")):
             self.snapshot = replace(original, projects=(billing, replace(crm, flows=(), errors=errors)))
             self.cycle()

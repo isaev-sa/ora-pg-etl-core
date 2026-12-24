@@ -1,5 +1,7 @@
 """Р10.07. Исполнитель из временной поставки с подстановками Airflow и PostgreSQL."""
 
+from route_fixture import demo_route
+
 from importlib import import_module
 from dataclasses import replace
 from pathlib import Path
@@ -19,7 +21,7 @@ LOG = "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)"
 SESSION = dict(isolation_level="READ COMMITTED", autocommit=False)
 CLIENT = "crm__clients"
 EXPORT = "crm__export_results"
-FACTS = ("7400000000000000001", "dwh", "r10_crm", "r10_crm")
+FACTS = ("7400000000000000001", "dwh", "airflow_fdw", "airflow_fdw")
 SINGLE = ("7400000000000000002", "analytics", "airflow_fdw", "airflow_fdw")
 
 
@@ -30,8 +32,8 @@ class Stopped(Exception):
 def connection(facts=FACTS, *, allowed=True):
     conn = Mock()
     conn.cursor.return_value.fetchone.side_effect = [facts, (allowed, None)]
-    if facts == SINGLE:
-        conn.cursor.return_value.fetchall.return_value = [("single", SINGLE[2], SINGLE[2], True)]
+    if facts:
+        conn.cursor.return_value.fetchall.return_value = [(facts[2], True)]
     return conn
 
 
@@ -60,11 +62,12 @@ class Factory(unittest.TestCase):
                 del sys.modules[name]
         self.factory = import_module("ora_pg_etl.core.factory")
         self.runtime = self.factory.runtime
+        self.enterContext(patch.object(self.runtime, "verify_registered_route"))
         self.active = self.enterContext(patch.object(self.runtime, "active", return_value=True))
         self.records = self.enterContext(patch.object(self.runtime, "records"))
         self.lock = self.enterContext(patch.object(self.runtime, "lock_runner"))
         self.probe = self.runtime.access.SESSION_SQL
-        self.executor = self.runtime._EXECUTOR_SQL
+        self.executor = self.runtime.access.OWNER_SQL
         self.metadata = self.enterContext(patch.object(self.runtime, "_metadata"))
         self.guard_cls = self.enterContext(patch.object(self.factory, "Guard"))
         self.guard = self.guard_cls.return_value
@@ -74,7 +77,7 @@ class Factory(unittest.TestCase):
         directory = self.root / project / "etl/config"
         snapshot = self.runtime.parse_projects(self.root, only=project)
         self.records.return_value = {
-            f.table.id: replace(self.runtime.candidate(f, snapshot.policy), phase="ready")
+            f.table.id: replace(self.runtime.candidate(f, snapshot.policy, demo_route(f)), phase="ready")
             for f in snapshot.flows
         }
         self.operator.reset_mock()
@@ -108,7 +111,7 @@ class Factory(unittest.TestCase):
             self.execute()
         self.lock.assert_called_once()
         self.assertEqual(conn.cursor.return_value.execute.call_args_list,
-                         [call(self.probe), call(self.executor, ("split",))])
+                         [call(self.probe), call(self.executor), call(self.runtime.access.VERSION_SQL)])
         conn.close.assert_called_once()
 
     def test_scheduled_inbound_and_manual_outbound(self):
@@ -124,11 +127,12 @@ class Factory(unittest.TestCase):
                 self.assertIsNone(self.execute())
                 self.metadata.assert_called_with(self.ti.dag_id, "run")
                 self.guard_cls.assert_called_with("DEV", uid, "run", 2)
-                self.hook.assert_called_once_with(postgres_conn_id="pg_crm_dev")
+                self.hook.assert_called_once_with(postgres_conn_id="pg_dwh_dev")
                 self.assertEqual(conn.mock_calls, [
                     call.set_session(**SESSION), call.cursor(), call.cursor().execute(self.probe),
-                    call.cursor().fetchone(), call.cursor().execute(self.executor, ("split",)),
-                    call.cursor().fetchone(), call.cursor().execute(LOAD, (uid, *params)),
+                    call.cursor().fetchone(), call.cursor().execute(self.executor),
+                    call.cursor().fetchone(), call.cursor().execute(self.runtime.access.VERSION_SQL),
+                    call.cursor().fetchall(), call.cursor().execute(LOAD, (uid, *params)),
                     call.commit(), call.cursor().close(), call.close()])
                 self.assertEqual(self.guard.mock_calls, [call.pending(), call.hold(ANY, "COMMIT"), call.release()])
                 self.hook.reset_mock()
@@ -137,7 +141,7 @@ class Factory(unittest.TestCase):
     def test_second_database(self):
         self.variable.return_value = "PROD"
         self.prepare("billing__payments", project="billing")
-        self.connect.return_value = connection(("7400000000000000003", "analytics", "r10_analytics", "r10_analytics"))
+        self.connect.return_value = connection(("7400000000000000003", "analytics", "airflow_fdw", "airflow_fdw"))
         self.execute()
         self.guard_cls.assert_called_once_with("PROD", "billing__payments", "run", 2)
         self.hook.assert_called_once_with(postgres_conn_id="pg_analytics_prod")
@@ -168,14 +172,14 @@ class Factory(unittest.TestCase):
                     self.assertEqual(first.rollback.call_count, int(outcome == "error"))
                     self.guard.release.assert_not_called()
                     self.assertEqual(journal.cursor.return_value.execute.call_args_list, [
-                        call(self.probe), call(self.executor, ("single",)), call(self.runtime._SINGLE_SQL),
+                        call(self.probe), call(self.executor), call(self.runtime.access.VERSION_SQL),
                         call(LOG, ("billing__payments", ANY, outcome, ANY, "oracle2pg", "State-incremental")),
                     ])
                     journal.commit.assert_called_once_with()
                     journal.close.assert_called_once_with()
                 first.close.assert_called_once_with()
                 self.assertEqual(first.cursor.return_value.execute.call_args_list, [
-                    call(self.probe), call(self.executor, ("single",)), call(self.runtime._SINGLE_SQL),
+                    call(self.probe), call(self.executor), call(self.runtime.access.VERSION_SQL),
                     call(LOAD, ("billing__payments", None, None, None)),
                 ])
                 self.assertEqual(self.hook.call_args_list,
@@ -198,25 +202,24 @@ class Factory(unittest.TestCase):
                     with self.assertRaises(Stopped):
                         self.execute()
                     self.assertEqual(self.lock.call_count, int(allowed))
-                    self.assertEqual(conn.cursor.return_value.execute.call_count, 2 + int(allowed and env == "STAGE"))
+                    self.assertEqual(conn.cursor.return_value.execute.call_count, 2 + int(allowed))
                     conn.commit.assert_not_called()
                     conn.close.assert_called_once()
             self.guard.hold.assert_not_called()
 
-    def test_stale_single_after_change_to_split_with_same_owner(self):
+    def test_old_or_inconsistent_version_with_same_owner(self):
         self.variable.return_value = "STAGE"
         self.prepare("billing__payments", project="billing")
         owner = SINGLE[2]
-        version = ("single", owner, owner, True)
-        for rows in ([], [version, version], [("split", owner, "runner", True)],
-                     [("split", owner, owner, True)], [("single", owner, owner.upper(), True)],
-                     [("single", owner.upper(), owner, True)], [("single", owner, owner, False)]):
+        version = (owner, True)
+        for rows in ([], [version, version], [("other", True)], [(owner, False)],
+                     [("split", owner, "runner", True)], [("single", owner, owner, True)]):
             conn = self.connect.return_value = connection(SINGLE)
             conn.cursor.return_value.fetchall.return_value = rows
             with self.subTest(rows=rows), self.assertRaises(Stopped):
                 self.execute()
             self.assertEqual(conn.cursor.return_value.execute.call_args_list, [
-                call(self.probe), call(self.executor, ("single",)), call(self.runtime._SINGLE_SQL)])
+                call(self.probe), call(self.executor), call(self.runtime.access.VERSION_SQL)])
             conn.commit.assert_not_called()
             conn.close.assert_called_once()
         self.lock.assert_not_called()
@@ -233,7 +236,7 @@ class Factory(unittest.TestCase):
         self.assertIn("PolicyError", messages.output[0])
         self.assertNotIn("private", messages.output[0])
         self.assertEqual(journal.cursor.return_value.execute.call_args_list,
-                         [call(self.probe), call(self.executor, ("single",))])
+                         [call(self.probe), call(self.executor)])
         journal.commit.assert_not_called()
         self.guard.hold.assert_called_once_with(ANY, "COMMIT")
         self.guard.release.assert_not_called()
@@ -251,8 +254,8 @@ class Factory(unittest.TestCase):
             self.assertNotIn("private", str(failure.exception))
         self.variable.side_effect = None
         for name, old, new in (("ora_pg_etl/core/factory.py", b"load", b"load2"),
-                               ("crm/etl/config/envs/dev.yaml", b"0 9 ", b"0 8 "),
-                               ("crm/etl/config/integrations.base.yaml", b"crm.clients", b"crm.other")):
+                               ("crm/etl/config/flows/crm__clients.yaml", b"0 9 ", b"0 8 "),
+                               ("crm/etl/config/flows/crm__clients.yaml", b"crm.clients", b"crm.other")):
             path = self.root / name
             content = path.read_bytes()
             path.write_bytes(content.replace(old, new))
@@ -318,21 +321,21 @@ class Factory(unittest.TestCase):
         self.prepare(EXPORT, conf=dict(direction="oracle2pg"))
         first, second = connection(), connection()
         self.connect.side_effect = [first, second]
-        first.cursor.return_value.execute.side_effect = [None, None, RuntimeError("private SQL")]
+        first.cursor.return_value.execute.side_effect = [None, None, None, RuntimeError("private SQL")]
         with self.assertRaises(RuntimeError) as error:
             self.execute()
         self.assertNotIn("private", str(error.exception))
         self.assertTrue(error.exception.__suppress_context__)
-        self.assertEqual(self.hook.call_args_list, [call(postgres_conn_id="pg_crm_dev")] * 2)
+        self.assertEqual(self.hook.call_args_list, [call(postgres_conn_id="pg_dwh_dev")] * 2)
         first.cursor.return_value.execute.assert_called_with(LOAD, (EXPORT, None, None, "oracle2pg"))
         first.rollback.assert_called_once_with()
         first.commit.assert_not_called()
         first.close.assert_called_once_with()
         self.assertEqual(second.mock_calls, [
             call.set_session(**SESSION), call.cursor(), call.cursor().execute(self.probe),
-            call.cursor().fetchone(), call.cursor().execute(self.executor, ("split",)),
-            call.cursor().fetchone(),
-            call.cursor().execute(LOG, (EXPORT, ANY, "error", "private SQL", "oracle2pg", "State-full")),
+            call.cursor().fetchone(), call.cursor().execute(self.executor),
+            call.cursor().fetchone(), call.cursor().execute(self.runtime.access.VERSION_SQL),
+            call.cursor().fetchall(), call.cursor().execute(LOG, (EXPORT, ANY, "error", "private SQL", "oracle2pg", "State-full")),
             call.commit(), call.cursor().close(), call.close()])
 
     def test_wrong_journal_session_after_rollback_or_lost_commit(self):
@@ -343,7 +346,7 @@ class Factory(unittest.TestCase):
             if unknown:
                 first.commit.side_effect = OSError("COMMIT")
             else:
-                first.cursor.return_value.execute.side_effect = [None, None, RuntimeError("CALL")]
+                first.cursor.return_value.execute.side_effect = [None, None, None, RuntimeError("CALL")]
             with self.subTest(unknown=unknown), self.assertLogs("ora_pg_etl.core.etl_load") as logs:
                 with self.assertRaises(Stopped if unknown else RuntimeError):
                     self.execute()
@@ -362,14 +365,14 @@ class Factory(unittest.TestCase):
             first, second = connection(), connection()
             self.connect.side_effect = [first, second]
             if phase == "ROLLBACK":
-                first.cursor.return_value.execute.side_effect = [None, None, RuntimeError("CALL")]
+                first.cursor.return_value.execute.side_effect = [None, None, None, RuntimeError("CALL")]
             getattr(first, phase.lower()).side_effect = OSError("lost")
             with self.subTest(phase=phase), self.assertRaisesRegex(Stopped, phase):
                 self.execute()
             self.guard.hold.assert_called_with(ANY, phase)
             self.guard.release.assert_not_called()
             self.assertEqual(second.cursor.return_value.execute.call_args_list, [
-                call(self.probe), call(self.executor, ("split",)),
+                call(self.probe), call(self.executor), call(self.runtime.access.VERSION_SQL),
                 call(LOG, (EXPORT, ANY, "unknown", "lost", "pg2oracle", "State-full"))])
             second.commit.assert_called_once_with()
 
@@ -377,7 +380,7 @@ class Factory(unittest.TestCase):
         self.prepare(EXPORT)
         first = connection()
         self.connect.side_effect = [first, OSError("private journal")]
-        first.cursor.return_value.execute.side_effect = [None, None, RuntimeError("CALL")]
+        first.cursor.return_value.execute.side_effect = [None, None, None, RuntimeError("CALL")]
         first.rollback.side_effect = OSError("private rollback")
         self.guard.hold.side_effect = OSError("private metadata")
         with self.assertLogs("ora_pg_etl.core.etl_load") as logs, self.assertRaises(Stopped) as error:

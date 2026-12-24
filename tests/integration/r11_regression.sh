@@ -11,23 +11,7 @@ cd "$root/docker"
 [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]+$ ]]
 export TMPDIR="${R11_REPORT_DIR:-$root/test-results/$COMPOSE_PROJECT_NAME}"
 [[ "$TMPDIR" = /* ]]
-mode="${R12_MODE:-split}"
-case "$mode/${R12_MATRIX:-0}" in
-    single/1)
-        if [[ "${R11_DISPOSABLE:-}" != "$root" || -e "$root/.git" ]]; then
-            echo "Для single выберите одноразовую копию через R11_DISPOSABLE" >&2
-            exit 2
-        fi
-        export COMPOSE_FILE="docker-compose.yml:r12.yml:$TMPDIR/wal.yml"
-        ;;
-    split/0)
-        export COMPOSE_FILE="docker-compose.yml:$TMPDIR/wal.yml"
-        ;;
-    *)
-        echo "Ожидается split без R12_MATRIX или R12_MODE=single с R12_MATRIX=1" >&2
-        exit 2
-        ;;
-esac
+export COMPOSE_FILE="docker-compose.yml:$TMPDIR/wal.yml"
 set -a
 . ./xe.env.example
 set +a
@@ -97,21 +81,16 @@ check_idle() {
 }
 
 check_installation() {
-    # Проверяем и декларацию, и фактическое владение, и вызов от исполнителя.
-    # Один и тот же проект Compose мог использоваться до смены режима.
-    local db target owner runner access expected observed evidence=""
+    local db owner=airflow_fdw expected observed evidence="" revision
+    revision=$(sed -nE 's/.*v_target_revision constant integer := ([0-9]+);/\1/p' "$root/etl/sql/01_schema.sql")
+    [[ "$revision" =~ ^[0-9]+$ ]]
     for db in dwh analytics; do
-        if [[ "$db" = dwh && "$mode" = single ]]; then
-            target=single owner=airflow_fdw runner=airflow_fdw access=f
-        else
-            target=split owner=etl_owner runner=etl_runner access=t
-        fi
-        expected="$db|0.6.0|4|$target|$owner|$runner|$owner|$owner|$owner|t|$access"
-        observed=$(pgquery "SELECT current_database(), release_version, schema_revision, role_mode,
-            owner_role, runner_role, n.nspowner::regrole, c.relowner::regrole, p.proowner::regrole,
-            has_schema_privilege(runner_role::name,n.oid,'USAGE')
-                AND has_function_privilege(runner_role::name,p.oid,'EXECUTE'),
-            has_function_privilege('etl_runner',p.oid,'EXECUTE')
+        expected="$db|0.8.0|$revision|$owner|$owner|$owner|$owner|t|f"
+        observed=$(pgquery "SELECT current_database(), release_version, schema_revision,
+            owner_role, n.nspowner::regrole, c.relowner::regrole, p.proowner::regrole,
+            has_schema_privilege(owner_role::name,n.oid,'USAGE')
+                AND has_function_privilege(owner_role::name,p.oid,'EXECUTE'),
+            has_function_privilege('lab_restricted',p.oid,'EXECUTE')
             FROM etl.core_version
             JOIN pg_namespace n ON n.nspname='etl'
             JOIN pg_class c ON c.oid='etl.table_config'::regclass
@@ -125,7 +104,7 @@ check_installation() {
     done
     if [[ "$1" = resume ]]; then
         if ! printf '%s' "$evidence" | cmp - "$TMPDIR/installation"; then
-            echo "Проверьте версии, режимы и роли исходной серии перед --resume" >&2
+            echo "Проверьте версию и владельца исходной серии перед --resume" >&2
             exit 1
         fi
     else

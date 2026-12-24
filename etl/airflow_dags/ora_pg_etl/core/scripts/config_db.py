@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from typing import NamedTuple
 
@@ -49,36 +49,30 @@ class Unknown(DatabaseError):
     """Не удалось подтвердить итог транзакции."""
 
 
-def _verify(cur, rule, *, admin):
-    from .access_policy import SESSION_SQL, verify_session
+def _verify(cur, rule):
+    from .access_policy import SESSION_SQL, PolicyError, verify_owner, verify_session
 
-    cur.execute("SET LOCAL search_path = pg_catalog, pg_temp")
+    cur.execute("""
+        SET LOCAL search_path = pg_catalog, pg_temp;
+        SET LOCAL row_security = off;
+        SET LOCAL IntervalStyle = postgres;
+        SET LOCAL TimeZone = 'UTC';
+        SET LOCAL lock_timeout = '3s';
+    """)
     cur.execute(SESSION_SQL)
     facts = cur.fetchone()
-    verify_session(rule, facts, admin=admin)
-    return facts[2]
-
-
-def _open_registration(connect, rule):
-    if rule.role_mode == "single":
-        return connect(rule.conn_id), None
-    if rule.role_mode != "split":
-        raise DatabaseError(Issue("session", "mode"))
-    # Не запрашиваем административное подключение при подмене runner.
-    with closing(connect(rule.conn_id)) as runner:
-        runner.set_session(readonly=True, autocommit=False)
-        with runner.cursor() as cur:
-            login = _verify(cur, rule, admin=False)
-        runner.rollback()
-    return connect(rule.admin_conn_id), login
+    verify_session(rule, facts)
+    try:
+        verify_owner(cur, facts[2])
+    except PolicyError:
+        raise DatabaseError(Issue("session", "owner")) from None
 
 
 @contextmanager
 def transaction(*, connect, rule, readonly=True):
-    """Выдаёт курсор владельца после проверки сеансов, режима БД и прав.
+    """Выдаёт курсор владельца после проверки сеанса, версии БД и прав.
 
     Требует правило политики и фабрику свежих подключений по ID.
-    В split предварительно проверяет отдельный сеанс исполнителя.
     DatabaseError различает занятость, подтверждённый откат и потерю
     ответа при завершении транзакции чтения или записи.
     """
@@ -87,12 +81,11 @@ def transaction(*, connect, rule, readonly=True):
     conn = None
     stage = "session"
     try:
-        conn, runner_login = _open_registration(connect, rule)
+        conn = connect(rule.conn_id)
         conn.set_session(isolation_level="READ COMMITTED", readonly=readonly, autocommit=False)
         try:
             with conn.cursor() as cur:
-                login = _verify(cur, rule, admin=True)
-                assume_owner(cur, rule.role_mode, login, runner_login)
+                _verify(cur, rule)
                 # Старое ядро с отключённой проверкой привязки нельзя
                 # регистрировать даже при совпадении объектов и подключений.
                 cur.execute("SELECT project_mode FROM etl.oracle_policy")
@@ -134,113 +127,6 @@ def _failure(exc, stage):
     if stage == "session" or lost_session(exc):
         return DatabaseError(Issue("session", "session", sqlstate=sql_issue(exc, "session").sqlstate))
     return DatabaseError(sql_issue(exc, stage))
-
-
-def assume_owner(cur, role_mode, login, runner_login):
-    """Проверяет установку от владельца. Переходит в его роль только в split.
-
-    При расхождении владельцев, ролей или прав вызывает DatabaseError до
-    регистрации. Имена логинов поступают из проверенных сеансов.
-    """
-    # Администратору достаточно SET на владельца. Поиск через regprocedure
-    # до перехода потребовал бы ещё прямого USAGE на схему.
-    cur.execute("""
-        SET LOCAL search_path = pg_catalog, pg_temp;
-        SET LOCAL row_security = off;
-        SET LOCAL IntervalStyle = postgres;
-        SET LOCAL TimeZone = 'UTC';
-        SET LOCAL lock_timeout = '3s';
-        SELECT r.rolname, pg_has_role(session_user, r.oid, 'SET')
-        FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
-        JOIN pg_proc p ON p.pronamespace = n.oid AND p.proowner = n.nspowner
-        WHERE n.nspname = 'etl' AND p.proname = 'load' AND p.prokind = 'p' AND p.prosecdef
-          AND p.pronargs = 4 AND 'text'::regtype = ALL(p.proargtypes)
-          AND 4 = (SELECT count(*) FROM pg_class c
-                   WHERE c.relnamespace = n.oid AND c.relowner = n.nspowner AND c.relkind = 'r'
-                     AND c.relname IN ('table_config', 'oracle_policy', 'core_version', 'schema_migrations'))
-    """)
-    row = cur.fetchone()
-    if not row:
-        raise DatabaseError(Issue("session", "owner"))
-    owner, can_set = row
-    if role_mode == "single":
-        if owner != login:
-            raise DatabaseError(Issue("session", "owner"))
-    elif role_mode == "split" and can_set is True:
-        cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
-    else:
-        raise DatabaseError(Issue("session", "owner"))
-
-    cur.execute("""
-        SELECT role_mode, owner_role, runner_role, current_user, singleton AND schema_revision >= 3
-        FROM etl.core_version
-    """)
-    versions = cur.fetchall()
-    if len(versions) != 1 or versions[0][4] is not True:
-        raise DatabaseError(Issue("session", "mode"))
-    mode, saved_owner, runner, current, _ = versions[0]
-    if (mode != role_mode or saved_owner != owner or current != owner
-            or (owner == runner) != (mode == "single")):
-        raise DatabaseError(Issue("session", "mode"))
-    _check_runner(cur, login if mode == "single" else runner_login, runner, mode)
-
-
-def _check_runner(cur, login, runner, mode):
-    # Владелец тоже может отозвать у себя USAGE и EXECUTE. В split проверяем
-    # и роль, и логин. ADMIN позволяет выдать себе роль, в том числе через
-    # наследуемую группу. Для SET требуется собственное право перехода.
-    cur.execute("""
-        WITH RECURSIVE principals AS (
-            SELECT l.oid AS login_oid, r.oid AS runner_oid
-            FROM pg_roles l, pg_roles r
-            WHERE l.rolname::text = %s AND r.rolname::text = %s
-        ), actors(oid) AS (
-            SELECT login_oid FROM principals UNION SELECT runner_oid FROM principals
-        ), reachable(oid) AS (
-            SELECT oid FROM actors WHERE %s = 'split'
-            UNION
-            SELECT m.roleid FROM pg_auth_members m JOIN reachable r
-                ON (m.member = r.oid AND m.set_option)
-                OR (m.admin_option AND pg_has_role(r.oid, m.member, 'USAGE'))
-        ), api(routine) AS (
-            VALUES ('etl.load(text,text,text,text)'::regprocedure),
-                   ('etl.retention(text)'::regprocedure),
-                   ('etl.retention_batch(text,timestamptz,text)'::regprocedure),
-                   ('etl.log_load_error(text,timestamptz,text,text,text,text)'::regprocedure)
-        )
-        SELECT pg_has_role(i.login_oid, i.runner_oid, 'USAGE')
-           AND NOT EXISTS (
-               SELECT FROM actors a
-               WHERE has_schema_privilege(a.oid, n.oid, 'USAGE') IS NOT TRUE
-                  OR EXISTS (SELECT FROM api WHERE has_function_privilege(a.oid, routine, 'EXECUTE') IS NOT TRUE)
-           )
-           AND NOT EXISTS (
-               SELECT FROM pg_roles a JOIN reachable USING (oid)
-               WHERE a.rolsuper
-                   OR pg_has_role(a.oid, n.nspowner, 'USAGE')
-                   OR EXISTS (SELECT FROM pg_roles powerful
-                              WHERE powerful.rolname IN ('pg_read_all_data', 'pg_write_all_data', 'pg_maintain',
-                                      'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
-                                AND pg_has_role(a.oid, powerful.oid, 'USAGE'))
-                   OR has_schema_privilege(a.oid, n.oid, 'CREATE,USAGE WITH GRANT OPTION')
-                   OR EXISTS (SELECT FROM pg_type t WHERE t.typnamespace = n.oid
-                              AND has_type_privilege(a.oid, t.oid, 'USAGE'))
-                   OR EXISTS (
-                        SELECT FROM pg_class c WHERE c.relnamespace = n.oid AND CASE
-                            WHEN c.relkind = 'S' THEN has_sequence_privilege(a.oid, c.oid, 'SELECT,UPDATE,USAGE')
-                            WHEN c.relkind IN ('r','v','m','f','p') THEN
-                                has_any_column_privilege(a.oid, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
-                                OR has_table_privilege(a.oid, c.oid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
-                        END)
-                   OR EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace = n.oid
-                              AND has_function_privilege(a.oid, p.oid, 'EXECUTE')
-                              AND (p.oid NOT IN (SELECT routine FROM api)
-                                OR has_function_privilege(a.oid, p.oid, 'EXECUTE WITH GRANT OPTION')))
-           )
-        FROM principals i, pg_namespace n WHERE n.nspname = 'etl'
-    """, (login, runner, mode))
-    if cur.fetchone() != (True,):
-        raise DatabaseError(Issue("session", "runner"))
 
 
 @dataclass
@@ -298,7 +184,7 @@ def _lookup(cur, name, field):
     return oid, sql.Identifier(schema, table), kind, usage
 
 
-def _lock_local_view(cur, table, oid, identifier, project):
+def _lock_local_view(cur, table, oid):
     with sql_stage("relations", "source"):
         modes = table.profile, table.load_mode, table.write_mode, table.delete_check_mode
         if modes != ("State-replace", "full", "replace", "none"):
@@ -315,23 +201,21 @@ def _lock_local_view(cur, table, oid, identifier, project):
             # При расхождении с правилами ядра разбирать источник небезопасно.
             raise DatabaseError(Issue("source", "db_error", "source"))
 
-        _require(identifier.strings[0] == project, "source", "view_project")
-        # Без предварительной проверки разбор запроса к базе MV с RLS
-        # оборвётся общей ошибкой прав. После ожидания всё проверяется снова.
         cur.execute("SELECT etl.validate_local_view(%s, %s::oid)", (table.id, oid))
         cur.execute("SELECT etl.lock_local_view(%s::oid)", (oid,))
 
 
-def _relation(cur, name, field, *, local_project=None, table=None):
+def _relation(cur, name, field, *, table=None):
+    local_view = table is not None and table.direction == "pg2oracle"
     oid, identifier, kind, usage = _lookup(cur, name, field)
     _require(oid, field, "object_missing")
     _require(usage, field, "schema_usage")
-    _require(kind in ("r", "f", "v") or (kind == "m" and local_project is not None),
+    _require(kind in ("r", "f", "v") or (kind == "m" and local_view),
              field, "object_kind")
     # Разбор удерживает AccessShareLock и для foreign table, где LOCK TABLE
     # недоступен. Проверяем OID после возможного ожидания параллельного DDL.
-    if local_project is not None and kind in ("v", "m"):
-        _lock_local_view(cur, table, oid, identifier, local_project)
+    if local_view and kind in ("v", "m"):
+        _lock_local_view(cur, table, oid)
     elif field == "source" and kind != "f":
         try:
             cur.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(identifier))
@@ -346,41 +230,20 @@ def _relation(cur, name, field, *, local_project=None, table=None):
 
 
 def _binding(cur, row, src, dst, grant):
-    # validate_relations и oracle_sources уже проверили OID, oracle_fdw,
-    # права и mapping владельца view либо invoker. Сверяем ту же зависимость
-    # с разрешением конкретного проекта, не читая опции подключения.
+    """Сверяет факты каталога с политикой для DDL, регистрации и последующего check."""
     from .access_policy import Binding, verify_catalog
 
-    if row["direction"] == "pg2oracle":
-        cur.execute("""
-            SELECT server_name, remote_schema, remote_table
-            FROM etl.oracle_routes WHERE oid = %s::oid
-        """, (row["target"],))
-        routes = cur.fetchall()
-        _require(len(routes) == 1, "target", "fdw_route")
-        bindings = [Binding(dst.strings, *routes[0])]
-        view = False
-    else:
-        cur.execute("""
-            WITH deps AS (
-                SELECT %s::oid AS oid
-                UNION
-                SELECT d.refobjid FROM pg_rewrite r
-                JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
-                                AND d.refclassid = 'pg_class'::regclass
-                WHERE r.ev_class = %s AND r.rulename = '_RETURN'
-            )
-            SELECT c.oid, n.nspname, c.relname, s.srvname,
-                   (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'schema'),
-                   (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'table')
-            FROM deps d JOIN pg_foreign_table f ON f.ftrelid = d.oid
-            JOIN pg_foreign_server s ON s.oid = f.ftserver
-            JOIN pg_class c ON c.oid = d.oid JOIN pg_namespace n ON n.oid = c.relnamespace
-        """, (row["source"], row["source"]))
-        facts = cur.fetchall()
-        bindings = [Binding((schema, name), *route) for _, schema, name, *route in facts]
-        view = any(oid != row["source"] for oid, *_ in facts)
-    verify_catalog(grant, source=src.strings, target=dst.strings, bindings=bindings, view=view)
+    read = grant.direction == "oracle2pg"
+    field = "source" if read else "target"
+    cur.execute("SELECT etl.flow_route(%s::oid, %s::oid, %s)", (row["source"], row["target"], grant.direction))
+    route, = cur.fetchone()
+    _require(route and route["endpoint"], field, "fdw_route")
+    _require((route["server"], route["system"], route["pdb"]) in grant.rule.destinations,
+             field, "catalog_binding")
+    fact = Binding(tuple(route["relation"]), route["server"], route["schema"], route["table"])
+    verify_catalog(grant, source=src.strings, target=dst.strings, bindings=[fact],
+                   view=read and route["oid"] != row["source"])
+    return route
 
 
 def group_rule(tables, grants):
@@ -397,19 +260,35 @@ def group_rule(tables, grants):
 
 
 def expected_binding(grant, target):
-    """Возвращает ожидаемую строку oracle_bindings без id из разрешения записи."""
+    """Возвращает поля приёмника Oracle из разрешения записи."""
     route, = (b for b in grant.rule.writes if b.relation == grant.target)
     return target, route.server, route.schema, route.table
 
 
-def binding_matches(cur, grant, target):
-    """Проверяет подтверждение в той же БД, включая отсутствие его у чтения."""
+def binding_issue(cur, grant, row) -> Issue | None:
+    """Сверяет назначение Oracle и локальный источник под блокировкой.
+
+    Возвращает причину расхождения или None. Для чтения из Oracle
+    подтверждения быть не должно. У обычных таблиц поля VIEW всегда пусты.
+    """
     cur.execute("""
-        SELECT target, server_name, remote_schema, remote_table
-        FROM etl.oracle_bindings WHERE id = %s
-    """, (grant.flow_id,))
-    expected = expected_binding(grant, target) if grant.direction == "pg2oracle" else None
-    return cur.fetchone() == expected
+        SELECT b.target, b.server_name, b.remote_schema, b.remote_table,
+               c.relkind, n.nspname, c.relname, b.view_source, b.view_schema, b.view_name
+        FROM etl.oracle_bindings b
+        LEFT JOIN pg_class c ON c.oid = %s::oid
+        LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE b.id = %s
+    """, (row["source"], grant.flow_id))
+    actual = cur.fetchone()
+    if grant.direction != "pg2oracle":
+        return Issue("registration", "binding_unexpected") if actual else None
+    if not actual or actual[:4] != expected_binding(grant, row["target"]):
+        return Issue("registration", "binding_mismatch", "target")
+    kind, schema, name, *binding = actual[4:]
+    expected = [row["source"], *grant.source] if kind in ("v", "m") else [None, None, None]
+    if (schema, name) != grant.source or binding != expected:
+        return Issue("source", "view_binding", "source")
+    return None
 
 
 class _Attribute(NamedTuple):
@@ -523,6 +402,7 @@ def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict
     row["source"] = source
     with sql_stage("target", "target"):
         target, dst, kind, _ = _lookup(cur, table.target, "target")
+        row["target"] = target
     with sql_stage("source", "source"):
         try:
             _binding(cur, row, src, dst, grant)
@@ -654,10 +534,7 @@ def _retention(cur, row):
 def _project(cur, table, ids, grant):
     values = asdict(table)
     with sql_stage("source", "source"):
-        values["source"], src = _relation(
-            cur, table.source, "source", table=table,
-            local_project=grant.rule.project if table.direction == "pg2oracle" else None,
-        )
+        values["source"], src = _relation(cur, table.source, "source", table=table)
     with sql_stage("target", "target"):
         values["target"], dst = _relation(cur, table.target, "target")
     with sql_stage("registration"):
@@ -672,7 +549,7 @@ def _project(cur, table, ids, grant):
             FROM jsonb_populate_record(NULL::etl.table_config, %s) c
         """, (ids, Json(row)))
     with sql_stage(route, route):
-        _binding(cur, row, src, dst, grant)
+        route = _binding(cur, row, src, dst, grant)
     with sql_stage("load_cols"):
         cur.execute("""
             SELECT etl.load_columns(c),
@@ -689,10 +566,33 @@ def _project(cur, table, ids, grant):
         target = _attributes(cur, row["target"])
         _permissions(cur, row, columns, source, target)
     with sql_stage("load_cols", "load_cols"):
+        # Уже при PREPARE PostgreSQL раскрывает представления с RLS.
+        # При ошибке настройку восстанавливает ROLLBACK TO SAVEPOINT в check_objects.
+        if table.direction == "pg2oracle" and table.profile == "State-replace":
+            cur.execute("""SELECT set_config('row_security', 'on', true)
+                           FROM pg_class WHERE oid = %s AND relkind = 'v'""", (row["source"],))
+            filtered = cur.fetchone() is not None
+        else:
+            filtered = False
         _types(cur, row, columns, src, dst)
+        if filtered:
+            cur.execute("SET LOCAL row_security = off")
+    if table.direction == "pg2oracle":
+        with sql_stage("oracle_bulk_delete", "target"):
+            cur.execute("""
+                SELECT etl.check_oracle_write_exclusivity(c, %s::text[])
+                FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+            """, (ids, Json(row)))
+    if table.oracle_bulk_delete:
+        with sql_stage("oracle_bulk_delete", "oracle_bulk_delete"):
+            cur.execute("""
+                SELECT etl.oracle_bulk_execute(etl.check_oracle_bulk_target(c), false)
+                FROM jsonb_populate_record(NULL::etl.table_config, %s) c
+            """, (Json(row),))
     with sql_stage("retention"):
         _retention(cur, row)
     row = {key: row[key] for key in values}
+    row["registered_route"] = route
     return Project(row, columns), profile
 
 
@@ -701,6 +601,8 @@ def _group_error(group):
         return Issue("retention", "retention_shared")
     if len(group) > 1 and any(row["delete_check_mode"] in KEY_CHECKS for row, _ in group):
         return Issue("delete_check", "delete_shared", "target")
+    if len(group) > 1 and any(row.get("oracle_bulk_delete") for row, _ in group):
+        return Issue("oracle_bulk_delete", "bulk_shared", "target")
     if len(group) > 1 and any(row["profile"] == "History-generation" for row, _ in group):
         return Issue("target", "history_shared")
     rules = {(r["retention_col"], r["retention_interval"], r["retention_mode"])

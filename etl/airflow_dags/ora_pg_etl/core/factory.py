@@ -1,5 +1,6 @@
 """Фабрика независимых DAG загрузки одного проекта."""
 
+import logging
 from pathlib import Path
 
 from . import _CORE_DIR, runtime
@@ -33,8 +34,10 @@ def _execute_load(*, project, flow_id, config_dir, ti):
         def before_call(cursor):
             runtime.lock_runner(cursor, flow_id)
             current = runtime.check_load(project, flow_id, config_dir, run_id=ti.run_id)
-            if current != route:
+            if (current.flow != flow or current.dag_run != run or current.confirmed != route.confirmed
+                    or current.grant.direction != route.grant.direction):
                 raise runtime.ConfigError("Маршрут изменился перед CALL")
+            runtime.verify_registered_route(cursor, current)
 
         guard = Guard(flow.env, table.id, run.run_id, ti.try_number)
         run_load(connect, guard=guard, flow_id=table.id, profile=table.profile,
@@ -82,8 +85,7 @@ def _load_dag(parsed: runtime.Load, config_dir: Path):
 def build_project_dags(entrypoint: str | Path) -> dict:
     """Возвращает DAG включённых потоков для публикации в globals() проекта.
 
-    При ошибке пути, среды, YAML или политики разбор прерывается до публикации
-    любого DAG этого проекта. Другие проекты разбираются независимо.
+    Общие ошибки прерывают импорт. Ошибка отдельного DAG не исключает соседей.
     """
     path = Path(entrypoint).absolute()
     project = path.parent.parent.name
@@ -106,5 +108,11 @@ def build_project_dags(entrypoint: str | Path) -> dict:
         raise runtime.ConfigError("Не удалось разрешить путь к фабрике или файлу DAG") from exc
     directory = entry.with_name("config")
     loads = runtime.parse_loads(project, directory)
-    return {item.flow.dag_id: _load_dag(item, directory)
-            for item in sorted(loads, key=lambda entry: entry.flow.dag_id) if item.flow.table.enabled}
+    dags = {}
+    for item in sorted(loads, key=lambda entry: entry.flow.dag_id):
+        if item.flow.table.enabled:
+            try:
+                dags[item.flow.dag_id] = _load_dag(item, directory)
+            except Exception:
+                logging.getLogger(__name__).error("Не удалось создать DAG %s", item.flow.dag_id)
+    return dags

@@ -58,7 +58,7 @@ def _route(root, project, flow_id, run_id):
     record = runtime.records(snapshot.env, [flow_id]).get(flow_id)
     binding = runtime.binding(snapshot, flow, record, require=True)
     run = _run(binding, flow.retention_task_id, run_id)
-    return runtime.Route(flow, runtime.config.grant_for(snapshot.policy, flow), run)
+    return runtime.Route(flow, runtime.config.grant_for(snapshot.policy, flow), run, record.route)
 
 
 def _clean(root, project, flow_id, *, run_id):
@@ -69,8 +69,10 @@ def _clean(root, project, flow_id, *, run_id):
     def before_call(cursor):
         runtime.verify_runner(cursor, route.grant)
         runtime.lock_runner(cursor, flow_id)
-        if _route(root, project, flow_id, run_id) != route:
+        current = _route(root, project, flow_id, run_id)
+        if current.flow != route.flow or current.confirmed != route.confirmed:
             raise runtime.ConfigError("Маршрут изменился перед очисткой")
+        runtime.verify_registered_route(cursor, route)
 
     try:
         execute_retention(flow_id=flow_id, postgres_conn_id=route.grant.rule.conn_id,
@@ -145,12 +147,20 @@ def build_retention(dags_root: str | Path):
     targets = runtime.Binding(snapshot.env, runtime.digest(sorted(tasks))).task_display_name(_TARGETS)
     EmptyOperator(dag=dag, task_id=_TARGETS, task_display_name=targets, retries=0, do_xcom_push=False)
     for task_id, (binding, action) in sorted(tasks.items()):
-        PythonOperator(
-            dag=dag,
-            task_id=task_id,
-            task_display_name=f"{binding.task_display_name(task_id)} {targets}",
-            python_callable=action,
-            retries=0,
-            do_xcom_push=False,
-        )
+        try:
+            PythonOperator(
+                dag=dag, task_id=task_id,
+                task_display_name=f"{binding.task_display_name(task_id)} {targets}",
+                python_callable=action, retries=0, do_xcom_push=False,
+            )
+        except Exception:
+            # Остальные задачи не зависят от диагностической ветки.
+            logging.getLogger(__name__).error("Не удалось создать задачу %s", task_id)
+            failure = "error_task_" + sha256(task_id.encode()).hexdigest()
+            PythonOperator(
+                dag=dag, task_id=failure,
+                task_display_name=f"{service.task_display_name(failure)} {targets}",
+                python_callable=partial(_report, root, failure, (f"Ошибка задачи {task_id}",)),
+                retries=0, do_xcom_push=False,
+            )
     return dag

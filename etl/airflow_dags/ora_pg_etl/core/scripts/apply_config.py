@@ -2,35 +2,43 @@
 
 from dataclasses import fields
 
-import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import Json
 
 from .config import TableConfig
 from .config_db import (
-    Busy, DatabaseError, binding_matches, check_objects, differences,
+    Busy, DatabaseError, binding_issue, check_objects, differences,
     expected_binding, group_rule, registered, sql_stage, transaction,
 )
 from .diagnostics import Issue
 
 
 def _lock(cur, tables):
-    # load читает config ДО advisory lock, retention берёт SHARE уже ПОСЛЕ него.
-    # Не ждём блокировку цели по OID. Даже читатель,
-    # ещё не создавший первое состояние, удерживает AccessShare до конца
-    # транзакции. Состояние дополнительно защищаем от прямого DML.
-    try:
-        # Тот же ключ, что у сеанса runner. Удерживаем до COMMIT регистрации.
-        for flow_id in sorted(t.id for t in tables):
-            cur.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0))",
-                        (flow_id,))
-            if cur.fetchone() != (True,):
-                issue = Issue("transaction", "busy")
-                raise Busy(issue, failures={flow_id: [issue]})
-        cur.execute("LOCK TABLE etl.table_config IN ACCESS EXCLUSIVE MODE NOWAIT")
-        cur.execute("LOCK TABLE etl.table_state, etl.row_state IN SHARE MODE NOWAIT")
-    except psycopg2.errors.LockNotAvailable as exc:
-        raise Busy(Issue("transaction", "busy", sqlstate=exc.pgcode)) from None
+    # ID фиксирует прежнюю цель и состояние даже до первого INSERT.
+    # Порядок OID общий с триггером прямого DML. Ни одного ожидания
+    # занятой цели в единственном процессе регистрации.
+    def acquire(statement, params):
+        cur.execute(statement, params)
+        if cur.fetchone() != (True,):
+            raise Busy(Issue("transaction", "busy"))
+
+    for key in sorted(t.id for t in tables):
+        acquire("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+    cur.execute("""
+        SELECT target::oid FROM etl.table_config WHERE id = ANY(%s)
+        UNION
+        -- to_regclass до проверки прав скрывает причину отказа при отсутствии USAGE.
+        SELECT c.oid FROM unnest(%s::text[]) t
+        CROSS JOIN LATERAL parse_ident(t) AS x(parts)
+        JOIN pg_namespace n ON n.nspname::text = parts[1]
+        JOIN pg_class c ON c.relnamespace = n.oid AND c.relname::text = parts[2]
+        ORDER BY 1
+    """, ([t.id for t in tables], [t.target for t in tables]))
+    targets = {oid for oid, in cur.fetchall() if oid is not None}
+    for oid in sorted(targets):
+        acquire("SELECT pg_try_advisory_xact_lock(4543564, %s::oid::int)", (oid,))
+        acquire("SELECT pg_try_advisory_xact_lock(4543565, %s::oid::int)", (oid,))
+    return targets
 
 
 def _state_errors(previous, row):
@@ -49,6 +57,7 @@ def _plan(cur, tables, grants, *, dry_run):
     projects, failures = check_objects(cur, tables, grants=grants)
     errors = {key: [issue] for key, issue in failures.items()}
     previous = registered(cur, projects)
+    bindings = {key: binding_issue(cur, grants[key], project.row) for key, project in projects.items()}
     # Начинаем с выбранных id. У осиротевшего состояния строки config нет.
     cur.execute("""
         SELECT id FROM unnest(%s::text[]) AS t(id) WHERE
@@ -60,9 +69,15 @@ def _plan(cur, tables, grants, *, dry_run):
         issues = _state_errors(previous.get(key), row)
         # ALTER FOREIGN TABLE меняет удалённый объект без смены OID.
         # Без прежней привязки перенос watermark тоже нельзя обосновать.
-        if (not issues and row["direction"] == "pg2oracle"
-                and not binding_matches(cur, grants[key], row["target"])):
+        # Допуск VIEW можно восстановить при прежнем OID и том же приёмнике.
+        if not issues and bindings[key] and bindings[key].reason == "binding_mismatch":
             issues.append(Issue("state", "state_binding", "target"))
+        before = (previous.get(key) or {}).get("registered_route")
+        after = row.get("registered_route")
+        if before and after and any(before[k] != after[k] for k in (
+                "oid", "relation", "server", "server_oid", "system", "pdb", "endpoint", "schema", "table")):
+            field = "source" if row["direction"] == "oracle2pg" else "target"
+            issues.append(Issue("state", "state_binding", field))
         if issues:
             errors.setdefault(key, []).extend(issues)
     if errors:
@@ -84,8 +99,11 @@ def _plan(cur, tables, grants, *, dry_run):
         else:
             status = "изменение"
         details = [status]
-        if not binding_matches(cur, grants[key], project.row["target"]):
-            details.append("Требуется обновление подтверждения маршрута Oracle")
+        if bindings[key]:
+            if bindings[key].reason == "view_binding":
+                details.append("Требуется подтверждение локального источника")
+            else:
+                details.append("Требуется обновление подтверждения маршрута Oracle")
         # Имена полей заданы TableConfig. Значения могут содержать имена
         # объектов, литералы и другие сведения, которых в журнале быть не должно.
         if diff:
@@ -99,7 +117,7 @@ def _plan(cur, tables, grants, *, dry_run):
 
 def _write(cur, changes):
     # Явный перечень полей не затрагивает будущие колонки с DEFAULT (ФТ-42).
-    names = [field.name for field in fields(TableConfig)]
+    names = [field.name for field in fields(TableConfig)] + ["registered_route"]
     columns = sql.SQL(", ").join(map(sql.Identifier, names))
     assignments = sql.SQL(", ").join(
         sql.SQL("{0} = EXCLUDED.{0}").format(sql.Identifier(name)) for name in names if name != "id")
@@ -144,9 +162,11 @@ def _confirm(cur, projects, grants):
             else:
                 cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
     for key, project in projects.items():
-        if not binding_matches(cur, grants[key], project.row["target"]):
-            reason = "binding_mismatch" if grants[key].direction == "pg2oracle" else "binding_unexpected"
-            issue = Issue("registration", reason)
+        if grants[key].direction == "pg2oracle":
+            with sql_stage("oracle_bulk_delete", "target", flow_id=key):
+                cur.execute("SELECT etl.check_oracle_write_exclusivity(c) FROM etl.table_config c WHERE id=%s", (key,))
+        issue = binding_issue(cur, grants[key], project.row)
+        if issue:
             raise DatabaseError(issue, failures={key: [issue]})
 
 
@@ -159,9 +179,11 @@ def apply(tables: list[TableConfig], *, dry_run: bool, connect, grants) -> list[
     rule = group_rule(tables, grants)
     with transaction(readonly=dry_run, connect=connect, rule=rule) as cur:
         if not dry_run:
-            _lock(cur, tables)
+            targets = _lock(cur, tables)
         projects, changes, report = _plan(cur, tables, grants, dry_run=dry_run)
         if not dry_run:
+            if any(p.row["target"] not in targets for p in projects.values()):
+                raise Busy(Issue("transaction", "busy"))
             if changes:
                 _write(cur, changes)
             _confirm(cur, projects, grants)

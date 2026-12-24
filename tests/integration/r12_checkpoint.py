@@ -1,4 +1,4 @@
-"""Первый запуск 0.6.0 на одноразовой копии после r12_lab.py, без рабочих подключений."""
+"""Первый запуск 0.7.0 на одноразовой копии после r12_lab.py, без рабочих подключений."""
 
 import argparse
 from datetime import datetime, timezone
@@ -119,7 +119,7 @@ def check_core(mode, db="dwh"):
     """, database=db).splitlines()
     owners = "airflow_fdw|airflow_fdw|airflow_fdw" if mode == "single" else "etl_owner|etl_runner|etl_owner"
     calls = "f|" if mode == "single" else "t|load,log_load_error,retention,retention_batch"
-    assert facts[:3] == [f"0.6.0|4|{mode}|{owners}", "{1,2,3,4}", calls], facts
+    assert facts[:3] == [f"0.7.0|5|{mode}|{owners}", "{1,2,3,4,5}", calls], facts
     assert pg("SELECT count(*) FROM etl.load_activity;", database=db) == "0"
     rights = pg(RIGHTS, database=db)
     assert permitted(mode, rights), rights
@@ -259,9 +259,9 @@ def prepare_run(xe, path, *, upgrade):
                  FROM pg_namespace WHERE nspname='etl';""", database="analytics") == "etl_owner|t"
     log("исходные условия", setup=mode, schema=owner or None, installer=sha256(SQL.read_bytes()).hexdigest())
     # Исключаем второй cron внутри проверки, в том числе во время переходов.
-    path = DAGS / "crm/etl/config/envs/dev.yaml"
+    path = DAGS / "crm/etl/config/flows/crm__clients.yaml"
     dev = yaml.safe_load(path.read_text(encoding="utf-8"))
-    clients, = [row for row in dev["integrations"] if row["id"] == CLIENTS]
+    clients = dev["envs"]["DEV"]
     clients.update(schedule=f"0 {(datetime.now(timezone.utc).hour + 12) % 24} * * *", timezone="UTC")
     write(path, dev)
     return prepared

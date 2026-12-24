@@ -6,7 +6,7 @@ from dataclasses import asdict
 from psycopg2.extras import Json
 
 from .config_db import (
-    DatabaseError, Project, binding_matches, check_objects, differences,
+    DatabaseError, Project, binding_issue, check_objects, differences,
     group_rule, registered, sql_stage, transaction,
 )
 from .diagnostics import Issue
@@ -112,10 +112,14 @@ def _compare(cur, table, actual, project, errors):
                     row[field] = value
         project = Project(row, [])
     for field in differences(project, actual):
-        errors.append(Issue("registration", "registration_mismatch", field))
+        if field == "registered_route":
+            side = "source" if table.direction == "oracle2pg" else "target"
+            errors.append(Issue(side, "route_changed", side))
+        else:
+            errors.append(Issue("registration", "registration_mismatch", field))
 
 
-def check_registered(tables, *, connect, grants) -> dict[str, list[Issue]]:
+def check_registered(tables, *, connect, grants, confirmed=None) -> dict[str, list[Issue]]:
     """Возвращает ошибки по выбранным id в READ ONLY, включая отключённые.
 
     Ошибка подключения или общей сверки вызывает DatabaseError. Отказ SQL
@@ -139,14 +143,14 @@ def check_registered(tables, *, connect, grants) -> dict[str, list[Issue]]:
                 if table.id in failures and table.direction == "oracle2pg":
                     errors.append(Issue("pushdown", "pushdown_skipped", "source"))
                 continue
-            if not binding_matches(cur, grants[table.id], project.row["target"]):
-                if table.direction == "pg2oracle":
-                    errors.append(Issue("registration", "binding_mismatch", "target"))
-                else:
-                    errors.append(Issue("registration", "binding_unexpected"))
+            issue = binding_issue(cur, grants[table.id], project.row)
+            if issue:
+                errors.append(issue)
             if table.direction == "oracle2pg":
                 with _isolate(cur, errors, "pushdown", "source"):
                     source = _source(cur, project.row["source"])
                     _, plan, delta = explain_source(cur, project)
                     verify_pushdown(plan, source, delta)
+            if confirmed is not None and not errors:
+                confirmed[table.id] = project.row["registered_route"]
     return results

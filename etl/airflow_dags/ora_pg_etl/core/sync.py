@@ -1,6 +1,5 @@
 """Синхронизация YAML и ручное управление одной и той же регистрацией."""
 
-from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -81,159 +80,112 @@ def _running(rows):
     return any(state in ("running", "restarting") for state, in states)
 
 
-def _status(rows, phase):
-    new = [replace(r, phase=phase) for r in rows]
-    runtime.transition(zip(rows, new))
-    return new
-
-
-def _block_ready(pairs, failed_ids=()):
-    blocked = [(old, replace(old, phase="blocked"))
-               for old, _ in pairs if old and old.phase == "ready"
-               and (not failed_ids or old.flow_id in failed_ids)]
-    if blocked:
-        runtime.transition(blocked)
-
-
 def _fresh(snapshot, rows):
     current = runtime.parse_projects(snapshot.root)
-    fresh = {f.table.id: runtime.candidate(f, current.policy) for f in current.flows}
+    routes = {r.flow_id: r.route for r in rows}
+    fresh = {f.table.id: runtime.candidate(f, current.policy, routes[f.table.id])
+             for f in current.flows if f.table.id in routes}
     if (current.env != snapshot.env or current.code != snapshot.code or any(
             r.flow_id not in fresh or fresh[r.flow_id].registration != r.registration for r in rows)):
         raise runtime.ConfigError("Во время регистрации изменилась конфигурация")
 
 
-def _process(snapshot, flows, known, database, connect, operation):
-    group = flows[0].postgres
-    project = flows[0].project
-    wanted = [runtime.candidate(f, snapshot.policy) for f in flows]
+def _process(snapshot, flow, old, database, connect, operation):
+    key, group = flow.table.id, flow.postgres
+    wanted = runtime.candidate(flow, snapshot.policy, old.route if old else None)
+    phase = "ready" if flow.table.enabled else "disabled"
 
-    def report(status, message, *, flow_id=None, stage="registration"):
-        scope = flow_id or "группа"
-        return database.GroupResult(group, status, (f"{scope} — {operation} / {stage} — {message}",))
+    def report(status, message, stage="registration"):
+        return database.GroupResult(group, status, (f"{key} — {operation} / {stage} — {message}",))
 
-    def perform(action, rows):
+    def perform(action):
         result, = database.run_groups(action, snapshot.flows, snapshot.policy, connect,
-                                      project=project, postgres=group, ids={r.flow_id for r in rows})
+                                      project=flow.project, postgres=group, ids={key})
         return result
 
-    # Смена физической БД не переносит состояние и привязки из прежней БД.
-    # Запрет действует и при восстановлении ранее удалённой записи.
-    changes, uncertain, stable, existing = [], [], [], []
-    for new, flow in zip(wanted, flows):
-        old = known.get(new.flow_id)
-        # Если сохранился только признак сверки, по новому YAML нельзя
-        # установить, в какой БД выполнялась исходная попытка.
-        if old is None and operation != "check" and marker(new.env, new.flow_id):
-            return report("rejected", "восстановите исходную регистрацию для сверки", flow_id=new.flow_id)
-        if old and (old.project != new.project or old.database != new.database):
-            runtime.transition([(old, replace(old, phase=old.phase if old.phase in _UNCERTAIN else "blocked"))])
-            return report("rejected", "смена проекта или БД требует отдельной миграции", flow_id=new.flow_id)
-        if old and old.phase in _UNCERTAIN:
-            uncertain.append(old)
-        phase = "ready" if flow.table.enabled else "disabled"
-        if old and old.phase == phase and old.registration == new.registration:
-            if old.schedule != new.schedule:
-                stable.append((old, replace(old, schedule=new.schedule)))
-            existing.append((old, new))
-            continue
-        changes.append((old, new))
+    def change(row, next_row):
+        runtime.transition([(row, next_row)])
+        return next_row
 
-    if operation == "apply" and existing:
-        checked = perform("check", [new for old, new in existing])
-        if not checked.ok:
-            changes.extend((old, new) for old, new in existing
-                           if not checked.failed_ids or old.flow_id in checked.failed_ids)
-        elif not changes:
-            return report("committed", "Изменений регистрации нет")
-    if operation == "check":
-        checked = perform("check", wanted)
-        if not checked.ok:
-            # После обнаружения расхождения нельзя полагаться на прежнее
-            # подтверждение, даже если сам YAML не менялся. При общем отказе
-            # сеанса результат недостоверен для всей выбранной группы.
-            _block_ready(existing + changes, checked.failed_ids)
-            return checked
-        changes = [(old, new) for old, new in changes if old and old.phase in _UNCERTAIN]
-        if not changes:
-            return checked
-    if operation == "sync" and stable:
-        runtime.transition(stable, pause=False)
-    if not changes:
+    uncertain = old and old.phase in _UNCERTAIN
+    if old is None and operation != "check" and marker(flow.env, key):
+        return report("rejected", "восстановите исходную регистрацию для сверки")
+    if old and (old.project != flow.project or old.database != wanted.database):
+        change(old, old if uncertain else replace(old, phase="blocked"))
+        return report("rejected", "смена проекта или БД требует отдельной миграции")
+
+    same = old and old.registration == wanted.registration
+    active = same and old.phase == phase
+    if active and operation == "sync":
+        if old.schedule != wanted.schedule:
+            runtime.transition([(old, replace(old, schedule=wanted.schedule))], pause=False)
         return report("ok", "Изменений регистрации нет")
 
     if uncertain and operation == "sync":
-        runtime.transition([(old, old if old in uncertain else new) for old, new in changes])
-        # При потере результата COMMIT даже совпавшие поля требуют участия оператора.
-        checked = perform("check", uncertain)
-        held = tuple(f"{r.flow_id} — sync / transaction — требуется ручная сверка регистрации через admin"
-                     for r in uncertain)
-        return database.GroupResult(group, "unknown", held + (() if checked.ok else checked.messages))
+        change(old, old)
+        checked = perform("check")
+        note = f"{key} — sync / transaction — требуется ручная сверка регистрации через admin"
+        return database.GroupResult(group, "unknown", (note,) + (() if checked.ok else checked.messages))
 
-    rows = [new for old, new in changes]
-    verifying = operation == "sync" and all(
-        old and old.phase == "verify" and old.registration == new.registration for old, new in changes)
-    if operation != "check":
-        if uncertain:
-            # Сбой сверки unknown не отменяет уже выявленных расхождений.
-            # Сохраняем неопределённый исход, отзываем допуски до выхода.
-            try:
-                checked = perform("check", uncertain)
-            except Exception:
-                _block_ready(changes)
-                raise
-            if not checked.ok and not checked.failed_ids:
-                _block_ready(changes)
+    verifying = same and old.phase == "verify"
+    if operation == "check" or (operation == "apply" and (active or uncertain)):
+        checked = perform("check")
+        drift = active and checked.ok and (checked.confirmed or {}).get(key) != old.route
+        if active and checked.ok and not drift:
+            return checked if operation == "check" else report("committed", "Изменений регистрации нет")
+        if operation == "check":
+            if not checked.ok or drift:
+                if old and old.phase == "ready":
+                    change(old, replace(old, phase="blocked"))
+                return report("failed", "изменился подтверждённый маршрут") if drift else checked
+            if not (uncertain or verifying):
                 return checked
-        if verifying:
-            rows = [old for old, new in changes]
-        else:
-            runtime.transition(changes)
-    if _running(rows) or any(marker(r.env, r.flow_id) for r in rows):
-        return report("busy", "Дождитесь завершения операции или сверки загрузки", stage="transaction")
-    _fresh(snapshot, rows)
+        elif uncertain and not checked.ok and not checked.failed_ids:
+            return checked
+
+    row = old if verifying else wanted
     if operation != "check" and not verifying:
-        rows = _status(rows, "applying")
-        applied = perform("apply", rows)
+        change(old, row)
+    if _running([row]) or marker(row.env, key):
+        return report("busy", "Дождитесь завершения операции или сверки загрузки", "transaction")
+    _fresh(snapshot, [row])
+    if operation != "check" and not verifying:
+        row = change(row, replace(row, phase="applying"))
+        applied = perform("apply")
         if not applied.ok:
-            _status(rows, "unknown" if applied.status == "unknown" else "pending")
+            change(row, replace(row, phase="unknown" if applied.status == "unknown" else "pending"))
             return applied
-        rows = _status(rows, "verify")
-    checked = perform("check", rows)
-    if not checked.ok:
-        # Только verify означает подтверждённую фиксацию, в том числе при
-        # повторной сверке в следующем цикле. Ручной check не пишет в ETL.
-        if operation != "check":
-            note = ("группа — check / registration — регистрация уже зафиксирована (COMMIT), сверка не пройдена. "
+        row = change(row, replace(row, phase="verify"))
+
+    if operation != "check":
+        checked = perform("check")
+        if not checked.ok:
+            note = (f"{key} — check / registration — регистрация уже зафиксирована (COMMIT), сверка не пройдена. "
                     "Допуск не выдан. Устраните причину и повторите check.")
             return replace(checked, messages=(note, *checked.messages))
-        return checked
-    _fresh(snapshot, rows)
-    enabled = {f.table.id for f in flows if f.table.enabled}
-    approved = [replace(r, phase="ready" if r.flow_id in enabled else "disabled") for r in rows]
-    previous = [old for old, new in changes] if operation == "check" else rows
-    runtime.transition(zip(previous, approved))
-    return report("ok" if operation == "check" else "committed",
-                  "Регистрация проверена, загрузки на паузе — " + ", ".join(r.flow_id for r in rows))
+    confirmed = runtime.candidate(flow, snapshot.policy, checked.confirmed[key])
+    approved = replace(confirmed, generation=row.generation, phase=phase)
+    _fresh(snapshot, [approved])
+    change(old if operation == "check" else row, approved)
+    return report("ok" if operation == "check" else "committed", "Регистрация проверена, загрузки на паузе")
 
 
 def manage(snapshot, database, connect, *, operation="sync", project=None, flow_id=None, postgres=None):
     """Применяет выбранные группы либо выполняет ручную сверку.
 
-    Возвращает результаты каждой логической БД. Сбой одной группы не откатывает
+    Возвращает результаты по ID. Сбой одного потока не откатывает
     остальные. При недоступной блокировке писателя выводит общий отказ
     и прерывает весь цикл исключением.
     """
     if operation not in ("sync", "check", "apply"):
         raise runtime.ConfigError("Неизвестная операция регистрации")
-    groups = defaultdict(list)
     results = []
 
-    def add(name, result):
+    def add(name, result, key=None):
         # Один и тот же безопасный отчёт для журнала и вызывающего кода.
         # Повторный вывод вне JSON терял проект и разрывал сообщения группы.
         if operation == "sync":
-            print("ETL_SYNC", json.dumps(dict(project=name, postgres=result.postgres,
+            print("ETL_SYNC", json.dumps(dict(project=name, postgres=result.postgres, flow_id=key,
                                               status=result.status, messages=result.messages),
                                           ensure_ascii=False), flush=True)
         results.append(result)
@@ -247,8 +199,8 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
             previous = runtime.records(env, corrupt=set())
             revoke = [(old, replace(old, phase="blocked"))
                       for old in previous.values() if old.phase == "ready"]
-            if revoke:
-                runtime.transition(revoke)
+            for pair in revoke:
+                runtime.transition([pair])
         corrupt = set()
         known = runtime.records(snapshot.env, corrupt=corrupt)
         if operation == "sync":
@@ -260,11 +212,17 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
                 for database_name, messages in reports:
                     add(safe, database.GroupResult(database_name, "failed", messages))
             live = {f.table.id for f in snapshot.flows}
+            stale = {r.flow_id for p in broken.values() for r in p.rejections if r.issue.reason == "stale"}
             for old in known.values():
-                if old.flow_id not in live:
-                    phase = "blocked" if old.project in broken else "removed"
+                if old.flow_id not in live and old.flow_id not in stale:
+                    item = broken.get(old.project)
+                    failed = item and (item.unavailable or not item.rejections or
+                                       any(r.flow_id in (None, old.flow_id) for r in item.rejections))
+                    phase = "blocked" if failed else "removed"
                     if old.phase in _UNCERTAIN:
                         phase = old.phase
+                    if old.phase == phase:
+                        continue
                     try:
                         runtime.transition([(old, replace(old, phase=phase))])
                     except Exception:
@@ -278,19 +236,17 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
             if ((project is None or project == flow.project)
                     and (flow_id is None or flow_id == flow.table.id)
                     and (postgres is None or postgres == flow.postgres)):
-                groups[flow.project, flow.postgres].append(flow)
-        for (name, group), flows in groups.items():
-            try:
-                damaged = [f.table.id for f in flows if runtime.record_key(snapshot.env, f.table.id) in corrupt]
-                if damaged:
-                    result = database.GroupResult(group, "failed", (
-                        f"{', '.join(damaged)} — {operation} / registration — проверьте повреждённую запись допуска",))
-                else:
-                    result = _process(snapshot, flows, known, database, connect, operation)
-            except Exception:
-                result = database.GroupResult(group, "failed", (
-                    f"группа — {operation} / registration — проверьте конфигурацию, метаданные и исход операции",))
-            add(name, result)
+                key = flow.table.id
+                try:
+                    if runtime.record_key(snapshot.env, key) in corrupt:
+                        result = database.GroupResult(flow.postgres, "failed", (
+                            f"{key} — {operation} / registration — проверьте повреждённую запись допуска",))
+                    else:
+                        result = _process(snapshot, flow, known.get(key), database, connect, operation)
+                except Exception:
+                    result = database.GroupResult(flow.postgres, "failed", (
+                        f"{key} — {operation} / registration — проверьте конфигурацию, метаданные и исход операции",))
+                add(flow.project, result, key)
     return tuple(results)
 
 
@@ -299,7 +255,7 @@ def _run(root, run_id):
 
     try:
         snapshot = runtime.parse_projects(root)
-        runtime._check_run(snapshot.binding, _DAG, "sync", run_id, ())
+        snapshot, _ = runtime.queued(snapshot, _DAG, "sync", run_id, ())
         try:
             database = _database("check")
         except (ImportError, ValueError):
@@ -341,7 +297,7 @@ def build_sync(dags_root):
         access_control={"Admin": {"can_read", "can_edit"}},
     ) as dag:
         ExternalPythonOperator(
-            task_id="sync", task_display_name=snapshot.binding.task_display_name("sync"),
+            task_id="sync", task_display_name=snapshot.binding.publish("sync"),
             python=runtime.admin_python(),
             python_callable=_external, op_args=[str(root)], retries=0,
             do_xcom_push=False, show_return_value_in_logs=False,

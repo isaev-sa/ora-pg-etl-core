@@ -12,7 +12,7 @@ import yaml
 
 from lab import execute, pg, verify_mounts
 from r11_airflow import (
-    ADMIN, CRM, ROOT, SYNC, fingerprint, finished, log, meta, parsed, pause, probe, record,
+    ADMIN, CRM, read_flows, ROOT, SYNC, fingerprint, finished, log, meta, parsed, pause, probe, record,
     trigger, version, wait, write,
 )
 from r11_faults import _registration, _schedule, _task_log
@@ -33,13 +33,13 @@ def _connection_probe():
 
     snapshot = runtime.parse_projects("/opt/airflow/dags")
     database = admin._database("preview")
-    os.environ["AIRFLOW_CONN_PG_CRM_DEV"] = '{"conn_type":"postgres","port":"sd_marker_port"}'
+    os.environ["AIRFLOW_CONN_PG_DWH_DEV"] = '{"conn_type":"postgres","port":"sd_marker_port"}'
     bad, good = EnvironmentVariablesBackend(), LabBackend()
     sink = io.StringIO()
     model.log.handlers = [logging.StreamHandler(sink)]
     model.log.propagate = False
     with patch.object(model, "ensure_secrets_loaded", return_value=[bad, good]):
-        model.Connection.get_connection_from_secrets("pg_crm_dev")
+        model.Connection.get_connection_from_secrets("pg_dwh_dev")
         assert "sd_marker_port" in sink.getvalue() and "Traceback" in sink.getvalue()
     sink.seek(0)
     sink.truncate()
@@ -54,7 +54,7 @@ def _connection_probe():
 
 
 def _assert_private(output):
-    for marker in ("sd_marker", "pg_crm_dev", "pg_billing_dev", "pg_analytics_dev", "r10_crm_admin"):
+    for marker in ("sd_marker", "pg_dwh_dev", "pg_analytics_dev", "airflow_fdw"):
         assert marker not in output.lower(), "В журнал попали данные проверки или подключения"
 
 
@@ -82,7 +82,8 @@ def _reports(dag, run, expected):
     entries = [line.split(prefix, 1)[1] for line in output.splitlines() if prefix in line]
     assert entries and all(line.startswith("{") for line in entries)
     reports = [json.JSONDecoder().raw_decode(line)[0] for line in entries]
-    chosen = [r for r in reports if r["project"] == "crm" and r["postgres"] == "dwh"]
+    chosen = [r for r in reports if r["project"] == "crm" and r["postgres"] == "dwh"
+              and (dag != SYNC or r.get("flow_id") == "crm__sd_filter")]
     assert chosen and all(r == chosen[0] for r in chosen)
     report = chosen[0]
     assert report["status"] == expected and all(isinstance(m, str) for m in report["messages"])
@@ -304,8 +305,8 @@ def main():
     parser.parse_args()
     if ((ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT)
             or Path.cwd() != ROOT / "docker" or os.getenv("LAB_IMAGE") != "gvenzl/oracle-xe:21-slim-faststart"
-            or os.getenv("R12_MODE")):
-        raise SystemExit("Требуется отдельная копия split с Oracle XE")
+            ):
+        raise SystemExit("Требуется отдельная копия с Oracle XE")
     verify_mounts("/container-entrypoint-initdb.d")
     container = fingerprint()
     version("crm__clients")
@@ -313,7 +314,7 @@ def main():
     log("connection failure and fallback verified")
     _idle()
     _setup()
-    base = CRM.read_text(encoding="utf-8")
+    base = read_flows(CRM)
     common = dict(postgres="dwh", direction="oracle2pg", enabled=True, **_schedule())
     keys = dict(common, id="crm__sd_keys", profile="State-incremental", source="filter_crm.sd_marker_key",
                 target="crm.sd_keys", key_cols=["id"], watermark_col="updated_at",
@@ -323,13 +324,13 @@ def main():
     fault = dict(common, id="crm__fault_in", profile="State-replace", source="oracle_crm.products",
                  target="crm.fault_in")
     try:
-        write(CRM, yaml.safe_load(base) + [keys, view, fault])
+        write(CRM, base + [keys, view, fault])
         labels = probe("crm_labels")
         for dag in (ADMIN, SYNC, "crm_load_sd_keys", "crm_load_sd_filter", "crm_load_fault_in"):
             parsed(dag, expected=labels[dag])
         _registration()
         _key_failures()
-        _stale_run(yaml.safe_load(CRM.read_text(encoding="utf-8")))
+        _stale_run(read_flows(CRM))
         _post_commit()
         assert fingerprint() == container
         log("scheduler diagnostics verified", container=container)

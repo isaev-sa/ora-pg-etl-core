@@ -39,11 +39,14 @@ class Profiles(unittest.TestCase):
         (self.directory / "envs").mkdir(parents=True)
 
     def read(self, changes, override=None):
-        base = self.directory / "integrations.base.yaml"
-        base.write_text(yaml.safe_dump([BASE | changes]), encoding="utf-8")
+        row = BASE | changes
+        base = self.directory / "flows" / f"{row.pop('id')}.yaml"
+        base.parent.mkdir(exist_ok=True)
+        if override is not None:
+            row["envs"] = {"DEV": override}
+        base.write_text(yaml.safe_dump(row), encoding="utf-8")
         env = {
-            "postgres": {"dwh": {"conn_id": "qa-1.pg", "admin_conn_id": "qa-1.admin"}},
-            "integrations": [] if override is None else [{"id": BASE["id"]} | override],
+            "postgres": {"dwh": {"conn_id": "qa-1.pg"}},
         }
         (self.directory / "envs/dev.yaml").write_text(yaml.safe_dump(env), encoding="utf-8")
         flow, = load_project("crm", "DEV", self.directory)
@@ -53,7 +56,7 @@ class Profiles(unittest.TestCase):
         with self.subTest(changes=changes):
             with self.assertRaises(ConfigError) as error:
                 self.read(changes)
-            self.assertIn("integrations.base.yaml", str(error.exception))
+            self.assertIn("flows/", str(error.exception))
             self.assertIn(field, str(error.exception))
 
     def test_matrix_matches_dispatcher(self):
@@ -94,7 +97,7 @@ class Profiles(unittest.TestCase):
         names = re.findall(r"^ +(\w+) ", definition, re.MULTILINE)
         for change in re.findall(r"ALTER TABLE etl\.table_config\b[^;]*;", sql):
             names += re.findall(r"ADD COLUMN (?:IF NOT EXISTS )?(\w+)", change)
-        self.assertCountEqual([f.name for f in fields(TableConfig)], names)
+        self.assertCountEqual([f.name for f in fields(TableConfig)] + ["registered_route"], names)
         flow = self.read({})
         table = flow.table
         self.assertEqual(table.direction, "oracle2pg")
@@ -147,6 +150,24 @@ class Profiles(unittest.TestCase):
         self.assertFalse(self.read(row, dict(delete_check_mode="none", delete_check_col=None,
                                              delete_check_interval=None)).table.checks_keys)
 
+    def test_registered_period_strategy_after_environment_override(self):
+        period = dict(profile="State-incremental", key_cols=["id", "created_at"], watermark_col="changed",
+                      delete_check_mode="by_key_period", delete_check_col="created_at",
+                      delete_check_interval="1 month")
+        self.assertEqual(self.read(period).table.delete_check_strategy, "batches")
+        self.assertEqual(self.read(period, {"delete_check_strategy": "range"}).table.delete_check_strategy, "range")
+        for override in (
+            dict(delete_check_strategy=None),
+            dict(delete_check_strategy="unknown"),
+            dict(delete_check_strategy="range", key_cols=["id"]),
+            dict(delete_check_strategy="range", direction="pg2oracle"),
+            dict(delete_check_strategy="range", profile="State-full"),
+            dict(delete_check_strategy="range", delete_check_mode="none", delete_check_col=None,
+                 delete_check_interval=None),
+        ):
+            with self.subTest(override=override), self.assertRaisesRegex(ConfigError, "delete_check_strategy"):
+                self.read(period, override)
+
     def test_conflicts_and_unsupported_directions(self):
         for profile in ("History-diff", "History-generation"):
             self.rejected("direction", direction="pg2oracle", profile=profile)
@@ -161,7 +182,7 @@ class Profiles(unittest.TestCase):
             with self.subTest(name=name):
                 with self.assertRaises(ConfigError) as error:
                     self.read({}, {name: actual})
-                for part in ("dev.yaml", "crm__demo", name, repr(expected)):
+                for part in ("flows/", "crm__demo", name, repr(expected)):
                     self.assertIn(part, str(error.exception))
 
     def test_change_profile_after_merge(self):
@@ -171,9 +192,9 @@ class Profiles(unittest.TestCase):
         replaced = self.read({"profile": "History-diff"}, {"profile": "State-replace"}).table
         self.assertIs(replaced.row_hash, False)
         self.assertEqual(replaced.delete_check_mode, "none")
-        with self.assertRaisesRegex(ConfigError, "dev.yaml.*crm__demo.*write_mode.*diff_append"):
+        with self.assertRaisesRegex(ConfigError, "flows/.*crm__demo.*write_mode.*diff_append"):
             self.read({"write_mode": "replace"}, {"profile": "History-diff"})
-        with self.assertRaisesRegex(ConfigError, "dev.yaml.*crm__demo.*key_cols"):
+        with self.assertRaisesRegex(ConfigError, "flows/.*crm__demo.*key_cols"):
             self.read({"profile": "State-full", "key_cols": ["id"]}, {"key_cols": None})
 
     def test_disabled_still_validated(self):

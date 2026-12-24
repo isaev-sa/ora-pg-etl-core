@@ -1,0 +1,17 @@
+postgres: dwh
+direction: oracle2pg
+source: oracle_billing.clients
+target: billing.clients
+profile: State-full
+key_cols: [id]
+schedule: 0 2 * * *
+timezone: Europe/Moscow
+enabled: false
+envs:
+  DEV:
+    enabled: true
+    schedule: 0 10 * * *
+  PROD:
+    enabled: true
+  STAGE:
+    enabled: true
