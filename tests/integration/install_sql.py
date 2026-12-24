@@ -1,6 +1,8 @@
 """Проверяет поставку одним запросом через psycopg2 на одноразовом PostgreSQL 17.5."""
 
 from contextlib import closing, contextmanager
+import gzip
+from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -412,7 +414,13 @@ class Install(unittest.TestCase):
 
     def test_upgrade_from_070(self):
         source = os.getenv("ETL_PREVIOUS_INSTALL_SQL")
-        script = Path(source).read_text(encoding="utf-8") if source else self.reference("v0.7.0")
+        if source:
+            script = Path(source).read_text(encoding="utf-8")
+        else:
+            fixture = ROOT / "tests/fixtures/releases/install-0.7.0.sql.gz"
+            data = gzip.decompress(fixture.read_bytes())
+            self.assertEqual(sha256(data).hexdigest(), "2a1ec58d737c8ca33c9c05d92bfe08e6b11c4e1a4292b535a16e0859ece2e122")
+            script = data.decode("utf-8")
         self.upgrade(script, ("0.7.0", 5))
 
     def test_old_split_is_untouched(self):
