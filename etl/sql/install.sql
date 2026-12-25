@@ -21,7 +21,7 @@ BEGIN
     END IF;
     RAISE NOTICE 'Установка ETL в БД %, владелец %', current_database(), current_user;
 
--- 01_schema.sql SHA-256 8bb6d824ec1b8866314af02a72818d110f683a25a0333109fd769944cf8a79c7
+-- 01_schema.sql SHA-256 4c9f1bf10bffdeebc0351c48ff0138392879a1aaa49a5a0d368d7d99952baaa4
     RAISE NOTICE '01_schema.sql';
 
 -- Блокировка охватывает и первую установку, когда таблиц для LOCK ещё нет.
@@ -384,7 +384,7 @@ $steps$;
 CREATE PROCEDURE pg_temp.etl_migrate() LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.11.0';
+    v_target_release constant text := '0.11.1';
     v_target_revision constant integer := 10;
     v_release text;
     v_revision integer := 0;
@@ -2953,7 +2953,7 @@ BEGIN
 END;
 $$;
 
--- 03_load_pg2oracle.sql SHA-256 d5eef93f2e1ed3df1f2a0f9e4dbf8aa53c02e46c84b22ae91da1ba1e65757880
+-- 03_load_pg2oracle.sql SHA-256 a6519e556b78c81bd531c8b0a140f1109eab4f513f7ef96eb038ad3e8ee99ea7
     RAISE NOTICE '03_load_pg2oracle.sql';
 
 -- Используем тот же набор истинных значений, что и oracle_fdw 2.7.0.
@@ -3098,7 +3098,7 @@ BEGIN
 END;
 $$;
 
--- Находим функцию расширения с прямым EXECUTE и закрытым доступом PUBLIC.
+-- Находим функцию расширения с доступным владельцу ядра EXECUTE.
 CREATE OR REPLACE FUNCTION etl.oracle_execute_schema()
 RETURNS name LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT n.nspname
@@ -3110,14 +3110,7 @@ RETURNS name LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
       AND p.proargtypes = ARRAY['name'::regtype::oid, 'text'::regtype::oid]::oidvector
       AND p.prorettype = 'void'::regtype AND NOT p.proretset
       AND has_schema_privilege(n.oid, 'USAGE')
-      AND NOT EXISTS (
-          SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
-      )
-      AND EXISTS (
-          SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-          WHERE a.grantee = current_user::regrole AND a.privilege_type = 'EXECUTE'
-      );
+      AND has_function_privilege(p.oid, 'EXECUTE');
 $$;
 
 -- Здесь формируются только проверка, блокировка цели и фиксированный
@@ -3132,7 +3125,7 @@ DECLARE
     v_command text;
 BEGIN
     IF v_schema IS NULL THEN
-        RAISE EXCEPTION 'Для массового удаления требуется прямой EXECUTE на oracle_execute(name,text) и закрытый доступ PUBLIC'
+        RAISE EXCEPTION 'Для массового удаления требуется доступ к функции расширения oracle_fdw oracle_execute(name,text)'
             USING CONSTRAINT = 'etl_bulk_execute';
     END IF;
     IF NOT has_table_privilege(p_route.target, 'SELECT') OR NOT has_table_privilege(p_route.target, 'DELETE')
@@ -3183,14 +3176,6 @@ BEGIN
               AND NOT EXISTS (SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES e WHERE e.owner = t.owner AND e.table_name = t.table_name);
             IF v_found <> 1 THEN
                 RAISE_APPLICATION_ERROR(-20902, 'ETL bulk: physical table differs or is unsupported');
-            END IF;
-            IF NLSSORT(v_owner, 'NLS_SORT=BINARY') <> NLSSORT(v_user, 'NLS_SORT=BINARY') THEN
-                SELECT COUNT(DISTINCT privilege) INTO v_found FROM SYS.ALL_TAB_PRIVS
-                WHERE table_schema = v_owner AND table_name = v_table AND grantee = v_user
-                  AND privilege IN ('SELECT', 'INSERT', 'DELETE');
-                IF v_found <> 3 THEN
-                    RAISE_APPLICATION_ERROR(-20903, 'ETL bulk: direct Oracle SELECT, INSERT and DELETE required');
-                END IF;
             END IF;
             SELECT COUNT(*) INTO v_found FROM SYS.DBA_TRIGGERS
             WHERE table_owner = v_owner AND table_name = v_table

@@ -106,6 +106,13 @@ class Causes(unittest.TestCase):
                 self.assertIn("SQLSTATE P0001", line)
                 self.assertNotIn(MARKER, line)
 
+    def test_obsolete_bulk_error_uses_remote_diagnostic(self):
+        failure = DriverFailure("HV00L")
+        failure.diag.message_detail = f"ORA-20903: {MARKER}"
+        issue = sql_issue(failure, "oracle_bulk_delete", "target")
+        self.assertEqual(issue, Issue("oracle_bulk_delete", "bulk_remote", "target", "HV00L"))
+        self.assertNotIn(MARKER, message("apply", issue, KEY))
+
     def test_only_nested_execute_marks_plan_failure(self):
         for signature in ("etl.check_oracle_key_plan(text,integer)", '"etl"."check_oracle_key_plan"(text,integer)'):
             for name in ("etl_key_unique", "etl_delete_plan"):

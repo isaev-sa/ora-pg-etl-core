@@ -193,6 +193,54 @@ def functional():
     load(BAG, "bulk05_bag", [[8, "new"]])
 
 
+def effective_privileges(writer):
+    """Проверяет наследуемый EXECUTE и права роли Oracle на чужую таблицу."""
+    pg(r"""
+        BEGIN;
+        CREATE ROLE bulk05_executor;
+        GRANT bulk05_executor TO :"owner";
+        SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM PUBLIC, %I',
+                      n.nspname, :'owner') FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+                      WHERE e.extname='oracle_fdw' \gexec
+        SELECT format('GRANT EXECUTE ON FUNCTION %I.oracle_execute(name,text) TO bulk05_executor',
+                      n.nspname) FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+                      WHERE e.extname='oracle_fdw' \gexec
+        SET LOCAL ROLE :"owner";
+        CALL etl.load('bulk05__bag');
+        ROLLBACK;
+    """)
+    oracle_admin("CREATE ROLE bulk05_writer_role;")
+    try:
+        oracle_admin(f"""GRANT SELECT, INSERT, DELETE ON bulk05_bag TO bulk05_writer_role;
+                         GRANT bulk05_writer_role TO {writer};
+                         REVOKE SELECT, INSERT, DELETE ON bulk05_bag FROM {writer};""")
+        oracle_admin("INSERT INTO bulk05_bag VALUES(77,'before role load');\nCOMMIT;")
+        load(BAG, "bulk05_bag", [[8, "new"]])
+        oracle_admin("REVOKE INSERT ON bulk05_bag FROM bulk05_writer_role;")
+        rejected("ORA-01031")
+    finally:
+        oracle_admin(f"""GRANT SELECT, INSERT, DELETE ON bulk05_bag TO {writer};
+                         DROP ROLE bulk05_writer_role;""")
+
+
+@contextmanager
+def public_execute():
+    """На одноразовом scheduler проверяет EXECUTE только через PUBLIC."""
+    function = pg("""SELECT format('%I.oracle_execute(name,text)', n.nspname)
+                     FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE extname='oracle_fdw';""")
+    had_public = pg(f"""SELECT EXISTS (SELECT FROM pg_proc p,
+                     aclexplode(coalesce(p.proacl, acldefault('f',p.proowner))) acl
+                     WHERE p.oid='{function}'::regprocedure AND acl.grantee=0
+                       AND acl.privilege_type='EXECUTE');""") == "t"
+    pg(f'BEGIN; REVOKE EXECUTE ON FUNCTION {function} FROM :"owner"; '
+       f'GRANT EXECUTE ON FUNCTION {function} TO PUBLIC; COMMIT;')
+    try:
+        yield
+    finally:
+        restore = "" if had_public else f"REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC;"
+        pg(f'BEGIN; GRANT EXECUTE ON FUNCTION {function} TO :"owner"; {restore} COMMIT;')
+
+
 def rejects(writer):
     rejected("etl_oracle_key", sql=f"UPDATE etl.table_config SET oracle_bulk_delete=false WHERE id='{BAG}';")
     rejected("etl_bulk_mode", sql=f"""
@@ -209,7 +257,7 @@ def rejects(writer):
         GRANT INSERT(label) ON :"dst".bulk05_bag TO :"owner";
     """)
     rejected("etl_bulk_execute", sql="""
-        SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM %I', n.nspname, :'owner')
+        SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM PUBLIC, %I', n.nspname, :'owner')
         FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='oracle_fdw' \\gexec
     """)
     pg(f"""
@@ -298,7 +346,7 @@ def row_method_without_execute():
     before, saved = rows("bulk05_simple"), state(SIMPLE)
     pg(f"""
         BEGIN;
-        SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM %I', n.nspname, :'owner')
+        SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM PUBLIC, %I', n.nspname, :'owner')
         FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='oracle_fdw' \\gexec
         SET LOCAL ROLE :"owner";
         UPDATE etl.table_config SET oracle_bulk_delete=false WHERE id='{SIMPLE}';
@@ -309,7 +357,7 @@ def row_method_without_execute():
     print("known independent row-method writer works without oracle_execute", flush=True)
     result = pg(fr"""
         BEGIN;
-        SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM %I', n.nspname, :'owner')
+        SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM PUBLIC, %I', n.nspname, :'owner')
         FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='oracle_fdw' \gexec
         SET LOCAL ROLE :"owner";
         CREATE FOREIGN TABLE :"dst".bulk05_new(id int OPTIONS (key 'true'),label text)
@@ -501,13 +549,15 @@ if __name__ == "__main__":
         assert isolation == args.expect_isolation, (isolation, args.expect_isolation)
     with fixture() as writer:
         functional()
+        effective_privileges(writer)
         rejects(writer)
         independent_writer_unavailable(writer)
         row_method_without_execute()
         concurrent_writer()
         writer_during_replace()
         if args.reconcile:
-            scheduler_registration(writer)
+            with public_execute():
+                scheduler_registration(writer)
             pg("""UPDATE :"app".bulk05_src SET id=9, label='after lost reply';""")
             print(execute("airflow", "python", "-", sql=Path(__file__).with_name(
                 "oracle_bulk_reconcile.py").read_text(encoding="utf-8")))

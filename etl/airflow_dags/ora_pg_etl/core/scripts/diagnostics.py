@@ -93,7 +93,6 @@ _CORE = {
 _ORACLE_BULK = {
     "20901": "bulk_remote_identity",
     "20902": "bulk_remote_object",
-    "20903": "bulk_remote_privilege",
     "20904": "bulk_remote_trigger",
     "20905": "bulk_remote_cascade",
     "20906": "bulk_remote_policy",
@@ -103,12 +102,11 @@ _MESSAGES = {
     "target_alias": "для одного приёмника Oracle используйте одну foreign table во всех потоках",
     "bulk_mode": "массовое удаление допустимо для pg2oracle State-replace",
     "bulk_route": "проверьте имя таблицы Oracle, разрешённый сервер, изоляцию read_committed или serializable и mapping владельца",
-    "bulk_execute": "выдайте владельцу ядра прямой EXECUTE на oracle_execute(name,text) и закройте доступ PUBLIC",
+    "bulk_execute": "проверьте функцию расширения oracle_fdw oracle_execute(name,text), USAGE на её схему и EXECUTE у владельца ядра",
     "bulk_privilege": "проверьте права SELECT, INSERT и DELETE на foreign table",
     "bulk_trigger": "сверьте активные триггеры DELETE на foreign table",
     "bulk_remote_identity": "проверьте пользователя Oracle-сессии массовой записи",
     "bulk_remote_object": "проверьте схему, имя и тип физической таблицы Oracle",
-    "bulk_remote_privilege": "проверьте прямые Oracle SELECT, INSERT и DELETE у пользователя write mapping",
     "bulk_remote_trigger": "сверьте активные триггеры DELETE на физической таблице Oracle",
     "bulk_remote_cascade": "у цели есть входящий каскад Oracle DELETE или SET NULL",
     "bulk_remote_policy": "на физической таблице Oracle включена политика строк",
@@ -272,7 +270,7 @@ def sql_issue(exc, stage, field=None):
             return Issue(cause[0], reason, cause[1], state)
     if stage == "oracle_bulk_delete":
         oracle_code = re.search(r"\bORA-(2090[1-6]):", getattr(diag, "message_detail", None) or "")
-        reason = _ORACLE_BULK[oracle_code[1]] if oracle_code else "bulk_remote"
+        reason = _ORACLE_BULK.get(oracle_code[1], "bulk_remote") if oracle_code else "bulk_remote"
         return Issue(stage, reason, field, state)
     return Issue(stage, "db_error", None if stage == "relations" else field, state)
 
