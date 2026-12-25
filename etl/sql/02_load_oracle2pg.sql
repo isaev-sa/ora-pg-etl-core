@@ -344,24 +344,6 @@ BEGIN
             USING CONSTRAINT = 'etl_target_inheritance';
     END IF;
     PERFORM etl.validate_oracle_bulk_mode(p_config);
-    -- Для выделенного приёмника учитываем и вторую foreign table, если
-    -- она настроена на ту же физическую цель через другой сервер.
-    IF p_config.direction = 'pg2oracle' AND EXISTS (
-        SELECT FROM etl.table_config stored CROSS JOIN LATERAL etl.resolve_flow_relations(stored) c
-        WHERE stored.id <> p_config.id AND c.id <> ALL(p_replaced) AND c.direction = 'pg2oracle'
-          AND (c.oracle_bulk_delete OR p_config.oracle_bulk_delete)
-          AND (c.target = p_config.target OR EXISTS (
-              SELECT FROM etl.oracle_routes r JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
-              WHERE r.oid = p_config.target
-                AND (i.pdb_name, r.remote_schema, r.remote_table)
-                  = (c.registered_route->>'pdb', c.registered_route->>'schema', c.registered_route->>'table')
-                AND (i.system_name = c.registered_route->>'system'
-                     OR i.endpoint_sha256 = c.registered_route->>'endpoint')
-          ))
-    ) THEN
-        RAISE EXCEPTION 'Поток %: массовое удаление требует отдельный приёмник Oracle', p_config.id
-            USING CONSTRAINT = 'etl_bulk_shared';
-    END IF;
     -- Два OID одной цели получают разные блокировки. Учитываем текущие
     -- foreign tables соседей даже после их пересоздания на другом сервере.
     IF p_config.direction = 'pg2oracle' AND EXISTS (
@@ -1587,7 +1569,6 @@ BEGIN
     IF p_config.oracle_bulk_delete THEN
         PERFORM etl.validate_relations(p_config);
         v_bulk_route := etl.check_oracle_bulk_target(p_config);
-        PERFORM etl.check_oracle_write_exclusivity(p_config);
         PERFORM etl.oracle_bulk_execute(v_bulk_route, true);
         EXECUTE format('SELECT count(*) FROM ONLY %s', v_target) INTO p_deleted;
         PERFORM etl.oracle_bulk_execute(v_bulk_route, false, p_deleted);
@@ -2085,9 +2066,6 @@ BEGIN
         RAISE EXCEPTION 'Поток %: не найдена функция расширения oracle_fdw oracle_close_connections()', p_config.id;
     END IF;
     EXECUTE format('SELECT %I.oracle_close_connections()', v_fdw_schema);
-    IF p_config.direction = 'pg2oracle' AND p_config.oracle_bulk_delete IS NOT TRUE THEN
-        PERFORM etl.check_oracle_write_exclusivity(p_config);
-    END IF;
     PERFORM etl.lock_relation(p_config.target, true);
     IF p_config.direction = 'pg2oracle' AND EXISTS (
         SELECT FROM pg_class WHERE oid = p_config.source AND relkind IN ('v','m')

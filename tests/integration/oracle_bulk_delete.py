@@ -2,8 +2,8 @@
 
 import argparse
 from contextlib import contextmanager
-from ipaddress import ip_address
 import json
+import os
 from pathlib import Path
 import subprocess
 from time import monotonic, sleep
@@ -18,18 +18,11 @@ PAIR = "bulk05__pair"
 STEPS = {"delete_target", "insert", "verify"}
 
 
-def mapping():
-    return oracle("""
-        select sys_context('USERENV','DB_UNIQUE_NAME') || '|' ||
-               sys_context('USERENV','SESSION_USER') from dual;
-    """).split("|")
-
-
 @contextmanager
 def fixture():
     """Подтверждения и права создаются только для временной матрицы."""
-    database, writer = mapping()
-    assert database.isidentifier() and writer.isidentifier()
+    writer = oracle("select sys_context('USERENV','SESSION_USER') from dual;")
+    assert writer.isidentifier()
     dictionaries = ("DBA_CONSTRAINTS", "DBA_TRIGGERS", "DBA_POLICIES")
     missing = [view for view in dictionaries if not oracle_admin(f"""
         SELECT privilege FROM dba_tab_privs WHERE owner='SYS' AND table_name='{view}'
@@ -67,8 +60,6 @@ def fixture():
         GRANT SELECT, INSERT, DELETE ON bulk05_other TO {writer};
         GRANT SELECT, INSERT, DELETE ON "Bulk05Pair" TO {writer};
     """)
-    schema = pg("SELECT :'ora';")
-    assert schema.isidentifier()
     try:
         pg("""
             BEGIN;
@@ -95,25 +86,11 @@ def fixture():
                  ('bulk05__pair','Bulk05Pair')) v(id,remote) USING(id);
             COMMIT;
         """)
-        for table, remote in (("bag", "BULK05_BAG"), ("simple", "BULK05_SIMPLE"), ("pair", "Bulk05Pair")):
-            target_oid = oracle_admin(f"""
-                SELECT object_id FROM dba_objects WHERE object_type='TABLE' AND owner='{schema}' AND object_name='{remote}';
-            """)
-            assert target_oid.isdigit()
-            pg(f"""
-                BEGIN;
-                SET LOCAL ROLE :"owner";
-                SELECT etl.confirm_oracle_bulk_target(format('%I.bulk05_{table}', :'dst')::regclass,
-                    '{database}', '{writer}', {target_oid});
-                COMMIT;
-            """)
         yield writer
     finally:
         pg("""
             BEGIN;
-            DELETE FROM etl.oracle_bulk_targets WHERE target IN (
-                SELECT target FROM etl.table_config WHERE id IN ('bulk05__bag','bulk05__simple','bulk05__pair')
-            );
+            DELETE FROM etl.oracle_bulk_targets WHERE target = (SELECT target FROM etl.table_config WHERE id='bulk05__bag');
             DELETE FROM etl.table_state WHERE id IN ('bulk05__bag','bulk05__simple','bulk05__pair');
             DELETE FROM etl.table_config WHERE id IN ('bulk05__bag','bulk05__simple','bulk05__pair');
             DROP FOREIGN TABLE IF EXISTS :"dst".bulk05_bag, :"dst".bulk05_simple, :"dst".bulk05_pair;
@@ -192,6 +169,17 @@ def functional():
     pg('INSERT INTO :"app".bulk05_src VALUES (1,\'one\'),(NULL,NULL),(NULL,NULL),(0,\'filtered\');')
     expected = [[1, "one"], [1, "one"], [2, None], [None, None], [None, None]]
     load(BAG, "bulk05_bag", expected)
+    # Имитируем обновление БД со старыми допусками на другой mapping и объект.
+    pg("""
+        INSERT INTO etl.oracle_bulk_targets
+            (target, server_oid, endpoint_sha256, system_name, pdb_name, remote_schema, remote_table,
+             mapping_oid, database_name, oracle_user, object_id)
+        SELECT target, 0, 'old', 'old', 'old', 'old', 'old', 0, 'bulk05_old', 'old', 1
+        FROM etl.table_config WHERE id='bulk05__bag';
+        INSERT INTO etl.oracle_bulk_peers (bulk_target, peer_target, bulk_identity, peer_signature)
+        SELECT b.target, peer.target, '[]', '[]' FROM etl.table_config b CROSS JOIN etl.table_config peer
+        WHERE b.id='bulk05__bag' AND peer.id='bulk05__simple';
+    """)
     load(BAG, "bulk05_bag", expected)
     pg('DELETE FROM :"app".bulk05_src;')
     load(BAG, "bulk05_bag", [], rollback=True)
@@ -206,30 +194,7 @@ def rejects(writer):
     rejected("etl_bulk_mode", sql=f"""
         UPDATE etl.table_config SET profile='State-full', write_mode='upsert', key_cols='{{id}}' WHERE id='{BAG}';
     """)
-    rejected("etl_bulk_route", sql=f"""
-        DELETE FROM etl.oracle_bulk_targets WHERE target=(SELECT target FROM etl.table_config WHERE id='{BAG}');
-    """)
     rejected("oracle_fdw не подтверждено", sql='ALTER FOREIGN TABLE :"dst".bulk05_bag OPTIONS (SET table \'BULK05_OTHER\');')
-    rejected("etl_bulk_route", sql=f"""
-        UPDATE etl.oracle_bulk_targets SET mapping_oid=0 WHERE target=(SELECT target FROM etl.table_config WHERE id='{BAG}');
-    """)
-    rejected("ORA-20901", sql=f"""
-        UPDATE etl.oracle_bulk_targets SET database_name='other' WHERE target=(SELECT target FROM etl.table_config WHERE id='{BAG}');
-        UPDATE etl.oracle_bulk_peers p
-        SET bulk_identity=jsonb_build_array(b.database_name, b.pdb_name, b.object_id)
-        FROM etl.oracle_bulk_targets b JOIN etl.table_config c ON c.target=b.target
-        WHERE c.id='{BAG}' AND p.bulk_target=b.target;
-    """)
-    rejected("ORA-20901", sql=f"""
-        UPDATE etl.oracle_bulk_targets SET oracle_user='other' WHERE target=(SELECT target FROM etl.table_config WHERE id='{BAG}');
-    """)
-    rejected("ORA-20902", sql=f"""
-        UPDATE etl.oracle_bulk_targets SET object_id=1 WHERE target=(SELECT target FROM etl.table_config WHERE id='{BAG}');
-        UPDATE etl.oracle_bulk_peers p
-        SET bulk_identity=jsonb_build_array(b.database_name, b.pdb_name, b.object_id)
-        FROM etl.oracle_bulk_targets b JOIN etl.table_config c ON c.target=b.target
-        WHERE c.id='{BAG}' AND p.bulk_target=b.target;
-    """)
     rejected("etl_bulk_trigger", sql="""
         CREATE FUNCTION pg_temp.bulk_delete_trigger() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN OLD; END$$;
         CREATE TRIGGER bulk_delete_trigger BEFORE DELETE ON :"dst".bulk05_bag
@@ -251,11 +216,6 @@ def rejects(writer):
         SET LOCAL ROLE :"owner";
         CALL etl.load('{BAG}');
         ROLLBACK;
-    """)
-    rejected("etl_bulk_shared", sql="""
-        INSERT INTO etl.table_config(id,direction,source,target,profile,load_mode,write_mode,delete_check_mode)
-        SELECT 'bulk05__conflict',direction,source,target,profile,load_mode,write_mode,delete_check_mode
-        FROM etl.table_config WHERE id='bulk05__bag';
     """)
     for item, reason in (("error", "division by zero"), ("pending", "etl_view_unpopulated")):
         rejected(reason, sql=f"""
@@ -314,106 +274,8 @@ def rejects(writer):
     """)
 
 
-def competing_routes():
-    """Два адреса одной физической Oracle PDB и разные логические системы."""
-    oracle_ip = ip_address(execute("oracle", "getent", "ahostsv4", "oracle").split()[0])
-    alternate = r"""
-        SELECT format('CREATE SERVER bulk05_alias FOREIGN DATA WRAPPER oracle_fdw OPTIONS (dbserver %L)',
-                      replace(o.option_value, 'oracle:', '{oracle_ip}:'))
-        FROM pg_foreign_server s CROSS JOIN LATERAL pg_options_to_table(s.srvoptions) o
-        WHERE s.srvname=:'ws' AND o.option_name='dbserver' \gexec
-        SELECT format('CREATE USER MAPPING FOR %I SERVER bulk05_alias OPTIONS (%s)', :'owner',
-                      string_agg(format('%I %L', o.option_name, o.option_value), ', '))
-        FROM pg_user_mappings m CROSS JOIN LATERAL pg_options_to_table(m.umoptions) o
-        WHERE m.srvname=:'ws' AND m.umuser=:'owner'::regrole \gexec
-        GRANT USAGE ON FOREIGN SERVER bulk05_alias TO :"owner";
-        SET LOCAL ROLE :"owner";
-        UPDATE etl.oracle_policy SET write_servers=array_append(write_servers,'bulk05_alias');
-        SELECT etl.confirm_oracle_server('bulk05_alias', 'different_logical_system', i.pdb_name,
-                                         replace(o.option_value, 'oracle:', '{oracle_ip}:'))
-        FROM etl.oracle_server_identity i JOIN pg_foreign_server s ON s.srvname=i.server_name
-        CROSS JOIN LATERAL pg_options_to_table(s.srvoptions) o
-        WHERE i.server_name=:'ws' AND o.option_name='dbserver';
-        SELECT 1 / (a.endpoint_sha256 <> b.endpoint_sha256)::int
-        FROM etl.oracle_server_identity a CROSS JOIN etl.oracle_server_identity b
-        WHERE a.server_name=:'ws' AND b.server_name='bulk05_alias';
-        CREATE FOREIGN TABLE :"dst".bulk05_alias(id int OPTIONS (key 'true'),label text)
-            SERVER bulk05_alias OPTIONS (schema :'ora', table 'BULK05_SIMPLE');
-    """.format(oracle_ip=oracle_ip)
-    register = """
-        INSERT INTO etl.table_config(id,direction,source,target,profile,load_mode,write_mode,delete_check_mode)
-        SELECT 'bulk05__alias',direction,source,format('%I.bulk05_alias', :'dst')::regclass,
-               profile,load_mode,write_mode,delete_check_mode FROM etl.table_config WHERE id='bulk05__simple';
-    """
-    confirmation = """SELECT etl.confirm_oracle_target(id,target,'bulk05_alias', :'ora','BULK05_SIMPLE')
-                      FROM etl.table_config WHERE id='bulk05__alias';"""
-    # Старые метаданные подтверждения могли появиться до введения защиты.
-    legacy = """INSERT INTO etl.oracle_bindings(id,target,server_name,remote_schema,remote_table)
-                SELECT id,target,'bulk05_alias', :'ora','BULK05_SIMPLE'
-                FROM etl.table_config WHERE id='bulk05__alias';"""
-    for action, error_code in (
-        ("""SELECT etl.confirm_oracle_bulk_target(format('%I.bulk05_alias', :'dst')::regclass,
-                    database_name, oracle_user, object_id)
-            FROM etl.oracle_bulk_targets WHERE target=format('%I.bulk05_simple', :'dst')::regclass;""",
-         "etl_bulk_shared"),
-        ("""SELECT etl.check_oracle_write_exclusivity(jsonb_populate_record(c, jsonb_build_object(
-                    'id', 'bulk05__alias', 'target', format('%I.bulk05_alias', :'dst'),
-                    'oracle_bulk_delete', false
-                )))
-            FROM etl.table_config c WHERE id='bulk05__simple';""", "ORA-20908"),
-        (register + confirmation, "ORA-20908"),
-        (register + legacy + "CALL etl.load('bulk05__alias');", "ORA-20908"),
-        (register + legacy + "CALL etl.load('bulk05__simple');", "etl_bulk_peer"),
-    ):
-        error = pg("\\set VERBOSITY verbose\nBEGIN;\n" + alternate + action, failure=True)
-        assert error_code in error, error
-    assert rows("bulk05_simple") == [[1, "one"], [2, None]]
-    print("different endpoints and competing writers rejected before DML", flush=True)
-
-
-def synonym_writer():
-    """Находим цепочку синонимов со стороны обычного потока и bulk."""
-    schema = pg("SELECT :'ora';")
-    oracle_admin(f"""
-        CREATE SYNONYM {schema}.bulk05_next FOR {schema}.bulk05_simple;
-        CREATE SYNONYM {schema}.bulk05_synonym FOR {schema}.bulk05_next;
-    """)
-    alternate = """
-        SET LOCAL ROLE :"owner";
-        CREATE FOREIGN TABLE :"dst".bulk05_syn(id int OPTIONS (key 'true'),label text)
-            SERVER :"ws" OPTIONS (schema :'ora', table 'BULK05_SYNONYM');
-    """
-    register = """
-        INSERT INTO etl.table_config(id,direction,source,target,profile,load_mode,write_mode,delete_check_mode)
-        SELECT 'bulk05__synonym',direction,source,format('%I.bulk05_syn', :'dst')::regclass,
-               profile,load_mode,write_mode,delete_check_mode FROM etl.table_config WHERE id='bulk05__simple';
-    """
-    confirmation = """SELECT etl.confirm_oracle_target(id,target, :'ws', :'ora','BULK05_SYNONYM')
-                      FROM etl.table_config WHERE id='bulk05__synonym';"""
-    legacy = """INSERT INTO etl.oracle_bindings(id,target,server_name,remote_schema,remote_table)
-                SELECT id,target, :'ws', :'ora','BULK05_SYNONYM'
-                FROM etl.table_config WHERE id='bulk05__synonym';"""
-    try:
-        for action, error_code in (
-            ("""SELECT etl.check_oracle_write_exclusivity(jsonb_populate_record(c, jsonb_build_object(
-                       'id', 'bulk05__synonym', 'target', format('%I.bulk05_syn', :'dst'),
-                       'oracle_bulk_delete', false
-                   )))
-               FROM etl.table_config c WHERE id='bulk05__simple';""", "ORA-20908"),
-            (register + confirmation, "ORA-20908"),
-            (register + legacy + "CALL etl.load('bulk05__synonym');", "ORA-20908"),
-            (register + legacy + "CALL etl.load('bulk05__simple');", "etl_bulk_peer"),
-        ):
-            error = pg("\\set VERBOSITY verbose\nBEGIN;\n" + alternate + action, failure=True)
-            assert error_code in error, error
-        assert rows("bulk05_simple") == [[1, "one"], [2, None]]
-        print("synonym chain rejected both during registration and direct CALL", flush=True)
-    finally:
-        oracle_admin(f"DROP SYNONYM {schema}.bulk05_synonym;\nDROP SYNONYM {schema}.bulk05_next;")
-
-
 def independent_writer_unavailable(writer):
-    """Недоступность ранее доказанного соседа не срывает массовую замену."""
+    """Недоступность другого приёмника не срывает массовую замену."""
     saved = state(SIMPLE)
     oracle_admin(f"REVOKE SELECT, INSERT, DELETE ON bulk05_simple FROM {writer};")
     try:
@@ -428,7 +290,7 @@ def independent_writer_unavailable(writer):
 
 
 def row_method_without_execute():
-    """Доказанный независимый маршрут с PK работает после отзыва EXECUTE."""
+    """Обычный маршрут с PK работает после отзыва EXECUTE."""
     before, saved = rows("bulk05_simple"), state(SIMPLE)
     pg(f"""
         BEGIN;
@@ -441,15 +303,11 @@ def row_method_without_execute():
     """)
     assert rows("bulk05_simple") == before and state(SIMPLE) == saved
     print("known independent row-method writer works without oracle_execute", flush=True)
-    # Без активного bulk прежний путь разрешён и для нового ID. Включение
-    # старого bulk допуска требует доказательства для появившегося маршрута.
-    error = pg(fr"""
-        \set VERBOSITY verbose
+    result = pg(fr"""
         BEGIN;
         SELECT format('REVOKE EXECUTE ON FUNCTION %I.oracle_execute(name,text) FROM %I', n.nspname, :'owner')
         FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='oracle_fdw' \gexec
         SET LOCAL ROLE :"owner";
-        UPDATE etl.table_config SET oracle_bulk_delete=false WHERE oracle_bulk_delete;
         CREATE FOREIGN TABLE :"dst".bulk05_new(id int OPTIONS (key 'true'),label text)
             SERVER :"ws" OPTIONS (schema :'ora', table 'BULK05_OTHER');
         INSERT INTO etl.table_config(id,direction,source,target,profile,load_mode,write_mode,delete_check_mode)
@@ -458,15 +316,62 @@ def row_method_without_execute():
         SELECT etl.confirm_oracle_target(id,target, :'ws', :'ora','BULK05_OTHER')
         FROM etl.table_config WHERE id='bulk05__new';
         CALL etl.load('bulk05__new');
-        SELECT 'ordinary without active bulk verified' FROM etl.run_log
+        SELECT 'ordinary registered' FROM etl.run_log
         WHERE id='bulk05__new' AND status='ok' AND deleted=0 AND inserted=1;
-        UPDATE etl.table_config SET oracle_bulk_delete=true WHERE id='{BAG}';
-        SELECT etl.check_oracle_write_exclusivity(c) FROM etl.table_config c WHERE id='{BAG}';
-    """, failure=True)
-    assert "ordinary without active bulk verified" in error and "etl_bulk_peer" in error, error
+        ROLLBACK;
+    """)
+    assert "ordinary registered" in result, result
     assert rows("bulk05_other") == []
-    print("new independent row-method writer works without active bulk reservation", flush=True)
+    print("new independent row-method writer works alongside an active bulk flow", flush=True)
 
+
+
+def scheduler_registration():
+    """Проверяет два новых ID через sync и admin на одноразовой копии DAG."""
+    from r11_airflow import ADMIN, CRM, DAGS, ROOT, parsed, probe, trigger, version, write
+
+    if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
+        raise RuntimeError("Для проверки scheduler нужна одноразовая копия")
+    policy = DAGS / "ora_pg_etl/policy.json"
+    original = policy.read_text()
+    rules = json.loads(original)
+    rule = next(r for r in rules if (r["project"], r["env"]) == ("crm", "DEV"))
+    app, dst = pg("SELECT :'app', :'dst';").split("|")
+    for field, schema in (("sources", app), ("targets", dst)):
+        if schema not in rule[field]:
+            rule[field].append(schema)
+    flows = {}
+    for table in ("bag", "simple"):
+        route = json.loads(pg(f"""
+            SELECT etl.flow_route(source, target, direction)
+            FROM etl.table_config WHERE id='bulk05__{table}';
+        """))
+        target = ".".join(route["relation"])
+        rule["writes"].append(dict(relation=target, **{key: route[key] for key in
+                                                       ("server", "system", "pdb", "schema", "table")}))
+        flows["crm__bulk05_" + table] = dict(postgres="dwh", direction="pg2oracle",
+            source=app + ".bulk05_src", target=target, profile="State-replace",
+            oracle_bulk_delete=table == "bag", schedule="0 6 * * *", timezone="UTC", enabled=False)
+    paths = [CRM / (key + ".yaml") for key in flows]
+    assert not any(path.exists() for path in paths)
+    try:
+        write(policy, json.dumps(rules))
+        execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
+        for key, path in zip(flows, paths):
+            write(path, flows[key])
+        for key in flows:
+            version(key, phase="disabled")
+        # Регистрация меняет метки маршрутов. Ждём публикации нового состава admin.
+        parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
+        for key in flows:
+            for operation in ("check", "apply"):
+                trigger(ADMIN, dict(project="crm", operation=operation, flow_id=key))
+    finally:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        write(policy, original)
+        execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
+        pg("DELETE FROM etl.table_config WHERE id IN ('crm__bulk05_bag','crm__bulk05_simple');")
 
 
 def concurrent_writer():
@@ -507,12 +412,11 @@ if __name__ == "__main__":
     with fixture() as writer:
         functional()
         rejects(writer)
-        competing_routes()
-        synonym_writer()
         independent_writer_unavailable(writer)
         row_method_without_execute()
         concurrent_writer()
         if args.reconcile:
+            scheduler_registration()
             pg("""UPDATE :"app".bulk05_src SET id=9, label='after lost reply';""")
             print(execute("airflow", "python", "-", sql=Path(__file__).with_name(
                 "oracle_bulk_reconcile.py").read_text(encoding="utf-8")))

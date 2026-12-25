@@ -583,12 +583,6 @@ def _project(cur, table, ids, grant):
         _types(cur, row, columns, src, dst)
         if filtered:
             cur.execute("SET LOCAL row_security = off")
-    if table.direction == "pg2oracle":
-        with sql_stage("oracle_bulk_delete", "target"):
-            cur.execute("""
-                SELECT etl.check_oracle_write_exclusivity(c, %s::text[])
-                FROM jsonb_populate_record(NULL::etl.table_config, %s) c
-            """, (ids, Json(row)))
     if table.oracle_bulk_delete:
         with sql_stage("oracle_bulk_delete", "oracle_bulk_delete"):
             cur.execute("""
@@ -607,8 +601,6 @@ def _group_error(group):
         return Issue("retention", "retention_shared")
     if len(group) > 1 and any(row["delete_check_mode"] in KEY_CHECKS for row, _ in group):
         return Issue("delete_check", "delete_shared", "target")
-    if len(group) > 1 and any(row.get("oracle_bulk_delete") for row, _ in group):
-        return Issue("oracle_bulk_delete", "bulk_shared", "target")
     if len(group) > 1 and any(row["profile"] == "History-generation" for row, _ in group):
         return Issue("target", "history_shared")
     rules = {(r["retention_col"], r["retention_interval"], r["retention_mode"])

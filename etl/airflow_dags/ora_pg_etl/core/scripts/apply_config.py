@@ -161,15 +161,7 @@ def _confirm(cur, projects, grants):
                             (key, *expected_binding(grant, target)))
             else:
                 cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
-                if grant.direction == "pg2oracle":
-                    cur.execute("SELECT etl.certify_oracle_write_peer(%s::oid)", (target,))
     for key, project in projects.items():
-        if grants[key].direction == "pg2oracle":
-            with sql_stage("oracle_bulk_delete", "target", flow_id=key):
-                cur.execute("""
-                    SELECT etl.check_oracle_write_exclusivity(etl.resolve_flow_relations(c))
-                    FROM etl.table_config c WHERE id = %s
-                """, (key,))
         issue = binding_issue(cur, grants[key], project.row)
         if issue:
             raise DatabaseError(issue, failures={key: [issue]})
