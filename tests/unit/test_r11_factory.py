@@ -93,7 +93,7 @@ class Factory(unittest.TestCase):
 
     def test_reject_links_inside_project_tree(self):
         for relative in ("crm", "crm/etl", "crm/etl/dag_crm_etl.py", "crm/etl/config",
-                         "crm/etl/config/envs/dev.yaml", "ora_pg_etl/policy.json"):
+                         "crm/etl/config/envs/dev.yaml"):
             with self.subTest(relative=relative):
                 path = self.root / relative
                 moved = path.rename(path.with_suffix(".other"))

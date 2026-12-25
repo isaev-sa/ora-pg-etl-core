@@ -9,7 +9,7 @@ import re
 from . import runtime
 from .etl_reconcile import marker
 from .etl_retention import execute_retention
-from .scripts.access_policy import PolicyError
+from .scripts.routes import RouteError
 
 
 _DAG_ID = "ora_pg_etl_retention"
@@ -58,7 +58,7 @@ def _route(root, project, flow_id, run_id):
     record = runtime.records(snapshot.env, [flow_id]).get(flow_id)
     binding = runtime.binding(snapshot, flow, record, require=True)
     run = _run(binding, flow.retention_task_id, run_id)
-    return runtime.Route(flow, runtime.config.grant_for(snapshot.policy, flow), run, record.route)
+    return runtime.Route(flow, runtime.config.grant_for(flow), run, record.route)
 
 
 def _clean(root, project, flow_id, *, run_id):
@@ -67,7 +67,7 @@ def _clean(root, project, flow_id, *, run_id):
     route = _route(root, project, flow_id, run_id)
 
     def before_call(cursor):
-        runtime.verify_runner(cursor, route.grant)
+        runtime.verify_runner(cursor)
         runtime.lock_runner(cursor, flow_id)
         current = _route(root, project, flow_id, run_id)
         if current.flow != route.flow or current.confirmed != route.confirmed:
@@ -77,7 +77,7 @@ def _clean(root, project, flow_id, *, run_id):
     try:
         execute_retention(flow_id=flow_id, postgres_conn_id=route.grant.rule.conn_id,
                           check_session=before_call)
-    except (PolicyError, runtime.ConfigError, AirflowSkipException):
+    except (RouteError, runtime.ConfigError, AirflowSkipException):
         raise
     except Exception as exc:
         # Текст драйвера может содержать реквизиты подключения или данные строк.
@@ -106,7 +106,7 @@ def _error_id(project):
 def build_retention(dags_root: str | Path):
     """Возвращает DAG очистки для выбранной среды, в том числе без целей.
 
-    Ошибка среды или политики прерывает разбор. Ошибки отдельных проектов
+    Ошибка среды прерывает разбор. Ошибки отдельных проектов
     дают независимые задачи, завершающие DagRun с ошибкой.
     """
     from airflow import DAG

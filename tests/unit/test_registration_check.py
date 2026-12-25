@@ -1,5 +1,6 @@
 """Диагностика ручной и автоматической сверки без подключения к БД."""
 
+from route_fixture import demo_route
 from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
@@ -11,7 +12,6 @@ from unittest.mock import Mock, patch
 import psycopg2
 
 from etl.airflow_dags.ora_pg_etl.core.scripts import check_db
-from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import load_policy
 from etl.airflow_dags.ora_pg_etl.core.scripts.config_db import Project, expected_binding
 from etl.airflow_dags.ora_pg_etl.core.scripts.diagnostics import Issue, message
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import grant_for, load_project
@@ -19,10 +19,9 @@ from etl.airflow_dags.ora_pg_etl.core.scripts.pushdown import Source, Unconfirme
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/r10"
-POLICY = load_policy(FIXTURES / "03/policy.json")
 FLOWS = load_project("crm", "DEV", FIXTURES / "02/shared/crm/etl/config")
 READ, WRITE = (flow.table for flow in FLOWS)
-GRANTS = {flow.table.id: grant_for(POLICY, flow) for flow in FLOWS}
+GRANTS = {flow.table.id: grant_for(flow) for flow in FLOWS}
 MARKER = "test_private_value"
 CUTOFF = "2025-02-03 01:02:03.456789"
 FILTER = f"\"LABEL\" = '{MARKER}'"
@@ -55,9 +54,10 @@ class CheckRegistered(unittest.TestCase):
         self.projects, self.actual, self.failures = {}, {}, {}
         for number, table in enumerate((READ, WRITE), 1):
             row = asdict(table) | {"source": number, "target": number + 10, "key_cols": ["id"]}
+            row["registered_route"] = demo_route(FLOWS[number - 1])
             self.projects[table.id] = Project(row, ["id", "updated_at"])
             self.actual[table.id] = row.copy()
-        self.binding = (*expected_binding(GRANTS[WRITE.id], self.actual[WRITE.id]["target"]),
+        self.binding = (*expected_binding(self.actual[WRITE.id]),
                         "r", *GRANTS[WRITE.id].source, None, None, None)
         self.cur = Mock()
         self.cur.fetchall.return_value = [SOURCE]

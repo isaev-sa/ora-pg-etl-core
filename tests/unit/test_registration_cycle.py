@@ -26,7 +26,7 @@ class RegistrationCycle(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(runtime, "_environment", return_value="DEV"))
         self.snapshot = runtime.parse_projects(ROOT)
-        self.memory = {flow.table.id: replace(runtime.candidate(flow, self.snapshot.policy, demo_route(flow)), phase="ready")
+        self.memory = {flow.table.id: replace(runtime.candidate(flow, demo_route(flow)), phase="ready")
                        for flow in self.snapshot.flows}
         self.metadata = self.enterContext(patch.object(runtime, "_metadata"))
         self.records = self.enterContext(patch.object(runtime, "records", side_effect=lambda env, **kw:

@@ -146,10 +146,9 @@ def rejected(runner):
 def check(xe):
     """Занимает два свободных id на отдельном стенде и сверяет полные снимки после очистки."""
     # Убедимся, что libpq попал именно в выделенный стенд Compose.
-    identity = "SELECT system_identifier, current_database() FROM pg_control_system()"
-    with closing(psycopg2.connect("")) as conn, conn.cursor() as cur:
-        cur.execute(identity)
-        assert "|".join(map(str, cur.fetchone())) == pg(identity + ";")
+    with closing(psycopg2.connect("", application_name="etl_error_log_probe")) as conn:
+        assert pg(f"SELECT count(*) FROM pg_stat_activity WHERE pid={conn.get_backend_pid()} "
+                  "AND datname=current_database() AND application_name='etl_error_log_probe';") == "1"
     prepare(xe)
     runner_name = pg("SELECT :'runner_login';")
     before = snapshot(TABLES)

@@ -12,17 +12,17 @@ SELECT EXISTS (
     SELECT FROM unnest(ARRAY[:'fixture_read', :'fixture_write', :'fixture_filter', :'src', :'dst', :'app']) AS names(item)
     WHERE octet_length(item) > current_setting('max_identifier_length')::integer
 ) AS invalid_name,
-to_regclass('etl.oracle_policy') IS NOT NULL AS installed \gset
+to_regclass('etl.core_version') IS NOT NULL AS installed \gset
 \if :invalid_name
   DO $$ BEGIN RAISE EXCEPTION 'Указано слишком длинное имя объекта SQL-тестов'; END $$;
 \endif
 \if :installed
   -- Имена штатных foreign table не зависят от наличия и источника регистрации.
   -- При наличии копии в другой схеме используем таблицу запрошенной схемы.
-  WITH expected(rel, ns, server, allowed) AS (
-    SELECT 'case_src', :'src', :'fixture_read', read_servers FROM etl.oracle_policy
+  WITH expected(rel, ns, server) AS (
+    SELECT 'case_src', :'src', :'fixture_read'
     UNION ALL
-    SELECT 'keyed_dst', :'dst', :'fixture_write', write_servers FROM etl.oracle_policy
+    SELECT 'keyed_dst', :'dst', :'fixture_write'
   ), physical AS (
     SELECT e.rel, e.ns, e.server, n.nspname::text AS actual_ns, s.srvname::text AS actual_server
     FROM expected e JOIN pg_class c ON c.relname::text=e.rel
@@ -30,16 +30,21 @@ to_regclass('etl.oracle_policy') IS NOT NULL AS installed \gset
     JOIN pg_foreign_table f ON f.ftrelid=c.oid
     JOIN pg_foreign_server s ON s.oid=f.ftserver
     JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw
-    WHERE w.fdwname='oracle_fdw' AND s.srvname::text=ANY(e.allowed)
+    WHERE w.fdwname='oracle_fdw'
       AND s.srvname NOT IN ('crm_read','crm_write','billing_read','billing_write')
       AND ('table=' || upper(e.rel))=ANY(f.ftoptions)
   )
   SELECT EXISTS (SELECT FROM physical GROUP BY rel HAVING NOT bool_or(ns=actual_ns))
-           OR (EXISTS (SELECT FROM physical) AND NOT :'fixture_filter'=ANY(p.filter_schemas)) AS changed_schema,
-         EXISTS (SELECT FROM physical WHERE ns=actual_ns AND server<>actual_server)
-           OR (EXISTS (SELECT FROM physical) AND
-               (NOT :'fixture_read'=ANY(p.read_servers) OR NOT :'fixture_write'=ANY(p.write_servers))) AS changed_server
-  FROM (VALUES (1)) AS seed(dummy) LEFT JOIN etl.oracle_policy p ON p.singleton
+           OR EXISTS (
+             SELECT FROM pg_class v JOIN pg_namespace n ON n.oid=v.relnamespace
+             JOIN pg_rewrite r ON r.ev_class=v.oid AND r.rulename='_RETURN'
+             JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
+                 AND d.refclassid='pg_class'::regclass
+             WHERE v.relkind='v' AND v.relname='active_state'
+               AND d.refobjid=to_regclass(format('%I.state_src', :'src'))
+             HAVING count(*)>0 AND NOT bool_or(n.nspname=:'fixture_filter')
+         ) AS changed_schema,
+         EXISTS (SELECT FROM physical WHERE ns=actual_ns AND server<>actual_server) AS changed_server
   \gset
   \if :changed_schema
     DO $$ BEGIN RAISE EXCEPTION 'Проверьте сохранённые маршруты SQL-тестов'; END $$;

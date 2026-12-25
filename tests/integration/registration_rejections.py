@@ -149,13 +149,13 @@ def _rejections():
     shared = base + [clients | dict(id="crm__older"),
                      products | dict(id="crm__keys", delete_check_mode="by_key_full"),
                      history, products | dict(id="crm__copy", target="crm.orders")]
-    denied = base + [products | dict(id="crm__denied", target="sd_marker_private.target")]
+    denied = base + [products | dict(id="crm__denied", target="etl.target")]
     conflicts = {"retention": (_CLIENT, "crm__older"), "delete_check": ("crm__products", "crm__keys"),
                  "target": ("crm__history", "crm__copy")}
     query = "SELECT id,xmin FROM etl.table_config WHERE starts_with(id,'crm__') ORDER BY id;"
     before, neighbor = pg(query), record("billing__clients")
     try:
-        for rows, reasons in ((shared, conflicts), (denied, {"policy": ("crm__denied",)})):
+        for rows, reasons in ((shared, conflicts), (denied, {"config": ("crm__denied",)})):
             write(CRM, rows)
             _labels()
             for operation in ("preview", "apply", "check", "sync"):

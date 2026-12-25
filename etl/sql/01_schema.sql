@@ -60,6 +60,7 @@ $prepare$;
 \ir migrations/008_flow_locks.sql
 \ir migrations/009_delete_check_strategy.sql
 \ir migrations/010_oracle_bulk_delete.sql
+\ir migrations/011_catalog_routes.sql
 
 -- Сигнатуры для проверки прав в 04 разрешаются после создания всех перегрузок.
 CREATE FUNCTION pg_temp.etl_step_procedures() RETURNS regprocedure[]
@@ -89,8 +90,8 @@ $steps$;
 CREATE PROCEDURE pg_temp.etl_migrate() LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.11.1';
-    v_target_revision constant integer := 10;
+    v_target_release constant text := '0.13.0';
+    v_target_revision constant integer := 11;
     v_release text;
     v_revision integer := 0;
     v_step integer;
@@ -231,8 +232,6 @@ BEGIN
          'bulk_target, peer_target'),
         ('oracle_server_identity', 'server_name text NOT NULL, system_name text NOT NULL, ' ||
          'pdb_name text NOT NULL, endpoint_sha256 text NOT NULL', 'server_name'),
-        ('oracle_policy', 'singleton boolean NOT NULL DEFAULT true, project_mode boolean NOT NULL, ' ||
-         'read_servers text[] NOT NULL, write_servers text[] NOT NULL, filter_schemas text[] NOT NULL', 'singleton'),
         ('oracle_bindings', 'id text NOT NULL, target oid NOT NULL, server_name text NOT NULL, ' ||
          'remote_schema text NOT NULL, remote_table text NOT NULL, ' ||
          'view_source oid, view_schema text, view_name text', 'id'),
@@ -284,7 +283,6 @@ BEGIN
        -- Имена CHECK могут отличаться. Нужны ровно эти проверенные условия.
        OR EXISTS (
            WITH expected(rel, expr) AS (VALUES
-               ('etl.oracle_policy'::regclass, 'singleton'),
                ('etl.core_version'::regclass, 'singleton'),
                ('etl.core_version'::regclass, '(release_version ~ ''^(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$''::text)'),
                ('etl.core_version'::regclass, '(schema_revision > 0)'),

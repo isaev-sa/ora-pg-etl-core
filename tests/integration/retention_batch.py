@@ -252,9 +252,12 @@ def invalid_targets(rule):
 def unusual_names():
     """Проверяет точное экранирование идентификаторов и соседа без срока."""
     table = ':"app"."Odd ""table;--"'
+    rename = f'ALTER TABLE {TARGET} RENAME TO "Odd ""table;--";'
+    reject("Изменилось локальное имя приёмника", rename)
     output = pg(f"""
         BEGIN;
-        ALTER TABLE {TARGET} RENAME TO "Odd ""table;--";
+        {rename}
+        UPDATE etl.table_config SET registered_route=etl.flow_route(source,target,direction) WHERE id='{FLOW}';
         ALTER TABLE {table} RENAME changed_at TO "Date ""UTC;--";
         DROP USER MAPPING FOR :"owner" SERVER :"rs";
         {change('retention_col=NULL, retention_interval=NULL', PEER)}

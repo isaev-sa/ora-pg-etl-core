@@ -59,7 +59,7 @@ def _unavailable(project, env):
     affected = [name for name in files if any(name in error for error in project.errors)] or files
     if any("перенесите" in error for error in project.errors):
         return f"{project.project}/etl/config — перенесите общий список и integrations в отдельные файлы flows/"
-    return f"{project.project}/etl/config — проверьте {', '.join(affected)} и политику"
+    return f"{project.project}/etl/config — проверьте {', '.join(affected)}"
 
 
 def _connect(conn_id):
@@ -106,7 +106,7 @@ def _execute(dags_root, run_id):
             name = item.project if re.fullmatch(r"[A-Za-z0-9_.-]+", item.project) else "metadata"
             reason = _unavailable(item, snapshot.env)
             reports = rejection_messages(item, operation) or (
-                ("metadata", (f"группа — {operation} / policy — {reason}",)),)
+                ("metadata", (f"группа — {operation} / config — {reason}",)),)
             for database_name, messages in reports:
                 _report(project=name, postgres=database_name, status="unavailable",
                         message=reason, messages=messages)
@@ -120,16 +120,13 @@ def _execute(dags_root, run_id):
         raise _Rejected("Проверьте доступность проекта, принадлежность полного ID и логической БД")
     flow = selected[0]
     if operation in ("reconcile_status", "reconcile_release"):
-        # Признак привязан только к среде и ID. Свежий YAML может указывать
-        # на другую БД, пока sync блокирует миграцию. Для сверки нужен
-        # исходный владелец и его БД, в том числе при отозванном допуске.
+        # Оператору нужна сверка даже после отзыва допуска. Для этого
+        # проверяем принадлежность записи проекту независимо от фазы.
         record = runtime.records(snapshot.env, [flow_id]).get(flow_id)
         if record is None:
             raise _Rejected("Нет сведений об исходной регистрации потока")
         if record.project != project:
             raise _Rejected("Поток зарегистрирован в другом проекте")
-        if record.database != runtime.candidate(flow, snapshot.policy).database:
-            raise _Rejected("Для сверки восстановите исходную БД потока")
     if operation == "validate":
         if failed:
             raise _Rejected("Проверьте конфигурацию выбранных потоков")
@@ -153,7 +150,7 @@ def _execute(dags_root, run_id):
             _report(project=project, postgres=name, status="failed", messages=[f"группа — {operation} / dependencies — {message}"])
         raise _Rejected("Нет зависимостей административной операции") from None
     if operation == "reconcile_status":
-        session = database.read_session(flow, snapshot.policy, _connect)
+        session = database.read_session(flow, _connect)
         result = reconcile.reconcile_status(snapshot.env, flow_id, read_session=session)
         _report(project=project, **result)
         return
@@ -168,7 +165,7 @@ def _execute(dags_root, run_id):
         except Exception:
             raise _Rejected("Цикл регистрации прерван. Проверьте журнал задачи") from None
     else:
-        groups = database.run_groups(operation, snapshot.flows, snapshot.policy, _connect, **scope)
+        groups = database.run_groups(operation, snapshot.flows, _connect, **scope)
     for group in groups:
         _report(project=project, postgres=group.postgres, status=group.status, messages=group.messages)
     if failed or not groups or not all(group.ok for group in groups):
@@ -182,8 +179,8 @@ def _run(dags_root, run_id):
         raise
     except reconcile.ReconcileError as exc:
         raise _Rejected(exc.code) from None
-    except (runtime.ConfigError, runtime.access.PolicyError):
-        raise _Rejected("Проверьте среду, версию DagRun, политику и параметры запуска") from None
+    except (runtime.ConfigError, runtime.access.RouteError):
+        raise _Rejected("Проверьте среду, версию DagRun, параметры запуска") from None
     except Exception:
         raise _Rejected("Ошибка административной операции. Перед повтором проверьте результат") from None
 
@@ -201,10 +198,10 @@ def _external(dags_root, run_id):
 
 
 def build_admin(dags_root):
-    """Создаёт ручной DAG без обращения к ETL. Ошибка среды или политики прерывает разбор.
+    """Создаёт ручной DAG без обращения к ETL. Ошибка среды прерывает разбор.
 
     Ошибки отдельных проектов видны в описании DAG. Перед операцией внешний
-    Python сверяет исходный DagRun и заново проверяет YAML и политику.
+    Python сверяет исходный DagRun и заново проверяет YAML.
     """
     from airflow import DAG
     from airflow.operators.python import ExternalPythonOperator

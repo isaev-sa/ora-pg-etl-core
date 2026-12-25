@@ -87,28 +87,23 @@ class ProgressLab:
         verify_mounts(os.environ["LAB_SETUP"], airflow=False)
         version = oracle("select version_full from product_component_version where product like 'Oracle Database%';")
         assert version.startswith("21.") and pg("SHOW server_version_num;") == "170005"
-        self.cluster = pg("SELECT system_identifier FROM pg_catalog.pg_control_system();")
         self.accounts = {
             "admin": ("postgres", "POSTGRES_PASSWORD"),
             "owner": ("airflow_fdw", "SINGLE_PASS"),
             "runner": ("airflow_fdw", "SINGLE_PASS"),
         }
         self.passwords = {key: execute("postgres", "printenv", key) for _, key in set(self.accounts.values())}
-        self.grant = SimpleNamespace(rule=SimpleNamespace(
-            identity=(self.cluster, "dwh"),
-            login_sha256=sha256(self.accounts["runner"][0].encode()).hexdigest(),
-        ))
         with self.cur() as owner:
             actual = one(owner, "SELECT release_version, schema_revision, owner_role FROM etl.core_version")
             migrations = (root / "etl/sql/migrations").glob("[0-9][0-9][0-9]_*.sql")
             expected_revision = max(int(path.name[:3]) for path in migrations)
-            assert actual == ("0.11.1", expected_revision, "airflow_fdw"), actual
+            assert actual == ("0.13.0", expected_revision, "airflow_fdw"), actual
             assert one(owner, "SELECT etl.load_step_codes()") == CODES
             assert one(owner, "SELECT count(*) FROM oracle_crm.clients") == 2
         print("Oracle XE", version, "PostgreSQL 17.5", *actual)
 
     def connect(self, kind="runner", *, application_name=APPLICATION, target_session_attrs=None):
-        """Возвращает открытый сеанс после сверки кластера, БД и логина. При ошибке закрывает."""
+        """Открывает сеанс на тестовом порте и проверяет логин. При ошибке закрывает."""
         login, key = self.accounts[kind]
         conn = psycopg2.connect(
             host="127.0.0.1", port=self.port, dbname="dwh", user=login, password=self.passwords[key],
@@ -118,10 +113,9 @@ class ProgressLab:
         )
         try:
             with conn.cursor() as cur:
-                assert one(cur, """SELECT system_identifier::text, current_database(), session_user, current_user
-                                   FROM pg_catalog.pg_control_system()""") == (self.cluster, "dwh", login, login)
+                assert one(cur, "SELECT session_user,current_user") == (login, login)
                 if kind == "runner":
-                    runtime.verify_runner(cur, self.grant)
+                    runtime.verify_runner(cur)
             conn.commit()
             return conn
         except BaseException:
@@ -391,7 +385,7 @@ def _airflow(lab, conn, case):
     sessions = []
 
     def verify(cur):
-        started = runtime.verify_runner(cur, lab.grant)
+        started = runtime.verify_runner(cur)
         session = cur.connection if hasattr(cur, "connection") else cur.cursor.connection
         attrs = session.info.dsn_parameters["target_session_attrs"]
         sessions.append(one(cur, """SELECT pg_backend_pid(), current_setting('application_name'),

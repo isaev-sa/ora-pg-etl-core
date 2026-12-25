@@ -85,7 +85,7 @@ check_installation() {
     revision=$(sed -nE 's/.*v_target_revision constant integer := ([0-9]+);/\1/p' "$root/etl/sql/01_schema.sql")
     [[ "$revision" =~ ^[0-9]+$ ]]
     for db in dwh analytics; do
-        expected="$db|0.11.1|$revision|$owner|$owner|$owner|$owner|t|f"
+        expected="$db|0.13.0|$revision|$owner|$owner|$owner|$owner|t|f"
         observed=$(pgquery "SELECT current_database(), release_version, schema_revision,
             owner_role, n.nspowner::regrole, c.relowner::regrole, p.proowner::regrole,
             has_schema_privilege(owner_role::name,n.oid,'USAGE')

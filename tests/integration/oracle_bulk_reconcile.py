@@ -13,7 +13,7 @@ from psycopg2 import OperationalError
 from ora_pg_etl.core.etl_load import LoadStopped, UncertainLoad, run_load
 from ora_pg_etl.core.etl_reconcile import Guard
 from ora_pg_etl.core.reconcile import ReconcileError, reconcile_release, reconcile_status
-from ora_pg_etl.core.scripts.access_policy import verify_owner
+from ora_pg_etl.core.scripts.routes import verify_owner
 
 
 FLOW = "bulk05__bag"

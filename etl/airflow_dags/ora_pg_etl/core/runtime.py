@@ -9,7 +9,7 @@ import re
 import sys
 from uuid import uuid4
 
-from .scripts import access_policy as access, project_config as config
+from .scripts import routes as access, project_config as config
 from .scripts.config import ConfigError
 from .scripts.project_config import ENVIRONMENTS, SERVICE_DAGS, Project, ProjectIntegration
 
@@ -66,7 +66,6 @@ class Route:
 class Snapshot:
     root: Path
     env: str
-    policy: tuple[access.Rule, ...]
     projects: tuple[Project, ...]
     code: str
 
@@ -120,22 +119,12 @@ def _manifest(snapshot):
     for project, key in rejected:
         old = known.get(key)
         if old and old.project == project:
-            aliases = {rule.postgres for rule in snapshot.policy
-                       if rule.project == project and rule.env == snapshot.env
-                       and digest(rule.identity) == old.database}
-            if len(aliases) == 1:
-                entries.append([project, key, aliases.pop(), None])
+            entries.append([project, key, old.postgres or "metadata", None])
     for flow in snapshot.flows:
         previous = known.get(flow.table.id)
         route = previous.route if previous and previous.project == flow.project else None
-        record = candidate(flow, snapshot.policy, route)
-        permissions = []
-        if route is None and flow.table.direction == "oracle2pg":
-            # До первой регистрации фактическая таблица за VIEW ещё неизвестна.
-            rule = config.grant_for(snapshot.policy, flow).rule
-            permissions = sorted((asdict(x) for x in (*rule.reads, *rule.read_schemas)), key=digest)
-            permissions.append(rule.destinations)
-        token = digest([record.registration, record.schedule, permissions])
+        record = candidate(flow, route)
+        token = digest([record.registration, record.schedule])
         entries.append([flow.project, flow.table.id, flow.postgres, token])
     return entries
 
@@ -191,12 +180,12 @@ class Record:
     project: str
     flow_id: str
     dag_id: str
-    database: str
     registration: str
     schedule: str
     generation: str
     phase: str
     route: dict | None = None
+    postgres: str | None = None
 
     @property
     def key(self):
@@ -208,22 +197,9 @@ def record_key(env, flow_id):
     return f"ora_pg_etl_sync_{env}_" + digest(flow_id)
 
 
-def candidate(flow, policy, route=None):
-    """Связывает поколение только с разрешением на подтверждённый объект."""
-    grant = config.grant_for(policy, flow)
-    rule = grant.rule
-    fact = None
-    if route and route.get("mode") == "current_fdw":
-        route = None
-    if rule.current_fdw:
-        route = grant.local_route()
-    elif route is None and grant.direction == "pg2oracle":
-        fact = next(b for b in rule.writes if b.relation == grant.target)
-    elif route is not None:
-        fact = access.Binding(tuple(route["relation"]), route["server"], route["schema"], route["table"])
-    destination = access.policy_destination(grant, fact) if fact is not None else None
-    parameters = [rule.identity, rule.postgres, rule.conn_id, rule.login_sha256,
-                  grant.source, grant.target, destination, route]
+def candidate(flow, route=None):
+    """Связывает поколение с YAML, Connection и зарегистрированным маршрутом."""
+    parameters = [flow.postgres, flow.planning.postgres_conn_id, route]
     table = asdict(flow.table)
     # Значение по умолчанию сохраняет поколение потоков, зарегистрированных до миграции.
     if table["delete_check_strategy"] == "batches":
@@ -232,12 +208,14 @@ def candidate(flow, policy, route=None):
         del table["oracle_bulk_delete"]
     registration = digest([flow.env, flow.project, table, parameters])
     schedule = digest([flow.planning.schedule, flow.planning.timezone])
-    return Record(flow.env, flow.project, flow.table.id, flow.dag_id, digest(rule.identity),
-                  registration, schedule, uuid4().hex, "pending", route)
+    return Record(flow.env, flow.project, flow.table.id, flow.dag_id,
+                  registration, schedule, uuid4().hex, "pending", route, flow.postgres)
 
 
 def _decode(row, env):
-    record = Record(**json.loads(row.val))
+    fields = json.loads(row.val)
+    fields.pop("database", None)  # Прежний digest БД не участвует в допуске.
+    record = Record(**fields)
     if isinstance(record.route, dict) and record.route.get("mode") == "current_fdw":
         route = record.route
         if (set(route) != {"mode", "source", "target", "direction"}
@@ -253,10 +231,12 @@ def _decode(row, env):
                 or not re.fullmatch("[a-f0-9]{64}", route.get("endpoint", ""))):
             raise ConfigError("Повреждена привязка маршрута")
     if (record.env != env or record.key != row.key
+            or (record.postgres is not None and (not isinstance(record.postgres, str)
+                                                or not config._NAME.fullmatch(record.postgres)))
             or record.phase not in {"pending", "applying", "unknown", "verify", "ready",
                                     "disabled", "removed", "blocked"}
             or not all(re.fullmatch("[a-f0-9]{64}", token)
-                       for token in (record.database, record.registration, record.schedule))
+                       for token in (record.registration, record.schedule))
             or not re.fullmatch("[a-f0-9]{32}", record.generation)
             or not config.diagnostic_id(record.project, record.flow_id)
             or record.dag_id != record.project + "_load_" + record.flow_id[len(record.project) + 2:]):
@@ -357,18 +337,18 @@ def parse_projects(dags_root, *, only=None):
     if Path(__file__).resolve() != root / "ora_pg_etl/core/runtime.py":
         raise ConfigError("Библиотека и настройки из разных каталогов")
     env = _environment()
-    policy = config.read_policy(root)
     package = root / "ora_pg_etl/core"
     code = digest([(str(p.relative_to(package)), sha256(p.read_bytes()).hexdigest())
                    for p in sorted(package.rglob("*.py"))])
-    return Snapshot(root, env, policy, config.projects(root, env, policy, only=only), code)
+    return Snapshot(root, env, config.projects(root, env, only=only), code)
 
 
 def binding(snapshot, flow, record, *, require=False):
     """Связывает задачу с конкретным поколением. Черновик доступен только для разбора."""
-    wanted = candidate(flow, snapshot.policy, record.route if record else None)
-    ready = (record is not None and record.route is not None and record.phase == "ready" and record.registration == wanted.registration
-             and record.database == wanted.database and record.env == flow.env and record.flow_id == flow.table.id
+    wanted = candidate(flow, record.route if record else None)
+    ready = (record is not None and record.route is not None and record.phase == "ready"
+             and record.registration == wanted.registration
+             and record.env == flow.env and record.flow_id == flow.table.id
              and record.dag_id == flow.dag_id and record.project == flow.project and flow.table.enabled)
     if require and not ready:
         raise ConfigError("Нет подтверждения действующей регистрации")
@@ -383,7 +363,7 @@ def _project(project, config_dir):
         raise ConfigError("Ожидается каталог <project>/etl/config")
     snapshot = parse_projects(root, only=project)
     if snapshot.projects[0].errors and not snapshot.flows:
-        raise ConfigError(f"Проект {project}: проверьте YAML и политику")
+        raise ConfigError(f"Проект {project}: проверьте YAML")
     return snapshot
 
 
@@ -442,18 +422,18 @@ def check_load(project, flow_id, config_dir, *, run_id) -> Route:
     run = _check_run(original, flow.dag_id, "load", run_id, ("load_mode", "delete_check", "direction"))
     if not active(flow.dag_id):
         raise ConfigError("Загрузка приостановлена")
-    return Route(flow, config.grant_for(snapshot.policy, flow, run.conf.get("direction")), run, record.route)
+    return Route(flow, config.grant_for(flow, run.conf.get("direction")), run, record.route)
 
 
-def verify_runner(cursor, grant):
+def verify_runner(cursor):
     """Сверяет подключение, версию и права до CALL и наблюдения за загрузкой.
 
-    Возвращает начало транзакции проверенного сеанса, при подмене вызывает PolicyError.
+    Возвращает начало транзакции проверенного сеанса, при подмене вызывает RouteError.
     """
     cursor.execute(access.SESSION_SQL)
     facts = cursor.fetchone()
-    access.verify_session(grant.rule, facts)
-    return access.verify_owner(cursor, facts[2])
+    access.verify_session(facts)
+    return access.verify_owner(cursor, facts[0])
 
 
 def lock_runner(cursor, flow_id):
@@ -470,8 +450,7 @@ def verify_registered_route(cursor, route):
 
     cursor.execute("""
         SELECT registered_route = %s::pg_catalog.jsonb
-           AND (registered_route->>'mode' = 'current_fdw'
-                OR (registered_route - ARRAY['system','pdb']) = (etl.flow_route(source, target, direction) - ARRAY['system','pdb']))
+           AND registered_route = etl.flow_route(source, target, direction)
         FROM etl.table_config WHERE id = %s
     """, (Json(route.confirmed), route.flow.table.id))
     if cursor.fetchone() != (True,):

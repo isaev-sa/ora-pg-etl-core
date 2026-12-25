@@ -19,7 +19,7 @@ import psycopg2
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools import build_install_sql as installer
-from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import PolicyError, verify_owner
+from etl.airflow_dags.ora_pg_etl.core.scripts.routes import RouteError, verify_owner
 
 SQL = ROOT / "etl/sql"
 SCRIPT = (SQL / "install.sql").read_text(encoding="utf-8")
@@ -69,7 +69,7 @@ def _postgres(sql_directory):
 
 def _configured(script=SCRIPT, **changes):
     # Меняем только объявления в начале файла, как при ручной установке.
-    for name, value in (LISTS | changes).items():
+    for name, value in ((LISTS if script != SCRIPT else {}) | changes).items():
         prefix = f"    v_{name} "
         declaration = next(line for line in script.splitlines() if line.startswith(prefix))
         left, _, right = declaration.partition(" := ")
@@ -104,7 +104,7 @@ class Install(unittest.TestCase):
         args = ["docker", "exec", "-e", settings, self.container,
                 "psql", "-Xq", "-h", "/socket",
                 "-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "--single-transaction"]
-        for key, value in (LISTS | options).items():
+        for key, value in options.items():
             args.extend(["-v", f"{key}={value}"])
         if before:
             args.extend(["-c", before])
@@ -196,7 +196,6 @@ class Install(unittest.TestCase):
             "SELECT xmin,* FROM etl.row_state",
             "SELECT xmin,* FROM etl.run_log",
             "SELECT id,target,server_name,remote_schema,remote_table FROM etl.oracle_bindings",
-            "SELECT xmin,* FROM etl.oracle_policy",
             "SELECT last_value,is_called FROM etl.run_log_run_id_seq",
             "SELECT oid,relname,relacl FROM pg_class WHERE relnamespace IN ('etl'::regnamespace,'crm'::regnamespace)"
             " AND relname IN ('source','visible','destination','oracle_bindings','table_config','run_log') ORDER BY oid",
@@ -246,13 +245,7 @@ class Install(unittest.TestCase):
         login.execute(_configured())
         self.assertEqual(self.snapshot(), original)
         self.assertEqual(self.protected_state(), preserved)
-        with self.assertRaisesRegex(psycopg2.Error, "Списки FDW"):
-            login.execute(_configured(read_servers="[]"))
-        self.assertEqual(self.snapshot(), original)
-        self.psql(read_servers="[]")
-        self.assertEqual(self.rows("SELECT read_servers FROM etl.oracle_policy"), [([],)])
-        login.execute(_configured(allow_policy_change="true"))
-        self.assertEqual(self.rows("SELECT read_servers FROM etl.oracle_policy"), [(["read"],)])
+        self.assertEqual(self.rows("SELECT to_regclass('etl.oracle_policy')"), [(None,)])
         self.assertEqual(self.rows("SELECT to_regrole('etl_owner'), to_regrole('etl_runner')"), [(None, None)])
 
     def test_install_with_quoted_login(self):
@@ -264,6 +257,14 @@ class Install(unittest.TestCase):
         login.execute("CREATE DOMAIN crm.text AS pg_catalog.text")
         login.execute("SET search_path = crm, pg_catalog")
         verify_owner(login, "ETL Owner")
+        self.populate(login)
+        self.assertEqual(self.rows("""
+            SELECT (registered_route->>'mapping_role')::oid = r.oid,
+                   (registered_route->>'mapping')::oid = m.umid
+            FROM etl.table_config c JOIN pg_roles r ON r.rolname = 'ETL Owner'
+            JOIN pg_user_mappings m ON m.umuser = r.oid AND m.srvname = 'write'
+            WHERE c.id = 'crm__old'
+        """), [(True, True)])
         self.assertEqual(self.rows("SELECT owner_role FROM etl.core_version"), [("ETL Owner",)])
 
     def test_psql_install_in_prepared_schema_without_create(self):
@@ -288,24 +289,17 @@ class Install(unittest.TestCase):
         with self.assertRaisesRegex(psycopg2.Error, "владельца схемы"):
             login.execute(_configured())
 
-    def test_fdw_lists_and_grants_validated(self):
+    def test_install_before_application_objects(self):
         login = self.prepare()
-        with self.assertRaisesRegex(psycopg2.Error, "Заполните"):
-            login.execute(SCRIPT)
-        for read in (None, "null", "{}", "[null]", '[""]', '["read","read"]', '["missing"]', '["other"]'):
-            with self.subTest(read=read), self.assertRaises(psycopg2.Error):
-                login.execute(_configured(read_servers=read))
-            self.assertEqual(self.rows("SELECT to_regnamespace('etl') IS NULL"), [(True,)])
-        self.cur.execute('GRANT USAGE ON FOREIGN SERVER other TO airflow_fdw')
-        with self.assertRaisesRegex(psycopg2.Error, "явный mapping"):
-            login.execute(_configured(read_servers='["other"]'))
-        with self.assertRaisesRegex(psycopg2.Error, "схему фильтров"):
-            login.execute(_configured(filter_schemas='["missing"]'))
+        self.cur.execute('DROP SERVER "read", "write", other CASCADE; DROP SCHEMA crm, filter_crm')
+        login.execute(SCRIPT)
+        self.psql()
+        self.assert_version()
         for option in ("etl_owner", "etl_runner", "single_user_mode", "allow_role_change"):
             with self.subTest(option=option), self.assertRaises(subprocess.CalledProcessError) as error:
                 self.psql(**{option: "false"})
             self.assertIn("запрещены", error.exception.stderr)
-            self.assertEqual(self.rows("SELECT to_regnamespace('etl') IS NULL"), [(True,)])
+            self.assert_version()
 
     def test_defaults_public_and_other_role_privileges(self):
         login = self.prepare()
@@ -403,7 +397,7 @@ class Install(unittest.TestCase):
                     self.cur.execute(statement)
                     # DDL блокирует чтение объекта из другого сеанса.
                     self.cur.execute("SET LOCAL ROLE airflow_fdw")
-                    with self.assertRaises(PolicyError):
+                    with self.assertRaises(RouteError):
                         verify_owner(self.cur, "airflow_fdw")
                 finally:
                     self.cur.execute("ROLLBACK")

@@ -1,6 +1,6 @@
 """Сверка batches/range на выделенном стенде с Oracle и PostgreSQL.
 
-Запускать из docker после установки ревизии 009. Требуется проверенный
+Запускать из docker после установки ревизии 010. Требуется проверенный
 контур lab.py. Фикстуры period04 живут только в рамках этой программы.
 """
 
@@ -30,6 +30,7 @@ def fixture():
             visible NUMBER(1), gap VARCHAR2(10) INVISIBLE,
             k_stamp DATE NOT NULL, oracle_id NUMBER(9) NOT NULL,
             changed_at TIMESTAMP(6), label VARCHAR2(100), divisor NUMBER(2), national_key NVARCHAR2(20),
+            filter_stamp TIMESTAMP WITH LOCAL TIME ZONE DEFAULT CURRENT_TIMESTAMP,
             CONSTRAINT period04_pk PRIMARY KEY (oracle_id, k_stamp)
         );
         CREATE VIEW period04_read_error AS
@@ -50,12 +51,13 @@ def fixture():
             BEGIN;
             SET LOCAL ROLE :"owner";
             CREATE FOREIGN TABLE :"src".period04 (
-                visible int, unused_column text, event_at timestamp, id int,
-                changed_at timestamp, label text, divisor int, national_key text
+                visible int, unused_column text, fdw_stamp timestamp, fdw_id int,
+                changed_at timestamp, label text, divisor int, national_key text, filter_stamp timestamptz
             ) SERVER :"rs" OPTIONS (schema :'ora', table 'PERIOD04');
             ALTER FOREIGN TABLE :"src".period04 DROP COLUMN unused_column;
             CREATE VIEW :"filt".period04 AS
-                SELECT id, event_at, changed_at, label FROM :"src".period04 WHERE visible=1;
+                SELECT fdw_id AS id, fdw_stamp AS event_at, changed_at, label FROM :"src".period04
+                WHERE visible=1 AND filter_stamp IS NOT NULL;
             RESET ROLE;
             CREATE TABLE :"app".period04 (
                 id int NOT NULL, event_at timestamp NOT NULL, changed_at timestamp, label text,
@@ -66,7 +68,7 @@ def fixture():
                 id, profile, source, target, key_cols, load_mode, write_mode,
                 watermark_col, delete_check_mode, delete_check_col, delete_check_interval
             ) VALUES ('period04', 'State-incremental', format('%I.period04', :'filt')::regclass,
-                      format('%I.period04', :'app')::regclass, '{id,event_at}', 'incremental', 'upsert',
+                      format('%I.period04', :'app')::regclass, '[0:1]={id,event_at}', 'incremental', 'upsert',
                       'changed_at', 'by_key_period', 'event_at', '100 years');
             COMMIT;
         """)
@@ -149,7 +151,7 @@ def attempt(strategy, *, rollback=False):
 
 
 def registration():
-    # Диагностика проекта использует READ ONLY. Словарь уже создан установщиком.
+    # Диагностика проекта проверяет планы в транзакции READ ONLY.
     pg("""
         BEGIN READ ONLY;
         SET LOCAL ROLE :"owner";
@@ -161,6 +163,27 @@ def registration():
     print("registration plans for both strategies in READ ONLY", flush=True)
 
 
+def direct_source():
+    """Обе стратегии сверяют составной ключ непосредственно через foreign table."""
+    remote_rows([])
+    seed_target(1)
+    for strategy in ("batches", "range"):
+        result = pg(f"""
+            BEGIN;
+            SET LOCAL ROLE :"owner";
+            ALTER FOREIGN TABLE :"src".period04 RENAME fdw_id TO id;
+            ALTER FOREIGN TABLE :"src".period04 RENAME fdw_stamp TO event_at;
+            UPDATE etl.table_config SET source=format('%I.period04', :'src')::regclass,
+                   delete_check_strategy='{strategy}' WHERE id='period04';
+            CALL etl.load('period04');
+            SELECT deleted FROM etl.run_log r JOIN etl.table_state s
+                ON (s.id,s.last_run_id)=(r.id,r.run_id) WHERE s.id='period04';
+            ROLLBACK;
+        """)
+        assert result == "1", result
+    print("direct foreign table: both strategies deleted the missing key", flush=True)
+
+
 def inline_source_rejected():
     # Сохраняем те же данные и позиции. Меняется только вид удалённого источника.
     error = pg("""
@@ -168,7 +191,7 @@ def inline_source_rejected():
         BEGIN;
         SET LOCAL ROLE :"owner";
         SELECT format('ALTER FOREIGN TABLE %I.period04 OPTIONS (SET table %L)', :'src',
-            format('(SELECT visible, k_stamp, oracle_id, changed_at, label, divisor, national_key FROM "%s"."PERIOD04")',
+            format('(SELECT visible, k_stamp, oracle_id, changed_at, label, divisor, national_key, filter_stamp FROM "%s"."PERIOD04")',
                    upper(:'ora'))) \\gexec
         UPDATE etl.table_config SET registered_route=etl.flow_route(source,target,direction)
         WHERE id='period04';
@@ -208,12 +231,11 @@ def equivalence():
     assert len(scans) == 1, scans
     sql = scans[0]["Oracle query"]
     assert re.search(r'"K_STAMP" >=', sql) and re.search(r'"K_STAMP" <=', sql), sql
-    assert '"VISIBLE" = 1' in sql, sql
+    assert '"VISIBLE" = 1' in sql and '"FILTER_STAMP" IS NOT NULL' in sql, sql
     # oracle_fdw 2.7.0 может добавить в физическую проекцию колонку условия VIEW.
     projection = sql.split(" FROM ", 1)[0]
-    assert set(re.findall(r'r[0-9]+\."([^"]+)"', projection)) in (
-        {"K_STAMP", "ORACLE_ID"}, {"K_STAMP", "ORACLE_ID", "VISIBLE"}
-    ), sql
+    fields = set(re.findall(r'r[0-9]+\."([^"]+)"', projection))
+    assert {"K_STAMP", "ORACLE_ID"} <= fields <= {"K_STAMP", "ORACLE_ID", "VISIBLE", "FILTER_STAMP"}, sql
     print("Oracle range projection", projection, flush=True)
     assert ranged == batches and ranged["removed"] == expected, (ranged, batches, expected)
     assert ranged["counts"] == [1, 0, 501] and ranged["watermark"] == NEW.replace(" ", "T"), ranged
@@ -353,14 +375,11 @@ def rejects():
             """, "etl_delete_precision"),
             ('ALTER TABLE :"app".period04 ALTER COLUMN id TYPE real;', "etl_delete_precision"),
             ("""
-                ALTER TABLE :"app".period04 ADD COLUMN national_key text;
-                ALTER TABLE :"app".period04 ADD UNIQUE (id,event_at,national_key);
-                CREATE OR REPLACE VIEW :"filt".period04 AS
-                    SELECT id,event_at,changed_at,label,national_key FROM :"src".period04 WHERE visible=1;
-                UPDATE etl.table_config SET key_cols=ARRAY['id','event_at','national_key'] WHERE id='period04';
+                ALTER TABLE :"app".period04 ALTER COLUMN event_at TYPE timestamp(0);
             """, "etl_delete_precision"),
+            ('ALTER TABLE :"app".period04 ALTER COLUMN id TYPE smallint;', "etl_delete_precision"),
             ('CREATE OR REPLACE VIEW :"filt".period04 AS '
-             'SELECT id,event_at,changed_at,label FROM :"src".period04 WHERE hashtext(label) <> 0;',
+             'SELECT fdw_id AS id,fdw_stamp AS event_at,changed_at,label FROM :"src".period04 WHERE hashtext(label) <> 0;',
              "etl_delete_plan"),
             ("", "period04_label_check"),
         ):
@@ -397,6 +416,24 @@ def runtime_failures():
     rows = 'SELECT jsonb_agg(to_jsonb(t)) FROM :"app".period04 t;'
     previous = pg(rows)
     cases = (
+        ("""
+            ALTER FUNCTION etl.oracle_key_scan(text, boolean) RENAME TO period04_scan;
+            CREATE FUNCTION etl.oracle_key_scan(p_query text, p_generic boolean) RETURNS text
+            LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+            DECLARE
+                v_query text := etl.period04_scan(p_query, p_generic);
+            BEGIN
+                -- Обе проекции одинаково неполны. Сравнения только с базовым
+                -- SELECT недостаточно для проверки всего составного ключа.
+                IF NOT p_generic AND EXISTS (
+                    SELECT FROM pg_class WHERE relnamespace=pg_my_temp_schema() AND relname LIKE 'etl_snapshot_%'
+                ) THEN
+                    RETURN regexp_replace(v_query, ', r[0-9]+[.]"ORACLE_ID"', '');
+                END IF;
+                RETURN v_query;
+            END
+            $$;
+        """, "etl_delete_range_plan"),
         ("""
             ALTER FUNCTION etl.oracle_key_scan(text, boolean) RENAME TO period04_scan;
             CREATE FUNCTION etl.oracle_key_scan(p_query text, p_generic boolean) RETURNS text
@@ -459,6 +496,7 @@ if __name__ == "__main__":
     prepare(parser.parse_args().xe, airflow=False)
     with fixture():
         registration()
+        direct_source()
         inline_source_rejected()
         equivalence()
         actual_reads()

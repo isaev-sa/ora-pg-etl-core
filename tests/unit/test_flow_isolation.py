@@ -22,7 +22,7 @@ class Isolation(unittest.TestCase):
         self.enterContext(patch.object(runtime, "__file__", str(self.root / "ora_pg_etl/core/runtime.py")))
         self.enterContext(patch.object(runtime, "_environment", return_value="DEV"))
         self.snapshot = runtime.parse_projects(self.root)
-        self.known = {f.table.id: replace(runtime.candidate(f, self.snapshot.policy, demo_route(f)), phase="ready")
+        self.known = {f.table.id: replace(runtime.candidate(f, demo_route(f)), phase="ready")
                       for f in self.snapshot.flows}
         self.records = self.enterContext(patch.object(runtime, "records", return_value=self.known))
 
@@ -113,6 +113,6 @@ class Isolation(unittest.TestCase):
         (other / "flows/crm_load_west__products.yaml").write_text("[bad")
         self.path.with_name("crm__west_load_products.yaml").write_text(
             self.path.with_name("crm__products.yaml").read_text())
-        rows = project_config.projects(self.root, "DEV", self.snapshot.policy, only="crm")
+        rows = project_config.projects(self.root, "DEV", only="crm")
         self.assertEqual(rows[0].flows, self.snapshot.projects[1].flows)
         self.assertIn("dag_id", str(rows[0].errors))

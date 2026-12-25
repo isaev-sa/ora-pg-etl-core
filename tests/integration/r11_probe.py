@@ -57,7 +57,7 @@ def unknown(flow_id="crm__products"):
     """Теряет ответ после реального COMMIT и проверяет устойчивость признака."""
     snapshot = runtime.parse_projects(ROOT)
     flow = next(f for f in snapshot.flows if f.table.id == flow_id)
-    grant = runtime.config.grant_for(snapshot.policy, flow)
+    grant = runtime.config.grant_for(flow)
     guard = Guard(snapshot.env, flow.table.id, "manual__r11_probe", 1)
 
     attempts = []
@@ -70,7 +70,7 @@ def unknown(flow_id="crm__products"):
     try:
         run_load(connect, guard=guard, flow_id=flow.table.id, profile=flow.table.profile,
                  base_direction=flow.table.direction,
-                 verify_session=lambda cursor: runtime.verify_runner(cursor, grant),
+                 verify_session=runtime.verify_runner,
                  before_call=lambda cursor: runtime.lock_runner(cursor, flow.table.id))
     except UncertainLoad:
         assert guard.pending() and len(attempts) == 2
@@ -119,9 +119,9 @@ def busy():
     database = admin._database("check")
     snapshot = runtime.parse_projects(ROOT)
     flow = next(f for f in snapshot.flows if f.table.id == "crm__clients")
-    grant = runtime.config.grant_for(snapshot.policy, flow)
+    grant = runtime.config.grant_for(flow)
     with closing(admin._connect(grant.rule.conn_id)) as connection, connection.cursor() as cursor:
-        runtime.verify_runner(cursor, grant)
+        runtime.verify_runner(cursor)
         runtime.lock_runner(cursor, flow.table.id)
         result, = sync.manage(snapshot, database, admin._connect, flow_id=flow.table.id)
         assert result.status == "busy", result

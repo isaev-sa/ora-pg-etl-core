@@ -197,7 +197,7 @@ BEGIN
     IF v_name IS NULL OR to_regclass(v_name) IS DISTINCT FROM v_target THEN
         RAISE EXCEPTION 'приёмник изменился при блокировке';
     END IF;
-    IF v_config.registered_route->>'mode' = 'current_fdw' AND v_target IS DISTINCT FROM
+    IF v_config.registered_route IS NOT NULL AND v_target IS DISTINCT FROM
         to_regclass(format('%I.%I', v_config.registered_route#>>'{target,0}', v_config.registered_route#>>'{target,1}')) THEN
         RAISE EXCEPTION 'Изменилось локальное имя приёмника' USING CONSTRAINT = 'etl_object_changed';
     END IF;
@@ -337,6 +337,7 @@ BEGIN
 END;
 $privileges$;
 
+DROP TABLE IF EXISTS etl.oracle_policy;
 CALL pg_temp.etl_apply_privileges();
 DROP PROCEDURE pg_temp.etl_apply_privileges();
 DROP FUNCTION pg_temp.etl_step_procedures();

@@ -287,13 +287,6 @@ def views():
         GRANT SELECT ON reporting.devices TO :"owner";
         COMMIT;
     """)
-    path = DAGS / "ora_pg_etl/policy.json"
-    policy = json.loads(path.read_text(encoding="utf-8"))
-    for rule in policy:
-        if rule["project"] == "crm" and rule["postgres"] == "dwh":
-            rule["sources"].append("reporting")
-    write(path, json.dumps(policy, indent=2))
-    execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
     # Расширение прав без изменения используемой привязки сохраняет поколение.
     assert version(flow) == previous
     original = read_flows(CRM)
@@ -449,8 +442,6 @@ def shared_server():
     pg("""
         BEGIN;
         SET LOCAL ROLE :"owner";
-        UPDATE etl.oracle_policy SET read_servers = array_append(read_servers, 'crm_write')
-            WHERE NOT ('crm_write' = ANY(read_servers));
         SET LOCAL ROLE app_owner;
         CREATE TABLE crm.results_copy (LIKE crm.results INCLUDING ALL);
         GRANT SELECT, INSERT, UPDATE ON crm.results_copy TO :"owner";
@@ -458,15 +449,6 @@ def shared_server():
         COMMIT;
     """)
     # USER MAPPING crm_write уже даёт SELECT на RESULTS для проверки upsert.
-    # Допуск к импорту должен поступить из отдельной записи политики.
-    path = DAGS / "ora_pg_etl/policy.json"
-    policy = json.loads(path.read_text(encoding="utf-8"))
-    for rule in policy:
-        if rule["project"] == "crm" and rule["postgres"] == "dwh":
-            result, = (b for b in rule["writes"] if b["relation"] == "oracle_crm.results")
-            rule["reads"].append(result)
-    write(path, json.dumps(policy, indent=2))
-    execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
     rows = read_flows(CRM)
     rows.append(dict(id=inbound, postgres="dwh", direction="oracle2pg",
                      source="oracle_crm.results", target="crm.results_copy", profile="State-full",
@@ -573,21 +555,18 @@ def reconcile_scope():
                f"AND val::json->>'attempt_id'='{attempt}'")
     assert meta(pending) == "1"
     try:
-        before = meta("SELECT clock_timestamp()")
         write(payments, config)
-        version(key, "blocked")
-        parsed(ADMIN, after=before)
-        for request in (status, release):
-            number = trigger(ADMIN, request, queued=True)
-            finished(ADMIN, number, "failed")
-            assert "Для сверки восстановите исходную БД потока" in execute("airflow", "bash", "-ec",
-                'cat /opt/airflow/logs/dag_id=ora_pg_etl_admin/run_id="$1"/task_id=admin/*.log', "--", number)
-            assert meta(pending) == "1"
-            log("wrong database rejected", operation=request["operation"])
+        version(key, "pending")
+        parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
+        number = trigger(ADMIN, status)
+        assert meta(pending) == "1"
+        from r11_faults import _task_log
+        assert '"unknown_recorded": false' in _task_log(ADMIN, number, "admin")
+        assert meta("SELECT is_paused FROM dag WHERE dag_id='billing_load_payments'") == "t"
+        log("pending preserved after connection change")
     finally:
-        before = meta("SELECT clock_timestamp()")
         write(payments, original)
-    parsed(ADMIN, after=before)
+    parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
     trigger(ADMIN, status)
     # Сверка исходного приёмника и журнала до снятия тестового признака.
     assert pg("""SET ROLE :"owner";

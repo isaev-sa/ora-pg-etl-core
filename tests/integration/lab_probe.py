@@ -14,26 +14,18 @@ from sqlalchemy import text
 
 from lab_secrets import LabBackend
 
-from ora_pg_etl.core.scripts import access_policy
+from ora_pg_etl.core.scripts import routes
 
 
-def _check_session(rule):
+def _check_session(conn_id):
     # Адрес, реквизиты и исходные ошибки подключения не попадают в отчёт.
-    hook = PostgresHook(postgres_conn_id=rule.conn_id)
+    hook = PostgresHook(postgres_conn_id=conn_id)
     with closing(hook.get_conn()) as connection, connection.cursor() as cursor:
         connection.set_session(readonly=True)
-        cursor.execute(access_policy.SESSION_SQL)
+        cursor.execute(routes.SESSION_SQL)
         facts = cursor.fetchone()
-        access_policy.verify_session(rule, facts)
-        access_policy.verify_owner(cursor, facts[2])
-        for other in (replace(rule, installation=str(int(rule.installation) + 1)),
-                      replace(rule, database="wrong_database"), replace(rule, login_sha256="0" * 64)):
-            try:
-                access_policy.verify_session(other, facts)
-            except access_policy.PolicyError:
-                pass
-            else:
-                raise AssertionError("Подмена сеанса не обнаружена")
+        routes.verify_session(facts)
+        routes.verify_owner(cursor, facts[0])
         cursor.execute("""
             SELECT has_database_privilege('airflow', 'CONNECT'),
                    has_database_privilege(current_database(), 'TEMPORARY'),
@@ -67,11 +59,10 @@ def main():
     assert callable(_database("check").run_groups)
     env = Variable.get("environment")
     assert env == "DEV"
-    rules = access_policy.load_policy(Path("/opt/airflow/dags/ora_pg_etl/policy.json"))
-    active = [rule for rule in rules if rule.env == env]
-    assert {(r.project, r.database) for r in active} == {
-        ("crm", "dwh"), ("billing", "dwh"), ("billing", "analytics")
-    }
+    active = {(flow.project, flow.postgres, flow.planning.postgres_conn_id)
+              for flow in runtime.parse_projects(Path("/opt/airflow/dags")).flows}
+    assert active == {("crm", "dwh", "pg_dwh_dev"), ("billing", "dwh", "pg_dwh_dev"),
+                      ("billing", "analytics", "pg_analytics_dev")}
     try:
         with settings.engine.connect() as metadata:
             row = metadata.execute(text("""
@@ -80,12 +71,10 @@ def main():
             """)).one()
             assert tuple(row) == ("airflow", "airflow", False, False)
         backend = LabBackend()
-        assert {r.conn_id for r in active if r.database == "dwh"} == {"pg_dwh_dev"}
-        assert {r.conn_id for r in active if r.database == "analytics"} == {"pg_analytics_dev"}
         assert not any(backend.get_conn_value(name) for name in
                        ("pg_crm_dev", "pg_billing_dev", "pg_analytics_dev_admin"))
-        for rule in active:
-            _check_session(rule)
+        for _, _, conn_id in active:
+            _check_session(conn_id)
     except Exception:
         raise RuntimeError("Проверьте установку PostgreSQL и права подключений стенда") from None
     print(sys.executable, sys.version.split()[0], packages, env, "сеансов", len(active))

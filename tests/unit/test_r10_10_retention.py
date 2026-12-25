@@ -38,7 +38,6 @@ class RetentionTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         base = Path(tmp.name)
         self.root = shutil.copytree(DAGS, base / "dags")
-        self.policy = self.root / "ora_pg_etl/policy.json"
         self.variable = Mock(return_value="DEV")
         self.hook = Mock()
         self.conn = self.hook.return_value.get_conn.return_value
@@ -78,12 +77,6 @@ class RetentionTest(unittest.TestCase):
             (folder / f"{key}.yaml").write_text(yaml.safe_dump(row))
 
     def shared(self, **options):
-        # Разные логины CRM и Billing в одной БД. Имя общей цели с кавычками.
-        rules = json.loads(self.policy.read_bytes())
-        for rule in rules:
-            if rule["project"] == "billing" and rule["postgres"] == "dwh":
-                rule["targets"].append("crm")
-        self.policy.write_text(json.dumps(rules))
         self.rows("billing", lambda rows: rows.append(dict(
             rows[0], id="billing__peer", target='CRM."clients"', **options)))
 
@@ -94,7 +87,7 @@ class RetentionTest(unittest.TestCase):
         self.variable.return_value = env
         snapshot = self.runtime.parse_projects(self.root)
         self.records.return_value = {
-            f.table.id: replace(self.runtime.candidate(f, snapshot.policy, demo_route(f)), phase="ready")
+            f.table.id: replace(self.runtime.candidate(f, demo_route(f)), phase="ready")
             for f in snapshot.flows
         }
         self.variable.reset_mock()
@@ -114,7 +107,7 @@ class RetentionTest(unittest.TestCase):
 
     def runner(self, env="DEV", db="dwh", route="crm", locked=True):
         login = "airflow_fdw"
-        facts = (CLUSTERS[env], db, login, login)
+        facts = (login, login)
         self.cursor.fetchone.side_effect = [facts, (True, None), (locked,)]
         self.cursor.fetchall.return_value = [(login, True)]
 
@@ -136,14 +129,14 @@ class RetentionTest(unittest.TestCase):
             ):
                 self.hook.reset_mock()
                 if (env, route) == ("STAGE", "analytics"):
-                    self.cursor.fetchone.side_effect = [(CLUSTERS[env], db, "r10_analytics", "r10_analytics")]
-                    with self.assertRaises(self.factory.PolicyError):
+                    self.cursor.fetchone.side_effect = [("r10_analytics", "other")]
+                    with self.assertRaises(self.factory.RouteError):
                         action(run_id="run")
                     self.cursor.execute.assert_called_once_with(self.runtime.access.SESSION_SQL)
                     self.hook.reset_mock()
                     self.runner(env, db, route)
                     self.cursor.fetchall.return_value = [("split", "airflow_fdw", "runner", True)]
-                    with self.assertRaises(self.factory.PolicyError):
+                    with self.assertRaises(self.factory.RouteError):
                         action(run_id="run")
                     self.cursor.execute.assert_called_with(self.runtime.access.VERSION_SQL)
                     self.hook.reset_mock()
@@ -303,7 +296,7 @@ class RetentionTest(unittest.TestCase):
                       (CLUSTERS["DEV"], "dwh", "airflow_fdw", "other")):
             self.hook.reset_mock()
             self.cursor.fetchone.return_value = facts
-            with self.assertRaises(self.factory.PolicyError):
+            with self.assertRaises(self.factory.RouteError):
                 clean(run_id="run")
             self.cursor.execute.assert_called_once_with(self.runtime.access.SESSION_SQL)
             self.cursor.close.assert_called_once_with()

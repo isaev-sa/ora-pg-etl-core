@@ -3,13 +3,13 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .access_policy import PolicyError, connection_rule
+from .routes import RouteError
 from .apply_config import apply
 from .config_db import Busy, DatabaseError, RolledBack, Unknown, transaction
 from .diagnostics import Issue, message
 from .generate_ddl import generate_ddl
 from .project_config import (
-    ProjectIntegration, confirmed_database, conflicting_names, diagnostic_id, grant_for, target_conflicts,
+    ProjectIntegration, conflicting_names, diagnostic_id, grant_for, target_conflicts,
 )
 
 
@@ -29,13 +29,13 @@ class GroupResult:
         return self.status in {"ok", "committed"}
 
 
-def read_session(flow: ProjectIntegration, policy, connect):
+def read_session(flow: ProjectIntegration, connect):
     """Возвращает фабрику контекста READ ONLY для диагностики конкретного потока.
 
-    Без разрешения возбуждает PolicyError. Каждый вход заново сверяет БД
-    и владельца, выдаёт курсор владельца либо возбуждает DatabaseError.
+    Без разрешения возбуждает RouteError. Каждый вход заново сверяет версию ядра
+    и прямой вход владельца, выдаёт курсор владельца либо возбуждает DatabaseError.
     """
-    grant = grant_for(policy, flow)
+    grant = grant_for(flow)
 
     def session():
         return transaction(readonly=True, connect=connect, rule=grant.rule)
@@ -43,34 +43,23 @@ def read_session(flow: ProjectIntegration, policy, connect):
     return session
 
 
-def _policy_issue(policy, flow):
-    # При прямом вызове подключение могло не пройти проверку в парсере.
-    # Уточняем отказ по тому же снимку политики без разбора текста исключения.
-    try:
-        connection_rule(policy, project=flow.project, env=flow.env, postgres=flow.postgres,
-                        conn_id=flow.planning.postgres_conn_id)
-    except PolicyError:
-        return Issue("policy", "policy_connection")
-    return Issue("policy", "policy_flow")
-
-
-def _authorize_all(flows, policy, selected):
-    if not policy or len({flow.env for flow in flows}) != 1:
+def _authorize_all(flows, selected):
+    if len({flow.env for flow in flows}) != 1:
         return None, []
-    denied = [(flow, Issue("policy", "policy_names")) for flow, _ in conflicting_names(flows)]
+    denied = [(flow, Issue("config", "names")) for flow, _ in conflicting_names(flows)]
     grants, neighbors = {}, defaultdict(list)
     for flow in flows:
         try:
-            grant = grant_for(policy, flow)
-        except PolicyError:
-            denied.append((flow, _policy_issue(policy, flow)))
+            grant = grant_for(flow)
+        except RouteError:
+            denied.append((flow, Issue("config", "route")))
             continue
         grants[flow.table.id] = grant
-        neighbors[grant.rule.identity, grant.target].append(flow)
+        neighbors[grant.rule.conn_id, grant.target].append(flow)
     for group in neighbors.values():
         # Проверяем только выбранные цели, но с соседями из всех проектов.
         if any(flow.table.id in selected for flow in group):
-            denied.extend((flow, issue) for flow, issue, _ in target_conflicts(group, grants=grants))
+            denied.extend((flow, issue) for flow, issue, _ in target_conflicts(group))
     return grants, denied
 
 
@@ -123,17 +112,17 @@ def _execute(operation, postgres, tables, grants, connect):
         return GroupResult(postgres, status, messages, failed)
 
 
-def run_groups(operation, flows, policy, connect, *, project, flow_id=None, postgres=None, ids=None):
+def run_groups(operation, flows, connect, *, project, flow_id=None, postgres=None, ids=None):
     """Выполняет запрос к одной среде и возвращает кортеж GroupResult в порядке YAML.
 
     Передайте записи исправных проектов текущей среды, включая отключённые,
-    целую политику load_policy и фабрику connect(conn_id). Сначала проверяются
-    права и общие цели. Недопустимый выбор даёт PolicyError. Отказы отдельных
+    и фабрику connect(conn_id). Сначала проверяются
+    права и общие цели. Недопустимый выбор даёт RouteError. Отказы отдельных
     ID не отменяют уже подтверждённые регистрации. После сверки можно ограничить
     повтор логическим именем postgres либо полным flow_id.
     """
     if operation not in ("preview", "apply", "check", "generate_ddl"):
-        raise PolicyError("Неизвестная операция с БД")
+        raise RouteError("Неизвестная операция с БД")
     flows = tuple(flows)
     groups = defaultdict(list)
     for flow in flows:
@@ -142,11 +131,11 @@ def run_groups(operation, flows, policy, connect, *, project, flow_id=None, post
                 and (postgres is None or postgres == flow.postgres)):
             groups[flow.postgres].append(flow.table)
     if not groups:
-        raise PolicyError("Не найден запрошенный проект, поток или группа")
+        raise RouteError("Не найден запрошенный проект, поток или группа")
     if operation == "generate_ddl" and (flow_id is None or any(
             t.direction != "oracle2pg" for tables in groups.values() for t in tables)):
-        raise PolicyError("DDL требует полный ID одного потока oracle2pg")
-    grants, denied = _authorize_all(flows, policy, {t.id for tables in groups.values() for t in tables})
+        raise RouteError("DDL требует полный ID одного потока oracle2pg")
+    grants, denied = _authorize_all(flows, {t.id for tables in groups.values() for t in tables})
     results = []
     for flow in flows:
         table = flow.table
@@ -154,12 +143,12 @@ def run_groups(operation, flows, policy, connect, *, project, flow_id=None, post
             continue
         issues = [issue for denied_flow, issue in denied if denied_flow == flow]
         if grants is None or issues:
-            name = confirmed_database(policy, project, flow.env, flow.postgres)
+            name = flow.postgres if diagnostic_id(project, table.id) else "metadata"
             if len({f.env for f in flows if f.project == project and f.postgres == flow.postgres
                     and f.table in groups[flow.postgres]}) > 1:
                 name = "metadata"
             key = diagnostic_id(project, table.id) if issues else None
-            messages = tuple(message(operation, issue, key) for issue in issues or [Issue("policy", "policy")])
+            messages = tuple(message(operation, issue, key) for issue in issues or [Issue("config", "scope")])
             results.append(GroupResult(name, "rejected", messages))
         else:
             results.append(_execute(operation, flow.postgres, [table], grants, connect))

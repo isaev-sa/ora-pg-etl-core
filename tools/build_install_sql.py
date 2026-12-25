@@ -17,41 +17,16 @@ APPLY_PRIVILEGES = "CALL pg_temp.etl_apply_privileges();"
 
 HEADER = """\
 -- Установка и обновление ядра ETL в одной БД PostgreSQL 17.5.
--- В локальной копии заполните параметры ниже и выполните весь файл одним запросом.
+-- Выполните весь файл одним запросом.
 -- Исходники для разработки — 01…04 и migrations/. Пересборка — python tools/build_install_sql.py
 DO $etl_install$
 DECLARE
-    -- Замените все три NULL на JSON-массивы. Пустой массив '[]' отключает категорию.
-    v_read_servers pg_catalog.jsonb := NULL;    -- например '["crm_read","billing_read"]'
-    v_write_servers pg_catalog.jsonb := NULL;   -- например '["crm_write"]'
-    v_filter_schemas pg_catalog.jsonb := NULL;  -- например '["filter_crm"]'
-    -- Разрешайте замену действующих списков только после сверки с политикой Airflow.
-    v_allow_policy_change boolean := false;
-
-    -- Конец параметров. Восстанавливаем настройки клиента после установки.
     v_original_path pg_catalog.text := pg_catalog.current_setting('search_path');
     v_original_quote pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
 BEGIN
     SET LOCAL quote_all_identifiers = off;
     SET LOCAL search_path = pg_catalog, pg_temp;
-    IF v_read_servers IS NULL OR v_write_servers IS NULL OR v_filter_schemas IS NULL THEN
-        RAISE EXCEPTION 'Заполните v_read_servers, v_write_servers и v_filter_schemas в начале файла';
-    END IF;
     RAISE NOTICE 'Установка ETL в БД %, владелец %', current_database(), current_user;
-"""
-
-POLICY_GUARD = """\
--- Проверка и замена списков выполняются под одной блокировкой.
-LOCK TABLE etl.oracle_policy IN SHARE ROW EXCLUSIVE MODE;
-IF v_allow_policy_change IS NOT TRUE AND EXISTS (
-    SELECT FROM etl.oracle_policy
-    WHERE (read_servers, write_servers, filter_schemas) IS DISTINCT FROM
-          (etl.fdw_names(v_read_servers), etl.fdw_names(v_write_servers),
-           etl.fdw_names(v_filter_schemas))
-) THEN
-    RAISE EXCEPTION 'Списки FDW отличаются от действующих'
-        USING HINT = 'Сверьте все три списка. Для намеренной замены задайте v_allow_policy_change = true.';
-END IF;
 """
 
 FOOTER = """\
@@ -79,18 +54,6 @@ PSQL_OLD_ROLES = r"""SELECT :{?etl_owner} OR :{?etl_runner} OR :{?single_user_mo
     END $$;
 \endif
 """
-PSQL_LISTS = r"""SELECT :{?rs} OR :{?ws} OR :{?filt} AS obsolete_parameters,
-       :{?read_servers} AND :{?write_servers} AND :{?filter_schemas} AS complete_lists \gset
-\if :obsolete_parameters
-    DO $$ BEGIN RAISE EXCEPTION 'Параметры rs, ws и filt запрещены. Задайте read_servers, write_servers и filter_schemas'; END $$;
-\elif :complete_lists
-"""
-
-PSQL_MISSING_LISTS = r"""\else
-    DO $$ BEGIN RAISE EXCEPTION 'Задайте read_servers, write_servers и filter_schemas вместе'; END $$;
-\endif
-"""
-
 PSQL_RESTORE = r"""SELECT pg_catalog.set_config('quote_all_identifiers', :'etl_original_quote', true) AS etl_original_quote,
        pg_catalog.set_config('search_path', :'etl_original_path', true) AS etl_original_path \gset
 """
@@ -113,8 +76,6 @@ def _statement(query: str) -> str:
     if sql.startswith("CREATE PROCEDURE pg_temp."):
         # Проверка внешнего DO не разбирает тело вложенной процедуры.
         parse_plpgsql(sql)
-    if sql.startswith("INSERT INTO etl.oracle_policy "):
-        return comments + POLICY_GUARD + sql + ";"
     return query + ";"
 
 
@@ -165,13 +126,6 @@ def _section(name: str, source: str) -> list[str]:
         before_roles, rest = _split_psql(rest, PSQL_OLD_ROLES)
         rest = before_roles + rest
         return _statements(prefix + rest)
-    if name == "02_load_oracle2pg.sql":
-        # Сохраняем сам INSERT и проверку etl.fdw_names из ветки с тремя списками.
-        prefix, complete = _split_psql(source, PSQL_LISTS)
-        insert, suffix = _split_psql(complete, PSQL_MISSING_LISTS)
-        for key in ("read_servers", "write_servers", "filter_schemas"):
-            insert = insert.replace(f":'{key}'::jsonb", f"v_{key}")
-        return _statements(prefix + insert.strip() + "\n" + suffix)
     if name == "04_retention.sql":
         before, after = _split_psql(source, PSQL_RESTORE)
         if after.strip():
@@ -197,8 +151,8 @@ def build(directory: Path = SQL) -> str:
             or not result.index(MIGRATE) < result.index(APPLY_PRIVILEGES)):
         raise ValueError("Проверьте миграции и применение прав в 01_schema.sql и 04_retention.sql")
     statement, = parse_sql(result)
-    if not isinstance(statement.stmt, ast.DoStmt) or result.count(POLICY_GUARD) != 1:
-        raise ValueError("Ожидался один блок установки с проверкой политики FDW")
+    if not isinstance(statement.stmt, ast.DoStmt):
+        raise ValueError("Ожидался один блок установки")
     parse_plpgsql(result)
     return result
 

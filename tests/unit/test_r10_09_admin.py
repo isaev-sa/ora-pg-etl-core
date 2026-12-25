@@ -36,7 +36,7 @@ class TestAdmin(unittest.TestCase):
         snapshot = runtime.parse_projects(self.root)
         payments = next(f for f in snapshot.flows if f.table.id == _STATUS["flow_id"])
         # При неизвестном исходе сверка нужна и после отзыва допуска.
-        record = replace(runtime.candidate(payments, snapshot.policy, demo_route(payments)), phase="blocked")
+        record = replace(runtime.candidate(payments, demo_route(payments)), phase="blocked")
         self.records = self.enterContext(patch.object(runtime, "records", return_value={record.flow_id: record}))
         self.names = {}
         self.bind()
@@ -168,8 +168,6 @@ class TestAdmin(unittest.TestCase):
             dev = self.root / "billing/etl/config/flows/billing__payments.yaml"
             dev.write_text(dev.read_text().replace("0 * ", "0 11 "), encoding="utf-8")
             self.reject(_RELEASE)
-            (self.root / "ora_pg_etl/policy.json").write_text("private", encoding="utf-8")
-            self.reject(_RELEASE)
             release.assert_not_called()
 
     def test_all_flows_selected_scope_partial_commit(self):
@@ -196,24 +194,10 @@ class TestAdmin(unittest.TestCase):
             self.invoke(dict(project="crm", operation="generate_ddl", flow_id="crm__products"))
             snap = runtime.parse_projects(self.root)
             db.run_groups.assert_called_once_with(
-                "generate_ddl", snap.flows, snap.policy, self.connect,
+                "generate_ddl", snap.flows, self.connect,
                 project="crm", flow_id="crm__products", postgres=None)
             self.invoke(_STATUS)
             status.assert_called_once_with("DEV", "billing__payments", read_session=db.read_session.return_value)
-
-    def test_reconcile_requires_original_database(self):
-        path = self.root / "billing/etl/config/flows/billing__payments.yaml"
-        path.write_text(path.read_text().replace("postgres: analytics", "postgres: dwh"), encoding="utf-8")
-        self.bind()
-        snapshot = runtime.parse_projects(self.root)
-        flow = next(f for f in snapshot.flows if f.table.id == _STATUS["flow_id"])
-        self.assertEqual(runtime.config.grant_for(snapshot.policy, flow).rule.database, "dwh")
-        with patch.object(admin, "_database") as db, patch.object(reconcile, "reconcile_release") as release:
-            for request in (_STATUS, _RELEASE):
-                with self.subTest(operation=request["operation"]):
-                    self.reject(request)
-            db.assert_not_called()
-            release.assert_not_called()
 
     def test_reconcile_requires_known_registration(self):
         self.records.return_value = {}

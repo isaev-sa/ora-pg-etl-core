@@ -60,7 +60,6 @@ services:
         condition: service_healthy
     ports: ["127.0.0.1:${PG_PORT:-5432}:5432"]
     volumes:
-      - lab-identity:/var/lib/postgresql
       - pg-data:/var/lib/postgresql/data
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
       - ../etl/sql:/etl:ro
@@ -68,14 +67,13 @@ services:
       test:
         - CMD-SHELL
         - |
-          cluster=$$(cat /var/lib/postgresql/etl-cluster-id) || exit 1
           for db in dwh analytics; do
             PGPASSWORD="$$POSTGRES_PASSWORD" psql -XqAt -h localhost -U postgres -d "$$db" -c \
-              "select current_database(), system_identifier from pg_catalog.pg_control_system() where
+              "select 1 where
                    to_regprocedure('etl.load(text,text,text,text)') is not null
                and to_regprocedure('etl.retention(text)') is not null
                and to_regclass(case when current_database()='dwh' then 'crm.orders' else 'billing.payments' end) is not null" |
-              grep -Fxq "$$db|$$cluster" || exit 1
+              grep -Fxq '1' || exit 1
           done
       interval: 5s
       timeout: 4s
@@ -101,21 +99,8 @@ services:
       AIRFLOW__SECRETS__BACKEND: lab_secrets.LabBackend
       WEB_USER: lab
       WEB_PASS: TestR10Web
-    # Только policy.json создаётся в памяти стенда. Код и проекты остаются
-    # на стороне хоста и по-прежнему видны scheduler только для чтения.
-    tmpfs:
-      - /opt/airflow/dags/ora_pg_etl:uid=50000,gid=0,mode=0750
     volumes:
       - ../etl/airflow_dags:/opt/airflow/dags:ro
-      - ../etl/airflow_dags/ora_pg_etl:/opt/airflow/lab-template:ro
-      - ../etl/airflow_dags/ora_pg_etl/core:/opt/airflow/dags/ora_pg_etl/core:ro
-      - ../etl/airflow_dags/ora_pg_etl/etl_admin:/opt/airflow/dags/ora_pg_etl/etl_admin:ro
-      - ../etl/airflow_dags/ora_pg_etl/etl_sync:/opt/airflow/dags/ora_pg_etl/etl_sync:ro
-      - ../etl/airflow_dags/ora_pg_etl/etl_retention:/opt/airflow/dags/ora_pg_etl/etl_retention:ro
-      - ../etl/airflow_dags/ora_pg_etl/__init__.py:/opt/airflow/dags/ora_pg_etl/__init__.py:ro
-      - ../etl/airflow_dags/ora_pg_etl/.airflowignore:/opt/airflow/dags/ora_pg_etl/.airflowignore:ro
-      - ../etl/airflow_dags/ora_pg_etl/README.md:/opt/airflow/dags/ora_pg_etl/README.md:ro
-      - lab-identity:/opt/airflow/lab-identity:ro
       - ./lab_secrets.py:/opt/airflow/lab_secrets.py:ro
       - ./airflow.sh:/opt/airflow/lab.sh:ro
     command: ["bash", "/opt/airflow/lab.sh"]
@@ -129,7 +114,6 @@ services:
 volumes:
   ora-data:
   pg-data:
-  lab-identity:
 
 networks:
   default:

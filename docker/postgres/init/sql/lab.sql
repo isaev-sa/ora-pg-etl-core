@@ -48,6 +48,9 @@ SELECT EXISTS (
     DO $$ BEGIN RAISE EXCEPTION 'Проверьте серверы, таблицы и mappings oracle_fdw'; END $$;
 \endif
 
+-- Имеющиеся ID принадлежат пользователю, в том числе после смены направления.
+CREATE TEMP TABLE lab_existing_flows ON COMMIT DROP AS SELECT id FROM etl.table_config;
+
 INSERT INTO etl.table_config (id, direction, source, target, profile, load_mode, write_mode, delete_check_mode, load_cols)
 SELECT prefix || suffix, direction, format('%I.%I', source_schema, 'catalog' || suffix)::regclass,
        format('%I.catalog_dst', target_schema)::regclass, 'State-replace', 'full', 'replace', 'none', cols
@@ -106,8 +109,7 @@ VALUES ('in_history_diff', 'oracle2pg', format('%I.history_src', :'src')::regcla
         'generation', 'generation', false, false)
 ON CONFLICT (id) DO NOTHING;
 
--- При смене схем IF NOT EXISTS может создать новые таблицы, хотя потоки
--- сохранили старые OID. Сверяем маршруты до фиксации новой политики.
+-- Физические объекты стенда проверяем независимо от настроек потоков.
 CREATE TEMP TABLE lab_targets ON COMMIT DROP AS
 SELECT id, format('%I.%I', :'dst', remote_name)::regclass AS target,
        :'fixture_write'::text AS server_name, :'ora'::text AS remote_schema, upper(remote_name) AS remote_table
@@ -119,21 +121,8 @@ FROM (VALUES
 ) AS expected(id, remote_name);
 
 SELECT EXISTS (
-    SELECT FROM lab_targets e JOIN etl.table_config c USING (id)
-    LEFT JOIN etl.oracle_bindings b USING (id)
-    WHERE c.direction <> 'pg2oracle' OR c.target <> e.target
-       OR NOT EXISTS (SELECT FROM etl.oracle_routes r WHERE r.oid = e.target)
-       OR (b.id IS NOT NULL AND (b.target, b.server_name, b.remote_schema, b.remote_table)
-            IS DISTINCT FROM (e.target, e.server_name, e.remote_schema, e.remote_table))
-) OR EXISTS (
-    SELECT FROM etl.table_config c
-    WHERE c.id IN ('in','in_empty','in_bad','in_state','in_full','in_versions','in_case','in_peer',
-                   'in_case_full','in_event','in_retention','in_retention_full','in_history_diff','in_history_generation')
-      AND (c.direction <> 'oracle2pg' OR NOT EXISTS (
-          SELECT FROM etl.oracle_sources s JOIN pg_class t ON t.oid = s.oid
-          WHERE s.oid = c.source AND t.relnamespace = format('%I', CASE WHEN t.relkind = 'v'
-              THEN :'fixture_filter' ELSE :'src' END)::regnamespace
-      ))
+    SELECT FROM lab_targets e
+    WHERE NOT EXISTS (SELECT FROM etl.oracle_routes r WHERE r.oid = e.target)
 ) AS wrong_route \gset
 \if :wrong_route
     DO $$ BEGIN RAISE EXCEPTION 'Проверьте сохранённые маршруты SQL-тестов'; END $$;
@@ -142,4 +131,4 @@ SELECT EXISTS (
 -- Существующие подтверждения не обновляем.
 SELECT etl.confirm_oracle_target(e.id, e.target, e.server_name, e.remote_schema, e.remote_table)
 FROM lab_targets e
-WHERE NOT EXISTS (SELECT FROM etl.oracle_bindings b WHERE b.id = e.id);
+WHERE NOT EXISTS (SELECT FROM lab_existing_flows old WHERE old.id = e.id);
