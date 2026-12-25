@@ -75,7 +75,7 @@ def _plan(cur, tables, grants, *, dry_run):
         before = (previous.get(key) or {}).get("registered_route")
         after = row.get("registered_route")
         if before and after and not grants[key].rule.current_fdw and any(before.get(k) != after.get(k) for k in (
-                "oid", "relation", "server", "server_oid", "system", "pdb", "endpoint", "schema", "table")):
+                "oid", "relation", "server", "server_oid", "endpoint", "schema", "table")):
             field = "source" if row["direction"] == "oracle2pg" else "target"
             issues.append(Issue("state", "state_binding", field))
         if issues:

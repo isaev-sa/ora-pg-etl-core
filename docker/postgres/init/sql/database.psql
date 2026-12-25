@@ -164,10 +164,6 @@ SELECT EXISTS (
   \i /etl/02_load_oracle2pg.sql
   \i /etl/03_load_pg2oracle.sql
   \i /etl/04_retention.sql
-  \getenv lab_pdb LAB_PDB
-  -- Эталонный адрес известен из описания стенда независимо от srvoptions.
-  SELECT etl.confirm_oracle_server(srv, 'xe_dev', :'lab_pdb', :'dbserver')
-  FROM (SELECT DISTINCT unnest(read_servers || write_servers) AS srv FROM etl.oracle_policy) servers;
   \if :dwh
     \ir lab.sql
   \endif

@@ -112,30 +112,26 @@ BEGIN
 END;
 $$;
 
--- Для массового пути допускаем только именованную таблицу на подтверждённом
+-- Для массового пути допускаем только именованную таблицу на разрешённом
 -- сервере с персональным USER MAPPING владельца. Реквизиты mapping не читаем.
 CREATE OR REPLACE FUNCTION etl.oracle_bulk_route(p_target oid)
 RETURNS etl.oracle_bulk_targets LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_route etl.oracle_bulk_targets;
 BEGIN
-    SELECT r.oid, s.oid, i.endpoint_sha256, i.system_name, i.pdb_name, r.remote_schema, r.remote_table, m.umid
-    INTO v_route.target, v_route.server_oid, v_route.endpoint_sha256, v_route.system_name, v_route.pdb_name,
+    SELECT r.oid, s.oid, r.remote_schema, r.remote_table, m.umid
+    INTO v_route.target, v_route.server_oid,
         v_route.remote_schema, v_route.remote_table, v_route.mapping_oid
     FROM etl.oracle_routes r
     JOIN pg_foreign_table f ON f.ftrelid = r.oid
     JOIN pg_foreign_server s ON s.oid = f.ftserver
-    JOIN etl.oracle_server_identity i ON i.server_name = r.server_name
-      AND i.endpoint_sha256 = encode(sha256(convert_to(
-            (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
-            'UTF8')), 'hex')
     JOIN pg_user_mappings m ON m.srvid = s.oid AND m.umuser = current_user::regrole
     WHERE r.oid = p_target AND r.remote_schema <> '' AND r.remote_table <> ''
       AND left(ltrim(r.remote_table), 1) <> '('
       AND r.remote_schema COLLATE "C" !~ '["[:cntrl:]]' AND r.remote_table COLLATE "C" !~ '["[:cntrl:]]'
-      -- Не используем режимы Oracle, отличные от принятого SERIALIZABLE.
+      -- В READ COMMITTED набор строк защищает EXCLUSIVE NOWAIT до подсчёта.
       AND NOT EXISTS (SELECT FROM pg_options_to_table(s.srvoptions)
-                      WHERE option_name = 'isolation_level' AND option_value <> 'serializable');
+                      WHERE option_name = 'isolation_level' AND lower(option_value COLLATE "C") NOT IN ('serializable', 'read_committed'));
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Не удалось подтвердить точную цель и mapping Oracle для %', p_target::regclass
             USING CONSTRAINT = 'etl_bulk_route';
@@ -195,20 +191,30 @@ BEGIN
     -- идентификаторы из проверенного маршрута при построении команды.
     v_target := format('"%s"."%s"', replace(p_route.remote_schema, '"', '""'),
                                      replace(p_route.remote_table, '"', '""'));
+    IF p_lock THEN
+        -- В SERIALIZABLE предыдущие проверки уже могли открыть снимок.
+        -- Первый оператор новой транзакции блокирует именно физическую таблицу.
+        PERFORM etl.close_oracle_connections(p_route.target::regclass::text);
+        EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema)
+            USING v_server, format('LOCK TABLE %s IN EXCLUSIVE MODE NOWAIT', v_target);
+        -- Контрольная точка после LOCK позволяет перед DELETE убедиться, что
+        -- проверки словаря не завершили Oracle-транзакцию и её блокировка ещё действует.
+        EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema)
+            USING v_server, 'SAVEPOINT etl_bulk_locked';
+    END IF;
+    -- Словарь читается в отдельном контексте той же сессии: его внутренние
+    -- операции в Oracle не должны завершать транзакцию, которая держит LOCK.
     v_command := format($oracle$
         DECLARE
+            PRAGMA AUTONOMOUS_TRANSACTION;
             v_owner CONSTANT VARCHAR2(128) := '%s';
             v_table CONSTANT VARCHAR2(128) := '%s';
-            v_pdb CONSTANT VARCHAR2(128) := '%s';
             v_user CONSTANT VARCHAR2(128) := SYS_CONTEXT('USERENV', 'SESSION_USER');
             v_found NUMBER;
         BEGIN
-            IF SYS_CONTEXT('USERENV', 'CON_NAME') IS NULL OR v_user IS NULL
-               OR NLSSORT(SYS_CONTEXT('USERENV', 'CON_NAME'), 'NLS_SORT=BINARY') <> NLSSORT(v_pdb, 'NLS_SORT=BINARY')
-            THEN
-                RAISE_APPLICATION_ERROR(-20901, 'ETL bulk: unexpected Oracle PDB or missing session user');
+            IF v_user IS NULL THEN
+                RAISE_APPLICATION_ERROR(-20901, 'ETL bulk: missing Oracle session user');
             END IF;
-            %s
             SELECT COUNT(*) INTO v_found
             FROM SYS.ALL_OBJECTS o JOIN SYS.ALL_TABLES t ON (t.owner = o.owner AND t.table_name = o.object_name)
             WHERE o.object_type = 'TABLE' AND o.subobject_name IS NULL
@@ -247,20 +253,22 @@ BEGIN
             IF v_found <> 0 THEN
                 RAISE_APPLICATION_ERROR(-20906, 'ETL bulk: active Oracle row security policy');
             END IF;
-            %s
+            ROLLBACK;
         END;
-    $oracle$, replace(p_route.remote_schema, '''', ''''''), replace(p_route.remote_table, '''', ''''''),
-        replace(p_route.pdb_name, '''', ''''''),
-        CASE WHEN p_lock OR p_deleted IS NOT NULL
-             THEN format('LOCK TABLE %s IN EXCLUSIVE MODE NOWAIT;', v_target) ELSE '' END,
-        CASE WHEN p_deleted IS NOT NULL THEN format($delete$
+    $oracle$, replace(p_route.remote_schema, '''', ''''''), replace(p_route.remote_table, '''', ''''''));
+    EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema) USING v_server, v_command;
+    IF p_deleted IS NOT NULL THEN
+        v_command := format($delete$
+            BEGIN
+                ROLLBACK TO etl_bulk_locked;
                 DELETE FROM %s;
                 IF SQL%%ROWCOUNT <> %s THEN
                     RAISE_APPLICATION_ERROR(-20907, 'ETL bulk: deleted row count differs');
                 END IF;
-             $delete$, v_target, p_deleted)
-             ELSE '' END);
-    EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema) USING v_server, v_command;
+            END;
+        $delete$, v_target, p_deleted);
+        EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema) USING v_server, v_command;
+    END IF;
 END;
 $$;
 

@@ -89,7 +89,7 @@ $steps$;
 CREATE PROCEDURE pg_temp.etl_migrate() LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $migrate$
 DECLARE
-    v_target_release constant text := '0.10.0';
+    v_target_release constant text := '0.11.0';
     v_target_revision constant integer := 10;
     v_release text;
     v_revision integer := 0;

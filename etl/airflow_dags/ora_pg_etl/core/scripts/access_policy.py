@@ -1,6 +1,6 @@
 """Политика владельца поставки. Решения не зависят от Airflow или драйвера БД."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -70,6 +70,7 @@ class Binding:
     server: str
     schema: str
     table: str
+    labelled: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class ReadSchema:
     local_schema: str
     server: str
     schema: str
+    labelled: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -96,9 +98,8 @@ class Rule:
     targets: tuple[str, ...]
     reads: tuple[Binding, ...]
     writes: tuple[Binding, ...]
-    # Система и PDB задаются доверенной командой. Даже при прежних именах
-    # сервера и таблицы их смена должна отменять прежнее подтверждение.
-    destinations: tuple[tuple[str, str, str], ...]
+    # Прежние логические метки сохраняют поколения зарегистрированных потоков.
+    destinations: tuple[tuple[str, str | None, str | None], ...]
 
     read_schemas: tuple[ReadSchema, ...] = ()
 
@@ -170,7 +171,7 @@ OWNER_SQL = """
     WHERE n.nspname = 'etl'
 """
 VERSION_SQL = """
-    SELECT owner_role, singleton AND schema_revision = 10 AND release_version = '0.10.0'
+    SELECT owner_role, singleton AND schema_revision = 10 AND release_version = '0.11.0'
     FROM etl.core_version
 """
 
@@ -233,43 +234,59 @@ def parse_policy(content: bytes) -> tuple[Rule, ...]:
         _unique(databases, db, (row["env"], conn_id, login), "разные среда, Connection или логин одной БД")
         _unique(sessions, conn_id, (db, login), "назначение Connection")
         values = dict(row, current_fdw=current_fdw, sources=_schemas(row["sources"]), targets=_schemas(row["targets"]))
-        destinations = set()
+        destinations = {}
         read_schemas = set()
         for mode in ("reads", "writes"):
             _require(isinstance(row[mode], list), mode)
             bindings = []
             for item in row[mode]:
                 broad = isinstance(item, dict) and "local_schema" in item
+                _require(isinstance(item, dict), "разрешение FDW")
+                labels = {field: item[field] for field in ("system", "pdb") if field in item}
+                binding = {field: value for field, value in item.items() if field not in labels}
                 if broad:
                     _require(mode == "reads", "local_schema только для чтения")
-                    _fields(item, "local_schema server system pdb schema")
+                    _fields(binding, "local_schema server schema")
                 else:
-                    _fields(item, "relation server system pdb schema table")
+                    _fields(binding, "relation server schema table")
                 server = _string(item["server"])
-                destination = _token(item["system"]), _string(item["pdb"])
-                _unique(servers, (db, server), destination, "назначение сервера")
-                destinations.add((server, *destination))
+                if labels:
+                    _fields(labels, "system pdb")
+                    destination = _token(labels["system"]), _string(labels["pdb"])
+                    _unique(servers, (db, server), destination, "назначение сервера")
+                    destinations[server] = destination
+                else:
+                    destinations.setdefault(server, (None, None))
                 schema = _string(item["schema"])
                 if broad:
                     local = _string(item["local_schema"])
                     _require(local in values["sources"] and not any(c in local + schema for c in "*?%"),
                              "local_schema или схема Oracle")
-                    permission = ReadSchema(local, server, schema)
+                    permission = ReadSchema(local, server, schema, bool(labels))
                     _require(permission not in read_schemas, "повтор local_schema")
                     read_schemas.add(permission)
                     continue
                 obj = relation(item["relation"])
                 _require(obj[0] in values["sources" if mode == "reads" else "targets"], mode)
-                remote = (*destination, schema, _string(item["table"]))
-                _unique(objects, (db, obj), (server, remote), "назначение foreign table")
-                if mode == "writes":
-                    # Конкуренция разрешается общей блокировкой только на одном локальном OID.
-                    _unique(physical, remote, (db, obj, server), "второй маршрут записи")
-                bindings.append(Binding(obj, server, *remote[2:]))
+                table = _string(item["table"])
+                _unique(objects, (db, obj), (server, schema, table), "назначение foreign table")
+                bindings.append(Binding(obj, server, schema, table, bool(labels)))
             _require(len(set(bindings)) == len(bindings), "повтор объекта")
             values[mode] = tuple(bindings)
         values["read_schemas"] = tuple(sorted(read_schemas, key=lambda x: (x.local_schema, x.server, x.schema)))
-        rules[key] = Rule(**values, destinations=tuple(sorted(destinations)))
+        rules[key] = Rule(**values, destinations=tuple((srv, *destinations[srv]) for srv in sorted(destinations)))
+    by_name = {}
+    for rule in rules.values():
+        for binding in rule.writes:
+            target = servers.get((rule.identity, binding.server))
+            writer = (rule.identity, binding.relation, binding.server)
+            group = by_name.setdefault((rule.env, binding.schema, binding.table), {})
+            group[writer] = target
+            if target is not None:
+                _unique(physical, (*target, binding.schema, binding.table), writer, "второй маршрут записи")
+    # Два разных пути к одноимённой цели одной среды требуют различимых назначений.
+    for group in by_name.values():
+        _require(len(group) == 1 or None not in group.values(), "второй маршрут записи")
     return tuple(rules.values())
 
 
@@ -296,16 +313,34 @@ def authorize(policy, *, project, env, postgres, conn_id, flow_id,
     return Grant(rule, flow_id, direction, src, dst, retention)
 
 
-def read_allowed(rule, binding):
-    """Проверяет конкретный объект из каталога, включая фактическое имя таблицы Oracle."""
+def _read_permission(rule, binding):
     exact = [entry for entry in rule.reads if entry.relation == binding.relation]
     if exact:
-        return binding in exact
-    # table у oracle_fdw также может быть произвольным SELECT в скобках.
-    # Разрешение схемы распространяется только на имена хранимых объектов.
-    return (isinstance(binding.table, str) and bool(binding.table.strip())
-            and not binding.table.lstrip().startswith("(")
-            and ReadSchema(binding.relation[0], binding.server, binding.schema) in rule.read_schemas)
+        return next((entry for entry in exact if entry == binding), None)
+    # Разрешение схемы охватывает только именованные объекты.
+    if not isinstance(binding.table, str) or not binding.table.strip() or binding.table.lstrip().startswith("("):
+        return None
+    schema = ReadSchema(binding.relation[0], binding.server, binding.schema)
+    return next((entry for entry in rule.read_schemas if entry == schema), None)
+
+
+def read_allowed(rule, binding):
+    """Проверяет конкретный объект из каталога, включая фактическое имя таблицы Oracle."""
+    return _read_permission(rule, binding) is not None
+
+
+def policy_destination(grant, binding):
+    """Возвращает сервер и метки использованного разрешения для сохранения поколения."""
+    if grant.direction == "oracle2pg":
+        permission = _read_permission(grant.rule, binding)
+    else:
+        permission = next((entry for entry in grant.rule.writes
+                           if entry == binding and entry.relation == grant.target), None)
+    if permission is None:
+        return None
+    if not permission.labelled:
+        return binding.server, None, None
+    return next((d for d in grant.rule.destinations if d[0] == binding.server), None)
 
 
 def verify_catalog(grant: Grant, *, source: Name, target: Name, bindings, view=False):

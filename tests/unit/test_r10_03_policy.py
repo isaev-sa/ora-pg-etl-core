@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import (
-    SESSION_SQL, PolicyError, authorize, load_policy, relation, verify_catalog, verify_retention, verify_session,
+    SESSION_SQL, PolicyError, authorize, load_policy, policy_destination, relation,
+    verify_catalog, verify_retention, verify_session,
 )
 
 
@@ -146,6 +147,24 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(PolicyError, "назначение сервера"):
                 self.rows[1]["writes"][0] = dict(output, **{key: "other"})
                 self.parse()
+
+    def test_unlabelled_permission_does_not_inherit_another_flows_labels(self):
+        read = self.rows[0]["reads"][0]
+        for key in ("system", "pdb"):
+            del read[key]
+        for other in (self.rows[1]["reads"][0], self.rows[0]["writes"][0]):
+            other["server"] = read["server"]
+            grant = authorize(self.parse(), **self.params)
+            self.assertEqual(policy_destination(grant, grant.rule.reads[0]), ("crm_read", None, None))
+
+    def test_unlabelled_second_write_route_is_ambiguous(self):
+        first = self.rows[0]["writes"][0]
+        other = self.rows[1]["writes"][0]
+        other.update(schema=first["schema"], table=first["table"])
+        for key in ("system", "pdb"):
+            del other[key]
+        with self.assertRaisesRegex(PolicyError, "второй маршрут записи"):
+            self.parse()
 
     def test_shared_server_single_write_route(self):
         crm = self.rows[0]

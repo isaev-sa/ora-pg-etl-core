@@ -221,12 +221,7 @@ def candidate(flow, policy, route=None):
         fact = next(b for b in rule.writes if b.relation == grant.target)
     elif route is not None:
         fact = access.Binding(tuple(route["relation"]), route["server"], route["schema"], route["table"])
-    destination = None
-    if fact is not None:
-        allowed = (access.read_allowed(rule, fact) if grant.direction == "oracle2pg"
-                   else fact in rule.writes and fact.relation == grant.target)
-        if allowed:
-            destination = next(d for d in rule.destinations if d[0] == fact.server)
+    destination = access.policy_destination(grant, fact) if fact is not None else None
     parameters = [rule.identity, rule.postgres, rule.conn_id, rule.login_sha256,
                   grant.source, grant.target, destination, route]
     table = asdict(flow.table)
@@ -476,7 +471,7 @@ def verify_registered_route(cursor, route):
     cursor.execute("""
         SELECT registered_route = %s::pg_catalog.jsonb
            AND (registered_route->>'mode' = 'current_fdw'
-                OR registered_route = etl.flow_route(source, target, direction))
+                OR (registered_route - ARRAY['system','pdb']) = (etl.flow_route(source, target, direction) - ARRAY['system','pdb']))
         FROM etl.table_config WHERE id = %s
     """, (Json(route.confirmed), route.flow.table.id))
     if cursor.fetchone() != (True,):

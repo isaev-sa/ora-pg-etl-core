@@ -17,6 +17,7 @@ def main():
                         "State-replace", "full", "replace", "none", "oracle2pg")
     with lab.cur("admin") as admin:
         admin.execute("""
+            DELETE FROM etl.oracle_server_identity;
             CREATE TABLE crm.stage_orders (id int, label text, updated_at timestamp);
             GRANT SELECT, INSERT, DELETE ON crm.stage_orders TO airflow_fdw;
             SET ROLE airflow_fdw;
@@ -24,26 +25,23 @@ def main():
                 SERVER crm_read OPTIONS (schema 'R10_CRM', table 'ORDERS');
             CREATE VIEW filter_crm.stage_orders AS SELECT * FROM oracle_crm.stage_orders WHERE id > 0;
             RESET ROLE;
+            CREATE ROLE demo_filter_reader;
+            GRANT USAGE ON SCHEMA oracle_crm TO demo_filter_reader;
+            GRANT SELECT ON oracle_crm.stage_orders TO demo_filter_reader;
+            GRANT USAGE ON FOREIGN SERVER crm_read TO demo_filter_reader;
+            -- Тестовые реквизиты Oracle только для одноразовой БД.
+            CREATE USER MAPPING FOR demo_filter_reader SERVER crm_read
+                OPTIONS (user 'CRM_READER', password 'TestCrmRead');
+            ALTER VIEW filter_crm.stage_orders OWNER TO demo_filter_reader;
+            GRANT SELECT ON filter_crm.stage_orders TO airflow_fdw;
         """)
         original = registration.rule
-        for label in ("system", "pdb"):
-            routes = tuple((server, "other" if label == "system" else system, "OTHER" if label == "pdb" else pdb)
-                           for server, system, pdb in original.destinations)
-            registration.rule = replace(original, destinations=routes)
-            registration.register(table, "catalog_binding")
-        registration.rule = original
-        # До первой регистрации адрес должен совпасть с независимо подтверждённым.
-        with lab.cur(auto=False) as owner:
-            try:
-                owner.execute("SELECT etl.confirm_oracle_server('crm_read','xe_dev','OTHER','//oracle:1521/OTHER')")
-            except psycopg2.Error as exc:
-                assert "подтвердить назначение" in str(exc)
-                owner.connection.rollback()
-            else:
-                raise AssertionError("Принят неподтверждённый адрес Oracle")
+        # Метки старой политики сохраняются как метаданные, Oracle их не проверяет.
+        registration.rule = replace(original, destinations=tuple((srv, "logical_demo", "DEMO_LABEL")
+                                    for srv, _, _ in original.destinations))
         with lab.cur(auto=False) as owner:
             owner.execute("SELECT etl.flow_route('oracle_crm.stage_orders'::regclass, 'crm.stage_orders'::regclass, 'oracle2pg')")
-            assert owner.fetchone()[0]["pdb"] == "XEPDB1"
+            assert owner.fetchone()[0]["server"] == "crm_read"
             with lab.cur("admin", auto=False) as maintenance:
                 try:
                     maintenance.execute("LOCK TABLE etl.oracle_server_identity IN ACCESS EXCLUSIVE MODE NOWAIT")
@@ -59,13 +57,6 @@ def main():
                 maintenance.execute("ALTER SERVER crm_read OPTIONS (SET dbserver %s)", (service,))
                 maintenance.connection.commit()
 
-        address("//oracle:1521/STAGE_PDB")
-        try:
-            registration.register(table, "fdw_route", write=True)
-            assert one(admin, "SELECT count(*) FROM etl.table_config WHERE id=%s", (table.id,)) == 0
-        finally:
-            address("//oracle:1521/XEPDB1")
-        grants = registration.grants(table)
         for source in (table.source, "filter_crm.stage_orders"):
             flow = replace(table, source=source)
             grants = registration.grants(flow)
@@ -77,6 +68,27 @@ def main():
             assert route["relation"] == ["oracle_crm", "stage_orders"] and route["table"] == "ORDERS"
             assert route == one(admin, "SELECT registered_route FROM etl.table_config WHERE id=%s", (flow.id,))
         registration.load(flow)
+        assert route["system"] == "logical_demo"
+        address("//unreachable.invalid:1521/OTHER")
+        try:
+            registration.load(flow, "fdw_route")
+        finally:
+            address("//oracle:1521/XEPDB1")
+        for change, reason in (
+            ("DROP USER MAPPING FOR demo_filter_reader SERVER crm_read", "etl_fdw_mapping"),
+            ("UPDATE etl.oracle_policy SET read_servers = ARRAY['billing_read']", "etl_fdw_server"),
+        ):
+            with lab.cur("admin", auto=False) as check:
+                check.execute(change)
+                check.execute("SET LOCAL ROLE airflow_fdw")
+                try:
+                    check.execute("CALL etl.load(%s)", (flow.id,))
+                except psycopg2.Error as exc:
+                    assert exc.diag.constraint_name == reason, exc
+                else:
+                    raise AssertionError(reason)
+                finally:
+                    check.connection.rollback()
         count = one(admin, "SELECT count(*) FROM crm.stage_orders")
         assert count > 0
         original = registration.rule
