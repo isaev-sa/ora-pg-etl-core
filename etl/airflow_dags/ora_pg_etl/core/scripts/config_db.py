@@ -231,7 +231,7 @@ def _relation(cur, name, field, *, table=None):
 
 def _binding(cur, row, src, dst, grant):
     """Сверяет факты каталога с политикой для DDL, регистрации и последующего check."""
-    from .access_policy import Binding, verify_catalog
+    from .access_policy import Binding, policy_destination, verify_catalog
 
     if grant.rule.current_fdw:
         _require((grant.source, grant.target) == (src.strings, dst.strings),
@@ -242,12 +242,14 @@ def _binding(cur, row, src, dst, grant):
     cur.execute("SELECT etl.flow_route(%s::oid, %s::oid, %s)", (row["source"], row["target"], grant.direction))
     route, = cur.fetchone()
     _require(route and route["endpoint"], field, "fdw_route")
-    _require((route["server"], route["system"], route["pdb"]) in grant.rule.destinations,
-             field, "catalog_binding")
     fact = Binding(tuple(route["relation"]), route["server"], route["schema"], route["table"])
+    destination = policy_destination(grant, fact)
+    _require(destination, field, "catalog_binding")
+    _, system, pdb = destination
     verify_catalog(grant, source=src.strings, target=dst.strings, bindings=[fact],
                    view=read and route["oid"] != row["source"])
-    return route
+    # Метки старых политик сохраняют прежний формат допуска в Airflow.
+    return {**route, "system": system, "pdb": pdb}
 
 
 def group_rule(tables, grants):

@@ -102,7 +102,7 @@ class ProgressLab:
             actual = one(owner, "SELECT release_version, schema_revision, owner_role FROM etl.core_version")
             migrations = (root / "etl/sql/migrations").glob("[0-9][0-9][0-9]_*.sql")
             expected_revision = max(int(path.name[:3]) for path in migrations)
-            assert actual == ("0.10.0", expected_revision, "airflow_fdw"), actual
+            assert actual == ("0.11.0", expected_revision, "airflow_fdw"), actual
             assert one(owner, "SELECT etl.load_step_codes()") == CODES
             assert one(owner, "SELECT count(*) FROM oracle_crm.clients") == 2
         print("Oracle XE", version, "PostgreSQL 17.5", *actual)

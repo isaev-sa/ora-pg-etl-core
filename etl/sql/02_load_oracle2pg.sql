@@ -167,7 +167,8 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
         'target', jsonb_build_array(nt.nspname, dst.relname),
         'oid', c.oid::bigint, 'relation', jsonb_build_array(n.nspname, c.relname),
         'server', s.srvname, 'server_oid', s.oid::bigint,
-        'system', identity.system_name, 'pdb', identity.pdb_name, 'endpoint', identity.endpoint_sha256,
+        'system', NULL::text, 'pdb', NULL::text,
+        'endpoint', CASE WHEN p_confirmed THEN encode(sha256(convert_to(endpoint.option_value, 'UTF8')), 'hex') END,
         'schema', (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'schema'),
         'table', (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'table')
     )) -> 0)
@@ -175,19 +176,23 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     JOIN pg_class c ON c.oid = f.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_foreign_server s ON s.oid = f.ftserver
     JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw AND w.fdwname = 'oracle_fdw'
-    LEFT JOIN etl.oracle_server_identity identity ON p_confirmed AND identity.server_name = s.srvname::text
-      AND identity.endpoint_sha256 = encode(sha256(convert_to(
-            (SELECT option_value FROM pg_options_to_table(s.srvoptions) WHERE option_name = 'dbserver'),
-            'UTF8')), 'hex')
+    JOIN pg_options_to_table(s.srvoptions) endpoint ON endpoint.option_name = 'dbserver'
+        AND (NOT p_confirmed OR endpoint.option_value <> '')
+    JOIN etl.oracle_policy policy ON s.srvname::text = ANY(
+        CASE p_direction WHEN 'oracle2pg' THEN policy.read_servers WHEN 'pg2oracle' THEN policy.write_servers END)
     JOIN pg_class src ON src.oid = p_source JOIN pg_namespace ns ON ns.oid = src.relnamespace
     LEFT JOIN pg_class dst ON dst.oid = p_target LEFT JOIN pg_namespace nt ON nt.oid = dst.relnamespace
-    WHERE NOT p_confirmed OR identity.server_name IS NOT NULL
     HAVING count(*) = 1;
 $$;
 
 CREATE OR REPLACE FUNCTION etl.flow_route(p_source oid, p_target oid, p_direction text)
-RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
-    SELECT etl.catalog_flow_route(p_source, p_target, p_direction, true);
+RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    -- Обслуживание FDW берёт ACCESS EXCLUSIVE. После ожидания читаем каталог
+    -- отдельным оператором с новым снимком READ COMMITTED, даже если таблица пуста.
+    LOCK TABLE ONLY etl.oracle_server_identity IN ACCESS SHARE MODE;
+    RETURN etl.catalog_flow_route(p_source, p_target, p_direction, true);
+END;
 $$;
 
 -- В локальном режиме OID внешней стороны может измениться после DROP/CREATE.
@@ -250,7 +255,8 @@ BEGIN
     END IF;
     IF TG_OP = 'INSERT' OR (OLD.direction, OLD.source, OLD.target)
                            IS DISTINCT FROM (NEW.direction, NEW.source, NEW.target) THEN
-        NEW.registered_route := etl.flow_route(NEW.source, NEW.target, NEW.direction);
+        NEW.registered_route := etl.flow_route(NEW.source, NEW.target, NEW.direction)
+            || jsonb_build_object('system', NEW.registered_route->'system', 'pdb', NEW.registered_route->'pdb');
     END IF;
     RETURN NEW;
 END;
@@ -424,8 +430,8 @@ BEGIN
                 USING CONSTRAINT = 'etl_view_binding';
         END IF;
     END IF;
-    IF p_config.registered_route IS NULL OR p_config.registered_route IS DISTINCT FROM
-       etl.flow_route(p_config.source, p_config.target, p_config.direction) THEN
+    IF p_config.registered_route IS NULL OR (p_config.registered_route - ARRAY['system','pdb']) IS DISTINCT FROM
+       (etl.flow_route(p_config.source, p_config.target, p_config.direction) - ARRAY['system','pdb']) THEN
         RAISE EXCEPTION 'Поток %: фактический маршрут отличается от зарегистрированного', p_config.id
             USING CONSTRAINT = 'etl_fdw_route';
     END IF;
@@ -642,8 +648,7 @@ $$;
 CREATE OR REPLACE FUNCTION etl.validate_oracle_period_keys(p_config etl.table_config)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_route jsonb := etl.catalog_flow_route(p_config.source, p_config.target, p_config.direction,
-        p_config.registered_route->>'mode' IS DISTINCT FROM 'current_fdw');
+    v_route jsonb := etl.catalog_flow_route(p_config.source, p_config.target, p_config.direction, false);
     v_foreign oid := (v_route->>'oid')::oid;
     v_catalog text := 'oracle_key_catalog_' || (v_route->>'server_oid');
     v_columns jsonb;
@@ -2021,6 +2026,30 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION etl.close_oracle_connections(p_id text) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_fdw_schema name;
+BEGIN
+    -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
+    -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
+    -- отказ расширения при незавершённой записи в Oracle.
+    -- Владелец ETL выполняет вызов с повышенными правами. Принимаем только
+    -- функцию самого расширения, независимо от имени схемы и search_path.
+    SELECT n.nspname INTO v_fdw_schema
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+    JOIN pg_proc p ON p.pronamespace = n.oid
+    JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                    AND d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
+    WHERE e.extname = 'oracle_fdw' AND p.proname = 'oracle_close_connections'
+      AND p.prokind = 'f' AND p.pronargs = 0;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Поток %: не найдена функция расширения oracle_fdw oracle_close_connections()', p_id;
+    END IF;
+    EXECUTE format('SELECT %I.oracle_close_connections()', v_fdw_schema);
+END;
+$$;
+
 -- Все ветки получают колонки и состояние только после ожидания общей цели.
 CREATE OR REPLACE PROCEDURE etl.begin_load(
     INOUT p_steps jsonb, p_tag text,
@@ -2029,7 +2058,6 @@ CREATE OR REPLACE PROCEDURE etl.begin_load(
 )
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    v_fdw_schema name;
     v_before jsonb;
 BEGIN
     SELECT to_jsonb(c) INTO v_before FROM etl.table_config c WHERE c.id = p_config.id;
@@ -2050,22 +2078,7 @@ BEGIN
         LOCK TABLE ONLY etl.oracle_server_identity IN SHARE MODE;
         PERFORM etl.oracle_bulk_route(p_config.target);
     END IF;
-    -- Откат к SAVEPOINT снимает блокировки PostgreSQL, но может оставить
-    -- прежний снимок oracle_fdw. Закрываем старые соединения или получаем
-    -- отказ расширения при незавершённой записи в Oracle.
-    -- Владелец ETL выполняет вызов с повышенными правами. Принимаем только
-    -- функцию самого расширения, независимо от имени схемы и search_path.
-    SELECT n.nspname INTO v_fdw_schema
-    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
-    JOIN pg_proc p ON p.pronamespace = n.oid
-    JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
-                    AND d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.deptype = 'e'
-    WHERE e.extname = 'oracle_fdw' AND p.proname = 'oracle_close_connections'
-      AND p.prokind = 'f' AND p.pronargs = 0;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Поток %: не найдена функция расширения oracle_fdw oracle_close_connections()', p_config.id;
-    END IF;
-    EXECUTE format('SELECT %I.oracle_close_connections()', v_fdw_schema);
+    PERFORM etl.close_oracle_connections(p_config.id);
     PERFORM etl.lock_relation(p_config.target, true);
     IF p_config.direction = 'pg2oracle' AND EXISTS (
         SELECT FROM pg_class WHERE oid = p_config.source AND relkind IN ('v','m')

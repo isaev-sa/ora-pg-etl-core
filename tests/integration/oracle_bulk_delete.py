@@ -1,11 +1,15 @@
 """Матрица массовой замены на выделенном Oracle XE. Запуск из docker/ с --xe."""
 
 import argparse
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+
+import psycopg2
 from time import monotonic, sleep
 
 from fixtures import oracle_admin
@@ -326,52 +330,132 @@ def row_method_without_execute():
 
 
 
-def scheduler_registration():
-    """Проверяет два новых ID через sync и admin на одноразовой копии DAG."""
-    from r11_airflow import ADMIN, CRM, DAGS, ROOT, parsed, probe, trigger, version, write
+def scheduler_registration(writer):
+    """Два бесключевых приёмника одного сервера в обоих режимах политики."""
+    from r11_airflow import ADMIN, CRM, DAGS, ROOT, parsed, probe, record, trigger, version, write
 
     if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
         raise RuntimeError("Для проверки scheduler нужна одноразовая копия")
     policy = DAGS / "ora_pg_etl/policy.json"
     original = policy.read_text()
     rules = json.loads(original)
-    rule = next(r for r in rules if (r["project"], r["env"]) == ("crm", "DEV"))
-    app, dst = pg("SELECT :'app', :'dst';").split("|")
-    for field, schema in (("sources", app), ("targets", dst)):
-        if schema not in rule[field]:
-            rule[field].append(schema)
-    flows = {}
-    for table in ("bag", "simple"):
-        route = json.loads(pg(f"""
-            SELECT etl.flow_route(source, target, direction)
-            FROM etl.table_config WHERE id='bulk05__{table}';
-        """))
-        target = ".".join(route["relation"])
-        rule["writes"].append(dict(relation=target, **{key: route[key] for key in
-                                                       ("server", "system", "pdb", "schema", "table")}))
-        flows["crm__bulk05_" + table] = dict(postgres="dwh", direction="pg2oracle",
-            source=app + ".bulk05_src", target=target, profile="State-replace",
-            oracle_bulk_delete=table == "bag", schedule="0 6 * * *", timezone="UTC", enabled=False)
-    paths = [CRM / (key + ".yaml") for key in flows]
-    assert not any(path.exists() for path in paths)
+    template = next(r for r in rules if (r["project"], r["env"]) == ("crm", "DEV"))
+    app, dst, server, schema = pg("SELECT :'app', :'dst', :'ws', :'ora';").split("|")
+    project = "bulkprobe"
+    root = DAGS / project
+    assert not root.exists()
+    assert pg("SELECT count(*) FROM etl.oracle_server_identity") == "0"
+    oracle_admin(f"""CREATE TABLE bulk05_twin(id NUMBER(9), label VARCHAR2(100));
+                     GRANT SELECT, INSERT, DELETE ON bulk05_twin TO {writer};""")
     try:
-        write(policy, json.dumps(rules))
-        execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
-        for key, path in zip(flows, paths):
-            write(path, flows[key])
-        for key in flows:
-            version(key, phase="disabled")
-        # Регистрация меняет метки маршрутов. Ждём публикации нового состава admin.
-        parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
-        for key in flows:
+        pg("""SET ROLE :"owner";
+              CREATE FOREIGN TABLE :"dst".bulk05_twin(id int,label text) SERVER :"ws"
+                  OPTIONS (schema :'ora', table 'BULK05_TWIN');""")
+        flows = root / "etl/config/flows"
+        flows.mkdir(parents=True)
+        shutil.copytree(CRM.parent / "envs", flows.parent / "envs")
+        shutil.copy(CRM.parents[1] / "dag_crm_etl.py", root / "etl/dag_bulkprobe_etl.py")
+        for mode in ("explicit", "current"):
+            rule = dict(template, project=project, sources=[app], targets=[dst])
+            if mode == "explicit":
+                rule.update(reads=[], writes=[
+                    dict(relation=f"{dst}.bulk05_{name}", server=server, schema=schema, table="BULK05_" + name.upper())
+                    for name in ("bag", "twin")])
+            else:
+                del rule["reads"], rule["writes"]
+            write(policy, json.dumps([*rules, rule]))
+            execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
+            ids = {}
+            for name in ("bag", "twin"):
+                key = f"{project}__{mode}_{name}"
+                ids[key] = name
+                write(flows / (key + ".yaml"), dict(postgres="dwh", direction="pg2oracle",
+                      source=app + ".bulk05_src", target=dst + ".bulk05_" + name, profile="State-replace",
+                      oracle_bulk_delete=True, schedule="0 6 * * *", timezone="UTC", enabled=True))
+            for key in ids:
+                version(key)
+                route = record(key)["route"]
+                assert (route.get("mode") == "current_fdw" if mode == "current" else
+                        (route["server"], route["system"], route["pdb"]) == (server, None, None))
+            parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
             for operation in ("check", "apply"):
-                trigger(ADMIN, dict(project="crm", operation=operation, flow_id=key))
+                trigger(ADMIN, dict(project=project, operation=operation))
+            for key, name in ids.items():
+                oracle_admin(f"INSERT INTO bulk05_{name} VALUES(90,'before');\nCOMMIT;")
+                load(key, "bulk05_" + name, [[8, "new"]])
+                (flows / (key + ".yaml")).unlink()
+            # Два режима регистрируют разные ID и выполняют независимую загрузку.
+            print(mode, "sync, admin check/apply, два CALL и снимки Oracle OK", flush=True)
     finally:
-        for path in paths:
-            path.unlink(missing_ok=True)
+        if root.exists():
+            shutil.rmtree(root)
         write(policy, original)
         execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
-        pg("DELETE FROM etl.table_config WHERE id IN ('crm__bulk05_bag','crm__bulk05_simple');")
+        pg("""DELETE FROM etl.table_state WHERE id LIKE 'bulkprobe!_!_%' ESCAPE '!';
+              DELETE FROM etl.table_config WHERE id LIKE 'bulkprobe!_!_%' ESCAPE '!';
+              DROP FOREIGN TABLE IF EXISTS :"dst".bulk05_twin;""")
+        oracle_admin("DROP TABLE bulk05_twin PURGE;")
+
+
+def writer_during_replace():
+    """Останавливает настоящий CALL после подсчёта и перед COMMIT для наблюдения из Oracle."""
+    command = """
+        BEGIN;
+        SET LOCAL ROLE :"owner";
+        ALTER FUNCTION etl.oracle_bulk_execute(etl.oracle_bulk_targets,boolean,bigint) RENAME TO bulk05_execute;
+        CREATE FUNCTION etl.oracle_bulk_execute(etl.oracle_bulk_targets,boolean,bigint DEFAULT NULL)
+        RETURNS void LANGUAGE plpgsql AS $$BEGIN
+            IF $2 THEN PERFORM pg_advisory_xact_lock(57005,0); END IF;
+            IF $3 IS NOT NULL THEN PERFORM pg_advisory_xact_lock(57005,1); END IF;
+            PERFORM etl.bulk05_execute($1,$2,$3);
+        END;$$;
+        CALL etl.load('bulk05__bag');
+        SELECT pg_advisory_xact_lock(57005,2);
+        DROP FUNCTION etl.oracle_bulk_execute(etl.oracle_bulk_targets,boolean,bigint);
+        ALTER FUNCTION etl.bulk05_execute(etl.oracle_bulk_targets,boolean,bigint) RENAME TO oracle_bulk_execute;
+        COMMIT;
+    """
+    pg("""UPDATE :"app".bulk05_src SET label='committed';""")
+    with ThreadPoolExecutor(max_workers=1) as worker, closing(psycopg2.connect(
+        host="127.0.0.1", port=os.environ["PG_PORT"], dbname="dwh", user="airflow_fdw",
+        password=execute("postgres", "printenv", "SINGLE_PASS"),
+    )) as gate, gate.cursor() as cur:
+        gate.autocommit = True
+        cur.execute("SELECT pg_advisory_lock(57005,i) FROM generate_series(0,2) i")
+        call = worker.submit(pg, command)
+        for step in (0, 1, 2):
+            deadline = monotonic() + 25
+            while True:
+                cur.execute("SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND "
+                            "classid=57005 AND objid=%s AND NOT granted)", (step,))
+                if cur.fetchone()[0]:
+                    break
+                if call.done():
+                    call.result()
+                assert monotonic() < deadline, step
+                sleep(0.1)
+            if step == 0:
+                # Писатель завершился после материализации, до получения блокировки.
+                oracle_admin("INSERT INTO bulk05_bag VALUES(9,'before lock');")
+                cur.execute("SELECT pg_advisory_unlock(57005,0)")
+                continue
+            assert rows("bulk05_bag") == [[8, "new"], [9, "before lock"]]
+            # Внешняя транзакция пытается зарезервировать таблицу для INSERT.
+            oracle_admin("""
+                BEGIN
+                    LOCK TABLE bulk05_bag IN ROW EXCLUSIVE MODE NOWAIT;
+                    RAISE_APPLICATION_ERROR(-20999, 'writer acquired lock');
+                EXCEPTION WHEN OTHERS THEN IF SQLCODE <> -54 THEN RAISE; END IF;
+                END;
+                /
+            """)
+            cur.execute("SELECT pg_advisory_unlock(57005,%s)", (step,))
+        call.result()
+    assert rows("bulk05_bag") == [[8, "committed"]]
+    assert pg("SELECT deleted,inserted FROM etl.run_log WHERE id='bulk05__bag' ORDER BY run_id DESC LIMIT 1") == "2|1"
+    pg("""UPDATE :"app".bulk05_src SET label='new';""")
+    load(BAG, "bulk05_bag", [[8, "new"]])
+    print("После count и после INSERT до COMMIT: прежний снимок, другой писатель получил ORA-00054", flush=True)
 
 
 def concurrent_writer():
@@ -407,16 +491,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--xe", required=True, action="store_true")
     parser.add_argument("--reconcile", action="store_true", help="проверить ручную сверку в Airflow")
+    parser.add_argument("--expect-isolation", choices=("default", "serializable", "read_committed"))
     args = parser.parse_args()
     prepare(args.xe, airflow=args.reconcile)
+    isolation = pg("""SELECT coalesce((SELECT option_value FROM pg_options_to_table(srvoptions)
+                      WHERE option_name='isolation_level'), 'default') FROM pg_foreign_server WHERE srvname=:'ws';""")
+    print("Изоляция сервера записи:", isolation, flush=True)
+    if args.expect_isolation:
+        assert isolation == args.expect_isolation, (isolation, args.expect_isolation)
     with fixture() as writer:
         functional()
         rejects(writer)
         independent_writer_unavailable(writer)
         row_method_without_execute()
         concurrent_writer()
+        writer_during_replace()
         if args.reconcile:
-            scheduler_registration()
+            scheduler_registration(writer)
             pg("""UPDATE :"app".bulk05_src SET id=9, label='after lost reply';""")
             print(execute("airflow", "python", "-", sql=Path(__file__).with_name(
                 "oracle_bulk_reconcile.py").read_text(encoding="utf-8")))

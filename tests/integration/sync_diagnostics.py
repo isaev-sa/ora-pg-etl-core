@@ -72,7 +72,7 @@ def _environment():
                 FROM etl.core_version
             """)
             release, revision, owner, extension, work_mem, zone = cur.fetchone()
-            assert (release, revision, owner) == ("0.10.0", 10, "airflow_fdw") and extension
+            assert (release, revision, owner) == ("0.11.0", 10, "airflow_fdw") and extension
             _log("preflight", flow=flow.table.id, oracle=version, postgres="17.5", oracle_fdw=extension,
                  python=sys.version.split()[0], release=release, revision=revision, owner=owner,
                  work_mem=work_mem, time_zone=zone, rows=len(expected))

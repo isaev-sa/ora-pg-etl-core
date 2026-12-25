@@ -1,4 +1,4 @@
-# Проверка ядра 0.10.0
+# Проверка ядра 0.11.0
 
 Для запуска используйте Python 3.12.4 без оптимизации. Выполняйте команды в Bash
 из корня репозитория с исходными YAML для трёх потоков CRM и трёх Billing.
@@ -105,7 +105,12 @@ PYTHONPATH=../etl/airflow_dags python -u ../tests/integration/view_access.py
 PK, временные источники PostgreSQL и выдачи, сохраняя прежние права.
 Для проверки двух новых ID через sync и admin со старыми записями допусков,
 потери ответа COMMIT и ручной сверки запустите также Airflow на одноразовой
-копии с `R11_DISPOSABLE` и добавьте `--reconcile`.
+копии с `R11_DISPOSABLE` и добавьте `--reconcile`. Серия проверяет два приёмника
+без PK в обоих режимах политики через sync, admin и прямой CALL. На одноразовом
+стенде задайте серверу записи `isolation_level 'read_committed'` и повторите серию
+с `serializable`. Передайте соответственно `--expect-isolation read_committed`
+и `--expect-isolation serializable`. Для сервера без опции используйте `--expect-isolation default`. Проверка конкуренции использует опубликованный `PG_PORT`:
+она останавливает CALL после подсчёта и перед COMMIT и проверяет обе границы из Oracle.
 
 ```bash
 PYTHONPATH=../etl/airflow_dags python -u ../tests/integration/oracle_bulk_delete.py --xe
