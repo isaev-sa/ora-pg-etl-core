@@ -221,10 +221,10 @@ enabled: false
 договоритесь с владельцем об обновлении до выгрузки. Ядро берёт сохранённые
 данные. После `WITH NO DATA` загрузка прервётся до удаления.
 
-Для выделенной Oracle-таблицы можно включить `oracle_bulk_delete`.
-Ниже приведён пример YAML для уже подтверждённого маршрута. Используйте
+Разработчик внешней таблицы отвечает за выбор выделенной Oracle-таблицы. Для неё можно включить `oracle_bulk_delete`.
+Ниже приведён пример YAML для маршрута записи. Используйте
 его вместо прежнего описания только после миграции данных потока и
-[подготовки прав и точной цели](../../README.md#массовое-удаление-при-замене-снимка-в-oracle).
+[подготовки прав и приёмника](../../README.md#массовое-удаление-при-замене-снимка-в-oracle).
 
 ```yaml
 postgres: dwh
@@ -423,7 +423,7 @@ delete_check_period_mode: calendar_month
 | `delete_check_interval` | `null` | Положительный интервал, например `14 days` или `2 months`. Для `calendar_month` задайте целое число месяцев |
 | `delete_check_period_mode` | `rolling` | Скользящий период в UTC или `calendar_month` с начала месяца по Москве |
 | `delete_check_strategy` | `batches` | Поиск порциями до 500 полных ключей. Для `oracle2pg` с `State-incremental` и `by_key_period` доступен `range` |
-| `oracle_bulk_delete` | `false` | Один Oracle DELETE для подтверждённой выделенной цели `pg2oracle / State-replace` |
+| `oracle_bulk_delete` | `false` | Один Oracle DELETE для выделенной цели `pg2oracle / State-replace` |
 
 Например, при старте 17 декабря в 12:00 UTC интервал `2 months` в режиме
 `rolling` начинается 17 октября в 12:00 UTC. В режиме `calendar_month`

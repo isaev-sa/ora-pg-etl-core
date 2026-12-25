@@ -170,7 +170,7 @@ OWNER_SQL = """
     WHERE n.nspname = 'etl'
 """
 VERSION_SQL = """
-    SELECT owner_role, singleton AND schema_revision = 10 AND release_version = '0.9.0'
+    SELECT owner_role, singleton AND schema_revision = 10 AND release_version = '0.10.0'
     FROM etl.core_version
 """
 

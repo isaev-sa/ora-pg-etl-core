@@ -41,7 +41,6 @@ _RELATIONS = {
     "delete_shared": ("delete_check", "target"),
     "history_shared": ("target", "target"),
     "target_alias": ("target", "target"),
-    "bulk_shared": ("oracle_bulk_delete", "target"),
     "bulk_mode": ("oracle_bulk_delete", "oracle_bulk_delete"),
 }
 _FDW = {"fdw_kind", "fdw_server", "fdw_usage", "fdw_mapping", "fdw_select", "fdw_insert",
@@ -87,7 +86,6 @@ _CORE = {
         "bulk_route": ("oracle_bulk_delete", "target"),
         "bulk_execute": ("oracle_bulk_delete", "oracle_bulk_delete"),
         "bulk_privilege": ("oracle_bulk_delete", "target"),
-        "bulk_peer": ("oracle_bulk_delete", "target"),
         "bulk_trigger": ("oracle_bulk_delete", "target"),
     },
 }
@@ -99,27 +97,21 @@ _ORACLE_BULK = {
     "20904": "bulk_remote_trigger",
     "20905": "bulk_remote_cascade",
     "20906": "bulk_remote_policy",
-    "20908": "bulk_remote_alias",
-    "20909": "bulk_remote_ambiguous",
 }
 
 _MESSAGES = {
     "target_alias": "для одного приёмника Oracle используйте одну foreign table во всех потоках",
-    "bulk_shared": "для массового удаления выделите отдельную таблицу Oracle одному потоку",
     "bulk_mode": "массовое удаление допустимо для pg2oracle State-replace",
-    "bulk_route": "сверьте приёмник, PDB и mapping с допуском confirm_oracle_bulk_target",
+    "bulk_route": "проверьте параметры foreign table, подтверждение сервера, режим serializable и mapping владельца",
     "bulk_execute": "выдайте владельцу ядра прямой EXECUTE на oracle_execute(name,text) и закройте доступ PUBLIC",
     "bulk_privilege": "проверьте права SELECT, INSERT и DELETE на foreign table",
-    "bulk_peer": "подтвердите новый или изменившийся маршрут записи через admin",
     "bulk_trigger": "сверьте активные триггеры DELETE на foreign table",
-    "bulk_remote_identity": "сверьте DB_UNIQUE_NAME, PDB и SESSION_USER Oracle с подтверждёнными значениями",
-    "bulk_remote_object": "сверьте OBJECT_ID и порядок настройки выделенной физической таблицы Oracle",
+    "bulk_remote_identity": "сверьте PDB с подтверждением сервера и проверьте пользователя Oracle-сессии",
+    "bulk_remote_object": "проверьте схему, имя и тип физической таблицы Oracle",
     "bulk_remote_privilege": "проверьте прямые Oracle SELECT, INSERT и DELETE у пользователя write mapping",
     "bulk_remote_trigger": "сверьте активные триггеры DELETE на физической таблице Oracle",
     "bulk_remote_cascade": "у цели есть входящий каскад Oracle DELETE или SET NULL",
     "bulk_remote_policy": "на физической таблице Oracle включена политика строк",
-    "bulk_remote_alias": "второй маршрут записи ведёт к выделенной таблице Oracle",
-    "bulk_remote_ambiguous": "сверьте неоднозначное назначение второго Oracle-маршрута",
     "bulk_remote": "подключитесь тем же mapping и проверьте таблицу Oracle, сведения словаря, права, "
                    "триггеры DELETE, входящие каскады и политики строк",
     "object_name": "проверьте полное имя и схему постоянного прикладного объекта",
@@ -279,7 +271,7 @@ def sql_issue(exc, stage, field=None):
         if cause:
             return Issue(cause[0], reason, cause[1], state)
     if stage == "oracle_bulk_delete":
-        oracle_code = re.search(r"\bORA-(2090[1-689]):", getattr(diag, "message_detail", None) or "")
+        oracle_code = re.search(r"\bORA-(2090[1-6]):", getattr(diag, "message_detail", None) or "")
         reason = _ORACLE_BULK[oracle_code[1]] if oracle_code else "bulk_remote"
         return Issue(stage, reason, field, state)
     return Issue(stage, "db_error", None if stage == "relations" else field, state)
