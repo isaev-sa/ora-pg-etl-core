@@ -42,7 +42,7 @@ class Cycles(unittest.TestCase):
             if pause:
                 self.paused.add(new.flow_id)
 
-    def run_db(self, op, flows, policy, connect, *, project, postgres, ids):
+    def run_db(self, op, flows, connect, *, project, postgres, ids):
         self.calls.append((op, project, postgres, ids))
         status = self.status.get((op, postgres), "committed" if op == "apply" else "ok")
         return (GroupResult(postgres, status, (), confirmed={f.table.id: demo_route(f) for f in flows if f.table.id in ids}),)
@@ -81,9 +81,10 @@ class Cycles(unittest.TestCase):
     def test_login_change_only_replaces_affected_generations(self):
         original = self.snapshot
         key = "billing__payments"
-        policy = tuple(replace(r, login_sha256="1" * 64)
-                       if r.env == "DEV" and r.postgres == "analytics" else r for r in original.policy)
-        changed = replace(original, policy=policy)
+        billing, crm = original.projects
+        flows = tuple(replace(f, planning=replace(f.planning, postgres_conn_id="updated"))
+                      if f.table.id == key else f for f in billing.flows)
+        changed = replace(original, projects=(replace(billing, flows=flows), crm))
         self.cycle()
         for snapshot in (changed, original):
             previous = self.memory.copy()

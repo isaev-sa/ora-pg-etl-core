@@ -46,7 +46,7 @@ def _connection_probe():
     previous = logging.root.manager.disable
     for backends, expected in (([bad], "failed"), ([bad, good], "ok")):
         with patch.object(model, "ensure_secrets_loaded", return_value=backends):
-            result, = database.run_groups("preview", snapshot.flows, snapshot.policy, admin._connect,
+            result, = database.run_groups("preview", snapshot.flows, admin._connect,
                                           project="crm", flow_id="crm__clients")
         assert result.status == expected and logging.root.manager.disable == previous
         assert "sd_marker" not in repr(result) + sink.getvalue()

@@ -28,6 +28,19 @@ class InstallSQL(unittest.TestCase):
             "Пересоберите etl/sql/install.sql командой python tools/build_install_sql.py",
         )
 
+    def test_core_has_no_oracle_dictionary_queries(self):
+        # Отдельные ALL_* доступны без GRANT. Успешный вызов на XE сам по себе
+        # не выявит такое обращение, в том числе внутри динамического SQL.
+        dags = installer.SQL.parent / "airflow_dags"
+        files = [*installer.SQL.rglob("*.sql"), *dags.rglob("*.py")]
+        forbidden = re.compile(
+            r'\boracle_key_catalog_|\b(?:FROM|JOIN)\s+"?(?:SYS"?\s*\.\s*"?|'
+            r'(?:ALL_|DBA_|USER_|V\$|GV\$))[A-Z0-9_$]+', re.I)
+        for file in files:
+            with self.subTest(file=file):
+                source = file.read_text(encoding="utf-8")
+                self.assertNotRegex(source, forbidden)
+
     def test_unchanged_definitions(self):
         # Вложенные строки, комментарии и COMMIT должны остаться частью исходных тел.
         source = "\n".join((installer.SQL / name).read_text(encoding="utf-8")

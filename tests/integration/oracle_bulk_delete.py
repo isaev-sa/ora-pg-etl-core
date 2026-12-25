@@ -28,12 +28,13 @@ def fixture():
     writer = oracle("select sys_context('USERENV','SESSION_USER') from dual;")
     assert writer.isidentifier()
     dictionaries = ("DBA_CONSTRAINTS", "DBA_TRIGGERS", "DBA_POLICIES")
-    missing = [view for view in dictionaries if not oracle_admin(f"""
-        SELECT privilege FROM dba_tab_privs WHERE owner='SYS' AND table_name='{view}'
-          AND grantee='{writer}' AND privilege='SELECT';
-    """)]
-    for view in missing:
-        oracle_admin(f"GRANT SELECT ON SYS.{view} TO {writer};")
+    for view in dictionaries:
+        try:
+            oracle(f"SELECT COUNT(*) FROM SYS.{view} WHERE 1=0;")
+        except AssertionError as error:
+            assert "ORA-00942" in str(error) or "ORA-01031" in str(error), error
+        else:
+            raise AssertionError(f"{writer} имеет доступ к SYS.{view}")
     direct_execute = """
         SELECT a.privilege_type
         FROM pg_depend d JOIN pg_extension e ON e.oid=d.refobjid
@@ -109,8 +110,6 @@ def fixture():
                         DROP TABLE "Bulk05Pair" PURGE;""")
         if extension_granted:
             pg(f"""SELECT format('REVOKE EXECUTE ON FUNCTION %s FROM %I', ({ext_sql}), :'owner') \\gexec""")
-        for view in missing:
-            oracle_admin(f"REVOKE SELECT ON SYS.{view} FROM {writer};")
 
 
 def rows(table):
@@ -241,7 +240,7 @@ def public_execute():
         pg(f'BEGIN; GRANT EXECUTE ON FUNCTION {function} TO :"owner"; {restore} COMMIT;')
 
 
-def rejects(writer):
+def rejects():
     rejected("etl_oracle_key", sql=f"UPDATE etl.table_config SET oracle_bulk_delete=false WHERE id='{BAG}';")
     rejected("etl_bulk_mode", sql=f"""
         UPDATE etl.table_config SET profile='State-full', write_mode='upsert', key_cols='{{id}}' WHERE id='{BAG}';
@@ -276,36 +275,7 @@ def rejects(writer):
             SELECT etl.confirm_oracle_target(id,target, :'ws', :'ora', 'BULK05_BAG') FROM etl.table_config WHERE id='{BAG}';
         """)
     rejected("ORA-02290", sql='INSERT INTO :"app".bulk05_src VALUES (-1,\'rejected\');')
-    for spec in ("BEFORE DELETE", "AFTER DELETE"):
-        level = "FOR EACH ROW" if spec == "BEFORE DELETE" else ""
-        schema = pg("SELECT :'ora';")
-        oracle_admin(f"""
-            CREATE TRIGGER {schema}.bulk05_trigger {spec} ON bulk05_bag {level}
-            BEGIN NULL; END;
-            /
-        """)
-        try:
-            rejected("ORA-20904")
-        finally:
-            oracle_admin(f"DROP TRIGGER {schema}.bulk05_trigger;")
-    oracle_admin(f"""
-        GRANT REFERENCES ON bulk05_simple TO SYSTEM;
-        CREATE TABLE system.bulk05_child(id NUMBER(9) REFERENCES {schema}.bulk05_simple(id) ON DELETE CASCADE);
-        INSERT INTO system.bulk05_child VALUES(1);
-        COMMIT;
-    """)
-    try:
-        assert oracle(f"""SELECT COUNT(*) FROM ALL_CONSTRAINTS
-                          WHERE owner='SYSTEM' AND table_name='BULK05_CHILD';""") == "0"
-        rejected("ORA-20905", flow=SIMPLE, table="bulk05_simple")
-        assert oracle_admin("SELECT id FROM system.bulk05_child;") == "1"
-    finally:
-        oracle_admin("DROP TABLE system.bulk05_child PURGE;")
-    oracle_admin(f"REVOKE SELECT ON SYS.DBA_CONSTRAINTS FROM {writer};")
-    try:
-        rejected("PL/SQL: ORA-00942")
-    finally:
-        oracle_admin(f"GRANT SELECT ON SYS.DBA_CONSTRAINTS TO {writer};")
+    schema = pg("SELECT :'ora';")
     oracle_admin(f"""
         CREATE TRIGGER {schema}.bulk05_trigger BEFORE INSERT ON bulk05_bag FOR EACH ROW
         BEGIN :NEW.label := 'changed'; END;
@@ -379,20 +349,15 @@ def row_method_without_execute():
 
 
 def scheduler_registration(writer):
-    """Два бесключевых приёмника одного сервера в обоих режимах политики."""
+    """Два бесключевых приёмника одного сервера в потоке из нового проекта."""
     from r11_airflow import ADMIN, CRM, DAGS, ROOT, parsed, probe, record, trigger, version, write
 
     if (ROOT / ".git").exists() or os.getenv("R11_DISPOSABLE") != str(ROOT):
         raise RuntimeError("Для проверки scheduler нужна одноразовая копия")
-    policy = DAGS / "ora_pg_etl/policy.json"
-    original = policy.read_text()
-    rules = json.loads(original)
-    template = next(r for r in rules if (r["project"], r["env"]) == ("crm", "DEV"))
     app, dst, server, schema = pg("SELECT :'app', :'dst', :'ws', :'ora';").split("|")
     project = "bulkprobe"
     root = DAGS / project
     assert not root.exists()
-    assert pg("SELECT count(*) FROM etl.oracle_server_identity") == "0"
     oracle_admin(f"""CREATE TABLE bulk05_twin(id NUMBER(9), label VARCHAR2(100));
                      GRANT SELECT, INSERT, DELETE ON bulk05_twin TO {writer};""")
     try:
@@ -403,42 +368,28 @@ def scheduler_registration(writer):
         flows.mkdir(parents=True)
         shutil.copytree(CRM.parent / "envs", flows.parent / "envs")
         shutil.copy(CRM.parents[1] / "dag_crm_etl.py", root / "etl/dag_bulkprobe_etl.py")
-        for mode in ("explicit", "current"):
-            rule = dict(template, project=project, sources=[app], targets=[dst])
-            if mode == "explicit":
-                rule.update(reads=[], writes=[
-                    dict(relation=f"{dst}.bulk05_{name}", server=server, schema=schema, table="BULK05_" + name.upper())
-                    for name in ("bag", "twin")])
-            else:
-                del rule["reads"], rule["writes"]
-            write(policy, json.dumps([*rules, rule]))
-            execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
-            ids = {}
-            for name in ("bag", "twin"):
-                key = f"{project}__{mode}_{name}"
-                ids[key] = name
-                write(flows / (key + ".yaml"), dict(postgres="dwh", direction="pg2oracle",
-                      source=app + ".bulk05_src", target=dst + ".bulk05_" + name, profile="State-replace",
-                      oracle_bulk_delete=True, schedule="0 6 * * *", timezone="UTC", enabled=True))
-            for key in ids:
-                version(key)
-                route = record(key)["route"]
-                assert (route.get("mode") == "current_fdw" if mode == "current" else
-                        (route["server"], route["system"], route["pdb"]) == (server, None, None))
-            parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
-            for operation in ("check", "apply"):
-                trigger(ADMIN, dict(project=project, operation=operation))
-            for key, name in ids.items():
-                oracle_admin(f"INSERT INTO bulk05_{name} VALUES(90,'before');\nCOMMIT;")
-                load(key, "bulk05_" + name, [[8, "new"]])
-                (flows / (key + ".yaml")).unlink()
-            # Два режима регистрируют разные ID и выполняют независимую загрузку.
-            print(mode, "sync, admin check/apply, два CALL и снимки Oracle OK", flush=True)
+        ids = {}
+        for name in ("bag", "twin"):
+            key = f"{project}__{name}"
+            ids[key] = name
+            write(flows / (key + ".yaml"), dict(postgres="dwh", direction="pg2oracle",
+                  source=app + ".bulk05_src", target=dst + ".bulk05_" + name, profile="State-replace",
+                  oracle_bulk_delete=True, schedule="0 6 * * *", timezone="UTC", enabled=True))
+        for key in ids:
+            version(key)
+            route = record(key)["route"]
+            assert (route["server"], route["schema"]) == (server, schema)
+        parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
+        for operation in ("check", "apply"):
+            trigger(ADMIN, dict(project=project, operation=operation))
+        for key, name in ids.items():
+            oracle_admin(f"INSERT INTO bulk05_{name} VALUES(90,'before');\nCOMMIT;")
+            load(key, "bulk05_" + name, [[8, "new"]])
+            (flows / (key + ".yaml")).unlink()
+        print("sync, admin check/apply, два CALL и снимки Oracle OK", flush=True)
     finally:
         if root.exists():
             shutil.rmtree(root)
-        write(policy, original)
-        execute("airflow", "bash", "/opt/airflow/lab.sh", "--policy-only")
         pg("""DELETE FROM etl.table_state WHERE id LIKE 'bulkprobe!_!_%' ESCAPE '!';
               DELETE FROM etl.table_config WHERE id LIKE 'bulkprobe!_!_%' ESCAPE '!';
               DROP FOREIGN TABLE IF EXISTS :"dst".bulk05_twin;""")
@@ -550,7 +501,7 @@ if __name__ == "__main__":
     with fixture() as writer:
         functional()
         effective_privileges(writer)
-        rejects(writer)
+        rejects()
         independent_writer_unavailable(writer)
         row_method_without_execute()
         concurrent_writer()

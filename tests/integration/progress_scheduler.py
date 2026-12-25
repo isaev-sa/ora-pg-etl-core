@@ -64,8 +64,6 @@ def _target_lock_reported(run, pid, blocker):
 
 def _first_attempt():
     with closing(_gate()) as conn, conn.cursor() as c:
-        c.execute("SELECT system_identifier::text FROM pg_control_system()")
-        assert c.fetchone() == (pg("SELECT system_identifier FROM pg_control_system();"),)
         c.execute("SELECT pg_advisory_xact_lock(4543564, 'crm.products'::regclass::oid::int)")
         blocker = conn.get_backend_pid()
         pause(PRODUCTS, False)

@@ -24,7 +24,7 @@ DAGS = ROOT / "etl/airflow_dags"
 sys.path.insert(0, str(DAGS))
 
 from ora_pg_etl.core.scripts.apply_config import _lock
-from ora_pg_etl.core.scripts.project_config import load_project, read_policy
+from ora_pg_etl.core.scripts.project_config import load_project
 from ora_pg_etl.core.scripts.project_db import read_session, run_groups
 
 
@@ -45,10 +45,7 @@ def _environment():
     verify_mounts(os.environ["LAB_SETUP"], airflow=False)
     version = oracle("select version_full from product_component_version where product like 'Oracle Database%';")
     assert version.startswith("21.") and pg("SHOW server_version_num;") == "170005"
-    cluster = pg("SELECT system_identifier FROM pg_catalog.pg_control_system();")
-    policy = tuple(replace(rule, installation=cluster) for rule in read_policy(DAGS)
-                   if rule.env == "DEV" and rule.project == "billing")
-    clients, balances, payments = load_project("billing", "DEV", DAGS / "billing/etl/config", policy=policy)
+    clients, balances, payments = load_project("billing", "DEV", DAGS / "billing/etl/config")
     # Только тестовый пароль текущего стенда. Не включаем получение реквизитов в замеры.
     password = execute("postgres", "printenv", "SINGLE_PASS")
     routes = {"pg_dwh_dev": "dwh", "pg_analytics_dev": "analytics"}
@@ -62,7 +59,7 @@ def _environment():
         (balances, "SELECT id FROM oracle_billing.balances", []),
         (payments, "SELECT payment_id FROM oracle_billing.payments ORDER BY payment_id", [(21,), (22,)]),
     ):
-        with read_session(flow, policy, connect)() as cur:
+        with read_session(flow, connect)() as cur:
             cur.execute(query)
             assert cur.fetchall() == expected
             cur.execute("""
@@ -72,11 +69,11 @@ def _environment():
                 FROM etl.core_version
             """)
             release, revision, owner, extension, work_mem, zone = cur.fetchone()
-            assert (release, revision, owner) == ("0.11.1", 10, "airflow_fdw") and extension
+            assert (release, revision, owner) == ("0.13.0", 11, "airflow_fdw") and extension
             _log("preflight", flow=flow.table.id, oracle=version, postgres="17.5", oracle_fdw=extension,
                  python=sys.version.split()[0], release=release, revision=revision, owner=owner,
                  work_mem=work_mem, time_zone=zone, rows=len(expected))
-    return (clients, payments, balances), policy, connect
+    return (clients, payments, balances), connect
 
 
 @contextmanager
@@ -110,7 +107,7 @@ def _oracle_counters():
     return tuple(map(int, values.split("|")))
 
 
-def _sample(operation, flows, policy, connect):
+def _sample(operation, flows, connect):
     counts = Counter(connections=0, execute=0, explain=0)
 
     class Counted(cursor):
@@ -127,19 +124,19 @@ def _sample(operation, flows, policy, connect):
         return conn
 
     start = perf_counter_ns()
-    result = run_groups(operation, flows, policy, counted, project="billing")
+    result = run_groups(operation, flows, counted, project="billing")
     elapsed = (perf_counter_ns() - start) / 1_000_000
     return result, counts, elapsed
 
 
-def _measure(clients, policy, connect, cur):
+def _measure(clients, connect, cur):
     # Три State-full с общей локальной целью и PK(id). Без by_key_period вложенного EXPLAIN нет.
     good = tuple(_flow(clients, "bench_" + name) for name in ("a", "b", "c"))
     bad = (good[0], _flow(clients, "bench_b", source="oracle_billing.sd_absent"),
            _flow(clients, "bench_c", key_cols=("label",)))
     ids = [f.table.id for f in good]
     assert not _snapshot(cur, good), "Требуется новая копия без регистраций замера"
-    first = run_groups("apply", good, policy, connect, project="billing")
+    first = run_groups("apply", good, connect, project="billing")
     assert all(r.status == "committed" for r in first) and len(_snapshot(cur, good)) == 3
 
     for flows, case in ((good, "ok"), (bad, "errors")):
@@ -155,7 +152,7 @@ def _measure(clients, policy, connect, cur):
                 before = _snapshot(cur, good)
                 if iteration == 1:
                     parse, executions = _oracle_counters()
-                result, counts, ms = _sample(op, flows, policy, connect)
+                result, counts, ms = _sample(op, flows, connect)
                 assert result[0].ok and [r.status for r in result[1:]] == [expected] * 2, (case, op, result)
                 if op == "check":
                     assert {key for r in result for key in r.failed_ids} == (set() if flows == good else set(ids[1:]))
@@ -247,17 +244,17 @@ def _fixtures():
     """)
 
 
-def _run(op, flows, policy, connect):
+def _run(op, flows, connect):
     # Не копируем ошибку проверки в отчёт, даже если маркер появился в traceback.
     output = StringIO()
     with redirect_stdout(output), redirect_stderr(output):
         try:
-            results = run_groups(op, flows, policy, connect, project="billing")
+            results = run_groups(op, flows, connect, project="billing")
         except Exception:
             traceback.print_exc(file=output)
             results = ()
     text = (output.getvalue() + repr(results)).lower()
-    assert "sd_marker" not in text, "Маркер из данных, политики, SQL или исключения попал в вывод"
+    assert "sd_marker" not in text, "Маркер из данных, SQL или исключения попал в вывод"
     assert results, "run_groups прервался без отчёта"
     if op in ("preview", "check"):
         assert "commit" not in text
@@ -277,65 +274,41 @@ def _expect(result, op, status, *issues):
          checks=[(f.table.id if f else "группа", *parts) for f, *parts in issues])
 
 
-def _catalog(clients, balances, policy, connect, cur):
+def _catalog(clients, balances, connect, cur):
     # Одна и та же foreign table сначала проходит регистрацию. После смены
-    # ограничений в политике расхождение обнаруживается только под SAVEPOINT.
+    # ограничений в YAML расхождение обнаруживается только под SAVEPOINT.
     binding = _flow(clients, "binding")
     original = _flow(clients, "missing")
     healthy = _flow(balances, "export")
     flows = (binding, original, healthy)
-    for first in _run("apply", flows, policy, connect):
+    for first in _run("apply", flows, connect):
         _expect(first, "apply", "committed")
     before = _snapshot(cur, flows)
     assert len(before) == 3 and any(row[4] for row in before)
     for op in ("preview", "apply", "check"):
-        for result in _run(op, flows, policy, connect):
+        for result in _run(op, flows, connect):
             _expect(result, op, "committed" if op == "apply" else "ok")
         assert _snapshot(cur, flows) == before
 
-    wrong_read = tuple(replace(rule, reads=(replace(rule.reads[0], table="SD_MARKER_POLICY"),))
-                       if rule.database == "dwh" and rule.project == clients.project else rule for rule in policy)
     missing = _flow(clients, "missing", source="oracle_billing.sd_absent")
-    for pair in ((binding, missing), (missing, binding)):
-        for op in ("preview", "apply", "check"):
-            *failed, passed = _run(op, (*pair, healthy), wrong_read, connect)
-            _expect(passed, op, "committed" if op == "apply" else "ok")
-            issues = [(binding, "source", "привязка Oracle", "Сверьте"),
-                      (missing, "source", "объект отсутствует", "Проверьте")]
-            if op == "check":
-                issues.extend((f, "pushdown", "не проверялся", "повторите") for f in pair)
-                assert not any(m.startswith(healthy.table.id) and "pushdown" in m for m in passed.messages)
-            for flow, result in zip(pair, failed, strict=True):
-                _expect(result, op, "rolled_back" if op == "apply" else "failed", *(v for v in issues if v[0] == flow))
-            assert _snapshot(cur, flows) == before
-
-    wrong_write = tuple(replace(rule, writes=(replace(rule.writes[0], table="SD_MARKER_POLICY"),))
-                        if rule.database == "dwh" else rule for rule in policy)
-    result, = _run("apply", [healthy], wrong_write, connect)
-    _expect(result, "apply", "rolled_back", (healthy, "target", "привязка Oracle", "Сверьте"))
-    assert _snapshot(cur, flows) == before
-
     cur.execute("UPDATE etl.table_config SET load_cols=ARRAY['id','sd_marker_row'] WHERE id=%s",
                 (original.table.id,))
-    left, result, right = _run("check", flows, policy, connect)
+    left, result, right = _run("check", flows, connect)
     assert left.ok and right.ok
     _expect(result, "check", "failed", (original, "registration", "поле load_cols отличается", "Сверьте"))
     cur.execute("INSERT INTO etl.table_state(id) VALUES (%s)", (binding.table.id,))
     changed = _flow(clients, "binding", source="filter_billing.clients")
-    changed_result, absent = _run("apply", [changed, missing], policy, connect)
+    changed_result, absent = _run("apply", [changed, missing], connect)
     _expect(changed_result, "apply", "rolled_back", (changed, "state", "нельзя менять source", "новый ID"))
     _expect(absent, "apply", "rolled_back", (missing, "source", "объект отсутствует"))
 
 
-def _objects(clients, balances, policy, connect, cur):
-    policy = tuple(replace(rule, targets=(*rule.targets, "sd_closed")) for rule in policy)
+def _objects(clients, balances, connect, cur):
     state = "SQLSTATE P0001"
     cases = [
         (_flow(clients, "kind", source="billing.sd_sequence"), "source", "тип объекта", "Проверьте"),
         (_flow(clients, "usage", target="sd_closed.clients"), "target", "USAGE", "схему"),
         (_flow(clients, "insert", target="billing.sd_insert"), "target", "INSERT"),
-        (_flow(clients, "view", source="oracle_billing.sd_untrusted"), "source", "filter_schemas", state),
-        (_flow(clients, "server", source="oracle_billing.balances"), "source", "сервер FDW", state),
         (_flow(clients, "mapping", source="filter_billing.sd_mapping"), "source", "USER MAPPING", state),
         (_flow(balances, "local", source="billing.sd_local"), "source", "локальная таблица", state),
         (_flow(clients, "types", target="billing.sd_types"), "load_cols", "при вставке", "SQLSTATE 42804"),
@@ -349,60 +322,61 @@ def _objects(clients, balances, policy, connect, cur):
                retention_interval="7 days"), "retention", "retention_col", "date", state),
     ]
     flows = [flow for flow, *_ in cases]
-    results = _run("apply", flows, policy, connect)
+    results = _run("apply", flows, connect)
     for result, case in zip(results, cases, strict=True):
         _expect(result, "apply", "rolled_back", case)
     for msg in (m for result in results for m in result.messages):
-        if msg.startswith("billing__sd_mapping "):
-            assert "filter_schemas" not in msg
         if msg.startswith("billing__sd_local "):
             assert " / target " not in msg and " / pushdown " not in msg
     assert not _snapshot(cur, flows)
+    for name, source in (("view", "oracle_billing.sd_untrusted"), ("server", "oracle_billing.balances")):
+        result, = _run("preview", [_flow(clients, name, source=source)], connect)
+        _expect(result, "preview", "ok")
 
 
-def _plans(clients, policy, connect, cur):
+def _plans(clients, connect, cur):
     keys = _flow(clients, "plan", profile="State-incremental", load_mode="incremental",
                  watermark_col="updated_at", source="filter_billing.sd_plan", target="billing.sd_plan",
                  delete_check_mode="by_key_period", delete_check_col="updated_at", delete_check_interval="7 days")
-    rejected, = _run("apply", [keys], policy, connect)
+    rejected, = _run("apply", [keys], connect)
     _expect(rejected, "apply", "rolled_back", (keys, "delete_check", "ключ", "Oracle query", "SQLSTATE P0001"))
     assert not _snapshot(cur, [keys])
 
     # Сам EXPLAIN завершился ошибкой. Содержимое плана в этом случае неизвестно.
     for name, state in (("plan_error", "P0001"), ("plan_division", "22012")):
         broken = _flow(keys, name, source=f"filter_billing.sd_{name}")
-        failed, = _run("apply", [broken], policy, connect)
+        failed, = _run("apply", [broken], connect)
         _expect(failed, "apply", "rolled_back", (broken, "delete_check", "план", "Проверьте", f"SQLSTATE {state}"))
         message, = failed.messages
         assert all(word not in message.lower() for word in ("pk", "unique", "передач", "oracle query"))
         assert not _snapshot(cur, [broken])
 
     view = _flow(clients, "cte", source="filter_billing.sd_marker_query")
-    preview, = _run("preview", [view], policy, connect)
+    preview, = _run("preview", [view], connect)
     _expect(preview, "preview", "ok")
     assert not _snapshot(cur, [view])
-    committed, = _run("apply", [view], policy, connect)
+    committed, = _run("apply", [view], connect)
     _expect(committed, "apply", "committed")
     registered = _snapshot(cur, [view])
     assert len(registered) == 1
     for _ in range(2):
-        result, = _run("check", [view], policy, connect)
+        result, = _run("check", [view], connect)
         _expect(result, "check", "failed", (view, "pushdown", "WITH", "простой SELECT"))
         assert _snapshot(cur, [view]) == registered
 
 
-def _rollback(clients, payments, policy, connect, cur):
+def _rollback(clients, payments, connect, cur):
     prior = _flow(clients, "prior", enabled=False)
     second = _flow(clients, "write")
     neighbor = _flow(payments, "neighbor")
-    initial, = _run("apply", [prior], policy, connect)
+    initial, = _run("apply", [prior], connect)
     _expect(initial, "apply", "committed")
     previous = _snapshot(cur, [prior, second])
     assert len(previous) == 1 and previous[0][2]["enabled"] is False
     with _observer(neighbor, connect) as other:
         assert not _snapshot(other, [neighbor])
         # Сначала COMMIT другой БД, затем ошибка второй записи в dwh.
-        success, local, failure = _run("apply", [neighbor, _flow(clients, "prior"), second], policy, connect)
+        success, local, failure = _run("apply", [neighbor, _flow(clients, "prior"), second], connect)
         assert (success.postgres, failure.postgres) == ("analytics", "dwh")
         _expect(success, "apply", "committed")
         _expect(failure, "apply", "rolled_back", (second, "registration", "Проверьте", "SQLSTATE P0001"))
@@ -410,37 +384,26 @@ def _rollback(clients, payments, policy, connect, cur):
         assert local.ok and _snapshot(cur, [prior])[0][2]["enabled"]
         assert not _snapshot(cur, [second])
         assert len(_snapshot(other, [neighbor])) == 1
-        checked, = _run("check", [neighbor], policy, connect)
+        checked, = _run("check", [neighbor], connect)
         _expect(checked, "check", "ok")
     _log("rollback_verified", dwh="one committed, one rolled back", analytics="committed")
 
 
-def _session(clients, policy, connect):
+def _session(clients, connect):
     flows = [_flow(clients, name) for name in ("one", "two")]
-    opened = []
-
-    def wrong_database(conn_id):
-        opened.append(conn_id)
-        return connect("pg_analytics_dev")
-
     def unavailable(conn_id):
         raise psycopg2.OperationalError("sd_marker_connect")
 
-    for factory in (wrong_database, unavailable):
-        for flow, result in zip(flows, _run("check", flows, policy, factory), strict=True):
-            assert result.status == "failed"
-            assert all(m.startswith(f"{flow.table.id} — check / session") for m in result.messages)
-    assert opened == [clients.planning.postgres_conn_id] * 2
-    for result in _run("apply", flows, (), wrong_database):
-        _expect(result, "apply", "rejected", (None, "policy", "правил"))
-    assert len(opened) == 2
+    for flow, result in zip(flows, _run("check", flows, unavailable), strict=True):
+        assert result.status == "failed"
+        assert all(m.startswith(f"{flow.table.id} — check / session") for m in result.messages)
 
 
-def _direct_update(clients, policy, connect, cur):
+def _direct_update(clients, connect, cur):
     # Прямая запись уже держит строку при входе в триггер. Если она ждёт
     # регистрации, следующий UPSERT в этой регистрации попадёт во взаимоблокировку.
     flow = _flow(clients, "direct")
-    committed, = _run("apply", [flow], policy, connect)
+    committed, = _run("apply", [flow], connect)
     assert committed.ok
     key = flow.table.id
     before = _snapshot(cur, [flow])
@@ -466,11 +429,11 @@ def _direct_update(clients, policy, connect, cur):
     _log("direct_update", status="55P03", upsert="committed")
 
 
-def _transactions(clients, policy, connect, cur):
+def _transactions(clients, connect, cur):
     flow = _flow(clients, "uncertain")
     with _observer(flow, connect) as lock:
         lock.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (flow.table.id,))
-        busy, = _run("apply", [flow], policy, connect)
+        busy, = _run("apply", [flow], connect)
         assert busy.status == "busy" and "Дождитесь" in busy.messages[0] and flow.table.id in busy.messages[0]
         assert not _snapshot(cur, [flow])
 
@@ -489,25 +452,25 @@ def _transactions(clients, policy, connect, cur):
         conn = connect(conn_id)
         return LostResponse(conn) if conn_id == flow.planning.postgres_conn_id else conn
 
-    uncertain, = _run("apply", [flow], policy, lose_response)
+    uncertain, = _run("apply", [flow], lose_response)
     assert uncertain.status == "unknown" and "COMMIT" in uncertain.messages[0] and flow.table.id in uncertain.messages[0]
     committed = _snapshot(cur, [flow])
     assert len(committed) == 1
-    checked, = _run("check", [flow], policy, connect)
+    checked, = _run("check", [flow], connect)
     _expect(checked, "check", "ok")
     assert _snapshot(cur, [flow]) == committed
 
 
-def _cases(templates, policy, connect, cur):
+def _cases(templates, connect, cur):
     clients, payments, balances = templates
     _fixtures()
-    _catalog(clients, balances, policy, connect, cur)
-    _objects(clients, balances, policy, connect, cur)
-    _plans(clients, policy, connect, cur)
-    _rollback(clients, payments, policy, connect, cur)
-    _session(clients, policy, connect)
-    _direct_update(clients, policy, connect, cur)
-    _transactions(clients, policy, connect, cur)
+    _catalog(clients, balances, connect, cur)
+    _objects(clients, balances, connect, cur)
+    _plans(clients, connect, cur)
+    _rollback(clients, payments, connect, cur)
+    _session(clients, connect)
+    _direct_update(clients, connect, cur)
+    _transactions(clients, connect, cur)
     _log("completed")
 
 
@@ -517,12 +480,12 @@ def main():
     parser.add_argument("--xe", action="store_true", required=True)
     parser.add_argument("--measure", action="store_true", help="измерить три операции на одной группе")
     args = parser.parse_args()
-    templates, policy, connect = _environment()
+    templates, connect = _environment()
     with _observer(templates[0], connect) as cur:
         if args.measure:
-            _measure(templates[0], policy, connect, cur)
+            _measure(templates[0], connect, cur)
         else:
-            _cases(templates, policy, connect, cur)
+            _cases(templates, connect, cur)
 
 
 if __name__ == "__main__":

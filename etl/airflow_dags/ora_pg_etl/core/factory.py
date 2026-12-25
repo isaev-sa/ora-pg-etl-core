@@ -42,8 +42,8 @@ def _execute_load(*, project, flow_id, config_dir, ti):
         guard = Guard(flow.env, table.id, run.run_id, ti.try_number)
         run_load(connect, guard=guard, flow_id=table.id, profile=table.profile,
                  base_direction=table.direction, dag_run=run, before_call=before_call,
-                 verify_session=lambda cursor: runtime.verify_runner(cursor, route.grant))
-    except (runtime.ConfigError, runtime.access.PolicyError, LoadStopped) as exc:
+                 verify_session=runtime.verify_runner)
+    except (runtime.ConfigError, runtime.access.RouteError, LoadStopped) as exc:
         raise AirflowFailException(str(exc)) from None
     except Exception as exc:
         # Сообщение SQL после отката сохраняет etl.log_load_error. В журнал

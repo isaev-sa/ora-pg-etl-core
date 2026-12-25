@@ -18,17 +18,14 @@ DAGS = Path(__file__).resolve().parents[2] / "etl/airflow_dags"
 KEY = "billing__payments"
 LOGIN = "airflow_fdw"
 VERSION = (LOGIN, True)
-POLICY = runtime.config.read_policy(DAGS)
-
-
 def _analytics(env):
-    return next(rule for rule in POLICY if rule.env == env and rule.postgres == "analytics")
+    return runtime.access.Connection("billing", "pg_analytics_" + env.lower())
 
 
 def _session(rule, login, *rows):
     connection = MagicMock()
     cursor = connection.cursor.return_value.__enter__.return_value
-    cursor.fetchone.side_effect = [(*rule.identity, login, login), *rows]
+    cursor.fetchone.side_effect = [(login, login), *rows]
     return connection, cursor
 
 
@@ -41,8 +38,8 @@ def _single(*extra, allowed=True):
 class Registration(unittest.TestCase):
     def test_substituted_connections_stop_before_owner(self):
         rule = _analytics("STAGE")
-        facts = (*rule.identity, LOGIN, LOGIN)
-        for i in range(4):
+        facts = (LOGIN, LOGIN)
+        for i in range(2):
             wrong, cur = _single()
             cur.fetchone.side_effect = [(*facts[:i], "private", *facts[i+1:])]
             connect = Mock(return_value=wrong)
@@ -147,18 +144,17 @@ class Operations(unittest.TestCase):
 
     def test_pending_attempt_prevents_registration_of_changed_configuration(self):
         self.marker.return_value = {"attempt_id": "a" * 32}
-        old = replace(runtime.candidate(self.flow, self.snapshot.policy, demo_route(self.flow)), phase="ready", registration="1" * 64)
+        old = replace(runtime.candidate(self.flow, demo_route(self.flow)), phase="ready", registration="1" * 64)
         self.assertEqual(self.process(old).status, "busy")
         (before, after), = self.transitions
         self.assertEqual(before, old)
         self.assertEqual(after.phase, "pending")
-        self.assertEqual(after.database, old.database)
         self.assertNotEqual(after.generation, old.generation)
         self.connect.assert_not_called()
         self.plan.assert_not_called()
 
     def test_manual_apply_can_repair_confirmed_drift_after_unknown(self):
-        old = replace(runtime.candidate(self.flow, self.snapshot.policy, demo_route(self.flow)), phase="unknown")
+        old = replace(runtime.candidate(self.flow, demo_route(self.flow)), phase="unknown")
         responses = [
             (project_db.GroupResult("analytics", "failed", (), (KEY,)),),
             (project_db.GroupResult("analytics", "committed", ()),),
@@ -173,7 +169,7 @@ class Operations(unittest.TestCase):
 
     def test_failed_uncertain_check_keeps_original_generation(self):
         flow = next(f for f in self.snapshot.flows if f.table.id == "crm__export_results")
-        uncertain = runtime.candidate(flow, self.snapshot.policy, demo_route(flow))
+        uncertain = runtime.candidate(flow, demo_route(flow))
         failure = project_db.GroupResult("dwh", "failed", ())
         for phase in ("unknown", "applying"):
             held = replace(uncertain, phase=phase)
@@ -192,7 +188,7 @@ class Operations(unittest.TestCase):
                     transition.assert_not_called()
 
     def test_wrong_mode_revokes_only_existing_approval(self):
-        old = replace(runtime.candidate(self.flow, self.snapshot.policy, demo_route(self.flow)), phase="ready")
+        old = replace(runtime.candidate(self.flow, demo_route(self.flow)), phase="ready")
         wrong, cur = _single()
         cur.fetchall.side_effect = [[("split", LOGIN, "runner", LOGIN, True)]]
         self.connect.side_effect = [wrong]
@@ -201,7 +197,7 @@ class Operations(unittest.TestCase):
         self.plan.assert_not_called()
 
     def test_single_admin_reads_held_attempt_in_read_only_session(self):
-        record = replace(runtime.candidate(self.flow, self.snapshot.policy, demo_route(self.flow)), phase="blocked")
+        record = replace(runtime.candidate(self.flow, demo_route(self.flow)), phase="blocked")
         conn, cursor = _single(("on",), (None, []))
         conf = dict(operation="reconcile_status", project="billing", flow_id=KEY)
         with patch.object(runtime, "records", return_value={KEY: record}):

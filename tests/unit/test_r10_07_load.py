@@ -21,8 +21,8 @@ LOG = "CALL etl.log_load_error(%s, %s, %s, %s, %s, %s)"
 SESSION = dict(isolation_level="READ COMMITTED", autocommit=False)
 CLIENT = "crm__clients"
 EXPORT = "crm__export_results"
-FACTS = ("7400000000000000001", "dwh", "airflow_fdw", "airflow_fdw")
-SINGLE = ("7400000000000000002", "analytics", "airflow_fdw", "airflow_fdw")
+FACTS = ("airflow_fdw", "airflow_fdw")
+SINGLE = ("airflow_fdw", "airflow_fdw")
 
 
 class Stopped(Exception):
@@ -33,7 +33,7 @@ def connection(facts=FACTS, *, allowed=True):
     conn = Mock()
     conn.cursor.return_value.fetchone.side_effect = [facts, (allowed, None)]
     if facts:
-        conn.cursor.return_value.fetchall.return_value = [(facts[2], True)]
+        conn.cursor.return_value.fetchall.return_value = [(facts[0], True)]
     return conn
 
 
@@ -77,7 +77,7 @@ class Factory(unittest.TestCase):
         directory = self.root / project / "etl/config"
         snapshot = self.runtime.parse_projects(self.root, only=project)
         self.records.return_value = {
-            f.table.id: replace(self.runtime.candidate(f, snapshot.policy, demo_route(f)), phase="ready")
+            f.table.id: replace(self.runtime.candidate(f, demo_route(f)), phase="ready")
             for f in snapshot.flows
         }
         self.operator.reset_mock()
@@ -94,7 +94,7 @@ class Factory(unittest.TestCase):
         self.prepare()
         old = self.records.return_value[CLIENT]
         for change in (dict(phase="pending"), dict(generation="b"*32), dict(registration=""),
-                       dict(database="b"*64), dict(env="STAGE"), dict(flow_id=EXPORT)):
+                       dict(env="STAGE"), dict(flow_id=EXPORT)):
             self.records.return_value[CLIENT] = replace(old, **change)
             with self.assertRaises(Stopped):
                 self.execute()
@@ -141,7 +141,7 @@ class Factory(unittest.TestCase):
     def test_second_database(self):
         self.variable.return_value = "PROD"
         self.prepare("billing__payments", project="billing")
-        self.connect.return_value = connection(("7400000000000000003", "analytics", "airflow_fdw", "airflow_fdw"))
+        self.connect.return_value = connection(FACTS)
         self.execute()
         self.guard_cls.assert_called_once_with("PROD", "billing__payments", "run", 2)
         self.hook.assert_called_once_with(postgres_conn_id="pg_analytics_prod")
@@ -210,7 +210,7 @@ class Factory(unittest.TestCase):
     def test_old_or_inconsistent_version_with_same_owner(self):
         self.variable.return_value = "STAGE"
         self.prepare("billing__payments", project="billing")
-        owner = SINGLE[2]
+        owner = SINGLE[0]
         version = (owner, True)
         for rows in ([], [version, version], [("other", True)], [(owner, False)],
                      [("split", owner, "runner", True)], [("single", owner, owner, True)]):
@@ -233,7 +233,7 @@ class Factory(unittest.TestCase):
         self.connect.side_effect = [first, journal]
         with self.assertLogs("ora_pg_etl.core.etl_load") as messages, self.assertRaisesRegex(Stopped, "COMMIT"):
             self.execute()
-        self.assertIn("PolicyError", messages.output[0])
+        self.assertIn("RouteError", messages.output[0])
         self.assertNotIn("private", messages.output[0])
         self.assertEqual(journal.cursor.return_value.execute.call_args_list,
                          [call(self.probe), call(self.executor)])
@@ -303,16 +303,16 @@ class Factory(unittest.TestCase):
 
     def test_wrong_session_before_call(self):
         self.prepare()
-        for index in range(4):
+        for index in range(2):
             facts = list(FACTS)
-            facts[index] = SINGLE[0] if index == 0 else "other"
+            facts[index] = "other"
             conn = self.connect.return_value = connection(tuple(facts))
-            with self.subTest(index=index), self.assertRaisesRegex(Stopped, "БД или роли"):
+            with self.subTest(index=index), self.assertRaisesRegex(Stopped, "вход владельца"):
                 self.execute()
             self.assertEqual(conn.mock_calls, [
                 call.set_session(**SESSION), call.cursor(), call.cursor().execute(self.probe),
                 call.cursor().fetchone(), call.cursor().close(), call.close()])
-        self.assertEqual(self.connect.call_count, 4)
+        self.assertEqual(self.connect.call_count, 2)
         self.guard.hold.assert_not_called()
 
     def test_rollback_same_route_and_effective_direction(self):
@@ -351,7 +351,7 @@ class Factory(unittest.TestCase):
                 with self.assertRaises(Stopped if unknown else RuntimeError):
                     self.execute()
                 status = "unknown" if unknown else "error"
-                self.assertIn(f"Запись {status} в etl.run_log не подтверждена (PolicyError)", logs.output[0])
+                self.assertIn(f"Запись {status} в etl.run_log не подтверждена (RouteError)", logs.output[0])
             second.cursor.return_value.execute.assert_called_once_with(self.probe)
             second.commit.assert_not_called()
             second.cursor.return_value.close.assert_called_once_with()

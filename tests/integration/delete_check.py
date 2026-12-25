@@ -162,8 +162,10 @@ def guards():
                                          :'ws', :'ora', 'KEYED_DST');
         RESET ROLE;
     """
+    before = target("out_case"), state("out_case")
     error = pg(attempt("out_case", "by_key_full", setup=alias), failure=True)
-    assert "отдельного приёмника" in error, error
+    assert "общую foreign table для одного назначения Oracle" in error, error
+    assert (target("out_case"), state("out_case")) == before
     print("second foreign table on the same Oracle receiver rejected")
     for ddl in (
         'CREATE RULE skip_delete AS ON DELETE TO :"app".keyed_dst DO INSTEAD NOTHING;',

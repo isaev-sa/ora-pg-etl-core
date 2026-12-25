@@ -70,12 +70,13 @@ def _plan(cur, tables, grants, *, dry_run):
         # ALTER FOREIGN TABLE меняет удалённый объект без смены OID.
         # Без прежней привязки перенос watermark тоже нельзя обосновать.
         # Допуск VIEW можно восстановить при прежнем OID и том же приёмнике.
-        if not issues and bindings[key] and bindings[key].reason == "binding_mismatch":
-            issues.append(Issue("state", "state_binding", "target"))
         before = (previous.get(key) or {}).get("registered_route")
+        legacy_local = before and before.get("mode") == "current_fdw"
+        if not issues and not legacy_local and bindings[key] and bindings[key].reason == "binding_mismatch":
+            issues.append(Issue("state", "state_binding", "target"))
         after = row.get("registered_route")
-        if before and after and not grants[key].rule.current_fdw and any(before.get(k) != after.get(k) for k in (
-                "oid", "relation", "server", "server_oid", "endpoint", "schema", "table")):
+        if before and after and not legacy_local and any(k in before and before[k] != after.get(k) for k in (
+                "oid", "relation", "server", "server_oid", "endpoint", "schema", "table", "mapping", "mapping_role")):
             field = "source" if row["direction"] == "oracle2pg" else "target"
             issues.append(Issue("state", "state_binding", field))
         if issues:
@@ -153,12 +154,11 @@ def _confirm(cur, projects, grants):
     # привязки возможно даже при полном совпадении полей table_config.
     for key, project in projects.items():
         grant = grants[key]
-        target = project.row["target"]
-        confirm = grant.direction == "pg2oracle" and not grant.rule.current_fdw
+        confirm = grant.direction == "pg2oracle"
         with sql_stage("binding", "target" if confirm else None, flow_id=key):
             if confirm:
                 cur.execute("SELECT etl.confirm_oracle_target(%s, %s::oid, %s, %s, %s)",
-                            (key, *expected_binding(grant, target)))
+                            (key, *expected_binding(project.row)))
             else:
                 cur.execute("DELETE FROM etl.oracle_bindings WHERE id = %s", (key,))
     for key, project in projects.items():

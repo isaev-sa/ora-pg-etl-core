@@ -8,7 +8,7 @@ import re
 
 from yaml.nodes import MappingNode, Node
 
-from . import config, access_policy as access
+from . import config, routes as access
 from .config import ConfigError, Planning, TableConfig
 from .diagnostics import Issue, message
 
@@ -41,12 +41,6 @@ class Rejection:
     postgres: str
     flow_id: str | None
     issue: Issue
-
-
-def confirmed_database(policy, project, env, postgres):
-    """Возвращает логическое имя только из правила этой среды и проекта."""
-    return next((rule.postgres for rule in policy
-                 if (rule.project, rule.env, rule.postgres) == (project, env, postgres)), "metadata")
 
 
 def diagnostic_id(project, flow_id):
@@ -125,7 +119,7 @@ def _connection(settings: Node, where: str) -> str:
     return value.value
 
 
-def _load(project, env, directory, policy, errors, rejections, names):
+def _load(project, env, directory, errors, rejections, names):
     folder, env_path = _paths(project, env, directory)
     document = _mapping(config._compose(env_path), str(env_path), ("postgres", "integrations"))
     if "integrations" in document:
@@ -136,10 +130,8 @@ def _load(project, env, directory, policy, errors, rejections, names):
         where = f"{env_path}: postgres.{alias}"
         try:
             conn = _connection(settings, where)
-            if policy is not None:
-                access.connection_rule(policy, project=project, env=env, postgres=alias, conn_id=conn)
             connections[alias] = conn
-        except (ConfigError, access.PolicyError) as exc:
+        except (ConfigError, access.RouteError) as exc:
             denied[alias] = f"{where}: {exc}"
 
     # Сначала завершаем перечисление. Сбой iterdir не подтверждает удаления.
@@ -162,7 +154,7 @@ def _load(project, env, directory, policy, errors, rejections, names):
             alias = values.pop("postgres")
             used.add(alias)
             if alias not in connections:
-                issue = Issue("policy", "policy_connection")
+                issue = Issue("config", "connection")
                 raise ConfigError(f"{where}: " + denied.get(alias, f"{env_path}: postgres: неизвестная БД"))
             local = []
             values.update(id=key, postgres_conn_id=connections[alias])
@@ -172,12 +164,12 @@ def _load(project, env, directory, policy, errors, rejections, names):
             result.append(ProjectIntegration(project, env, flow.table, flow.planning, alias, dag))
         except (ConfigError, OSError, RuntimeError) as exc:
             errors.append(str(exc) if isinstance(exc, ConfigError) else f"{path}: ошибка чтения")
-            database = confirmed_database(policy or (), project, env, alias)
+            database = alias if alias in databases else "metadata"
             rejections.append(Rejection(database, key, issue))
     for alias in sorted(denied.keys() - used):
         errors.append(denied[alias])
-        database = confirmed_database(policy or (), project, env, alias)
-        rejections.append(Rejection(database, None, Issue("policy", "policy_connection")))
+        database = alias if alias in databases else "metadata"
+        rejections.append(Rejection(database, None, Issue("config", "connection")))
     return tuple(result)
 
 
@@ -185,12 +177,11 @@ def _label(value: str) -> str:
     return repr(value) if isinstance(value, str) and _NAME.fullmatch(value) else "<недопустимое имя>"
 
 
-def load_project(project: str, env: str, config_dir: str | Path, *, policy=None) -> tuple[ProjectIntegration, ...]:
+def load_project(project: str, env: str, config_dir: str | Path) -> tuple[ProjectIntegration, ...]:
     """Читает <project>/etl/config и файл указанной среды в порядке имён файлов.
 
     Включает отключённые потоки. При ошибках пути, YAML, имён или настроек
-    вызывает ConfigError без частичного результата. При передаче политики
-    сверяет все подключения, включая БД без потоков. Права потоков проверяет grant_for.
+    вызывает ConfigError без частичного результата.
     """
     context = f"проект {_label(project)}, среда {_label(env)}"
     try:
@@ -199,7 +190,7 @@ def load_project(project: str, env: str, config_dir: str | Path, *, policy=None)
         raise ConfigError(f"{context}: config_dir: требуется путь") from None
     try:
         errors = []
-        rows = _load(project, env, directory, policy, errors, [], [])
+        rows = _load(project, env, directory, errors, [], [])
         if errors:
             raise ConfigError("\n".join(errors))
         return rows
@@ -242,23 +233,15 @@ def name_conflicts(flows: Iterable[ProjectIntegration]) -> dict[str, tuple[str, 
     return {project: tuple(messages) for project, messages in errors.items()}
 
 
-def target_conflicts(flows, *, grants=None):
+def target_conflicts(flows):
     """Для одной физической цели выдаёт поток, код отказа и пояснение offline.
 
     При разборе проекта проверяет также направление. При прямом запросе
     run_groups проверяет владельцев по переданным допускам.
     """
     owners = [flow for flow in flows if flow.table.retention_col is not None]
-    if grants is None:
-        conflict = len(owners) > 1
-        incompatible = any(f.table.direction != "oracle2pg" for f in flows)
-    else:
-        incompatible = False
-        try:
-            access.verify_retention(grants[f.table.id] for f in flows)
-            conflict = False
-        except access.PolicyError:
-            conflict = True
+    conflict = len(owners) > 1
+    incompatible = any(f.table.direction != "oracle2pg" for f in flows)
     if conflict:
         for flow in owners:
             yield flow, Issue("retention", "retention_owners"), "несколько владельцев retention"
@@ -293,29 +276,19 @@ def rejection_messages(item: Project, operation: str) -> tuple[tuple[str, tuple[
     return tuple((name, tuple(messages)) for name, messages in groups.items())
 
 
-def grant_for(policy, flow: ProjectIntegration, direction=None) -> access.Grant:
-    """Проверяет режим, подключения, объекты и направление до получения Connection."""
+def grant_for(flow: ProjectIntegration, direction=None) -> access.Grant:
+    """Проверяет локальные имена и привязывает запрос к направлению YAML."""
     table = flow.table
-    return access.authorize(
-        policy, project=flow.project, env=flow.env, postgres=flow.postgres,
-        conn_id=flow.planning.postgres_conn_id,
-        flow_id=table.id, direction=table.direction if direction is None else direction,
-        source=table.source, target=table.target, retention=table.retention_col is not None,
-    )
+    effective = table.direction if direction is None else direction
+    if (not diagnostic_id(flow.project, table.id) or effective not in ("oracle2pg", "pg2oracle")
+            or (effective == "pg2oracle" and table.retention_col is not None)):
+        raise access.RouteError("Недопустимое направление или ID потока")
+    return access.Grant(access.Connection(flow.project, flow.planning.postgres_conn_id), table.id,
+                        effective, access.relation(table.source), access.relation(table.target),
+                        table.retention_col is not None)
 
 
-def read_policy(root: Path) -> tuple[access.Rule, ...]:
-    """Читает только доверенный файл рядом с пакетом, отказ блокирует всю среду."""
-    path = root / "ora_pg_etl/policy.json"
-    try:
-        if path.resolve() != path or not path.is_file():
-            raise ConfigError("Недоступна доверенная политика")
-    except (OSError, RuntimeError):
-        raise ConfigError("Ошибка пути к политике") from None
-    return access.load_policy(path)
-
-
-def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
+def projects(root: Path, env: str, *, only=None) -> tuple[Project, ...]:
     """Один проход по выбранной среде. Для фабрики only ограничивает результат после проверки конфликтов.
 
     Общие DAG проверяют все пересечения, включая выключенных соседей. Ошибка
@@ -325,7 +298,7 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
         raise ConfigError("Неизвестная среда")
     issues = defaultdict(list)
     rejections = defaultdict(list)
-    names = {rule.project for rule in policy if rule.env == env}
+    names = set()
     if only is not None:
         names.add(only)
     try:
@@ -347,7 +320,7 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
     for name in sorted(names):
         try:
             directory = (root / name / "etl/config").absolute()
-            rows = _load(name, env, directory, policy, issues[name], rejections[name], declared)
+            rows = _load(name, env, directory, issues[name], rejections[name], declared)
         except (ConfigError, OSError, RuntimeError) as exc:
             unavailable.add(name)
             issues[name].append(str(exc) if isinstance(exc, ConfigError) else "Недоступен каталог проекта")
@@ -355,14 +328,14 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
         accepted = []
         for flow in rows:
             try:
-                grant = grant_for(policy, flow)
-            except access.PolicyError as exc:
+                grant = grant_for(flow)
+            except access.RouteError as exc:
                 # ID уже проверен по имени файла. Значения Connection и YAML не выводим.
                 issues[name].append(f"{flow.table.id}: {exc}")
-                rejections[name].append(Rejection(flow.postgres, flow.table.id, Issue("policy", "policy_flow")))
+                rejections[name].append(Rejection(flow.postgres, flow.table.id, Issue("config", "route")))
             else:
                 accepted.append(flow)
-                targets[grant.rule.identity, grant.target].append(flow)
+                targets[grant.rule.conn_id, grant.target].append(flow)
         entries[name] = tuple(accepted)
     # Имя занимает даже файл, содержимое которого не удалось прочитать.
     owners = defaultdict(set)
@@ -376,7 +349,7 @@ def projects(root: Path, env: str, policy, *, only=None) -> tuple[Project, ...]:
                 conflicted.add((project, key))
                 issues[project].append(f"{key}: {field} {value}: совпадение имён")
                 db = next((f.postgres for f in entries.get(project, ()) if f.table.id == key), "metadata")
-                rejections[project].append(Rejection(db, key, Issue("policy", "policy_names")))
+                rejections[project].append(Rejection(db, key, Issue("config", "names")))
     for group in targets.values():
         for flow, issue, detail in target_conflicts(group):
             conflicted.add((flow.project, flow.table.id))

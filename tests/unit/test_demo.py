@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 from etl.airflow_dags.ora_pg_etl.core.scripts.project_config import (
-    ENVIRONMENTS, name_conflicts, projects, read_policy,
+    ENVIRONMENTS, name_conflicts, projects,
 )
 
 
@@ -14,10 +14,9 @@ DAGS = Path(__file__).resolve().parents[2] / "etl/airflow_dags"
 
 class Demo(unittest.TestCase):
     def setUp(self):
-        policy = read_policy(DAGS)
         self.rows = {}
         for env in ENVIRONMENTS:
-            for project in projects(DAGS, env, policy):
+            for project in projects(DAGS, env):
                 self.assertFalse(project.errors, project.errors)
                 self.rows[project.project, env] = {f.table.id: f for f in project.flows}
 

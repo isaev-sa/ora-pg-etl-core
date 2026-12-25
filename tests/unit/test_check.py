@@ -39,20 +39,13 @@ runpy.run_module("ora_pg_etl.core.scripts.check", run_name="__main__")
         with TemporaryDirectory() as tmp:
             root = copytree(ROOT / "etl/airflow_dags", Path(tmp) / "dags")
             file = root / "billing/etl/config/envs/dev.yaml"
-            file.write_text(file.read_text().replace("pg_analytics_dev", "secret_marker"))
+            file.write_text(file.read_text().replace("pg_analytics_dev", "bad secret_marker"))
             command = [sys.executable, "-I", "-c", script, str(root)]
             result = subprocess.run(command, cwd=tmp, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("DEV crm OK 3", result.stdout)
             self.assertIn("billing__payments", result.stderr)
             self.assertNotIn("secret_marker", result.stderr)
-            (root / "ora_pg_etl/policy.json").unlink()
-            result = subprocess.run(command, cwd=tmp, capture_output=True, text=True, timeout=15)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("политика", result.stderr)
-            self.assertFalse(result.stdout)
-
-
 class Pushdown(unittest.TestCase):
     def setUp(self):
         path = PLANS / "delta-plan.json"

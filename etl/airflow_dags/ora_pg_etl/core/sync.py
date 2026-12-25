@@ -82,9 +82,9 @@ def _running(rows):
 
 def _fresh(snapshot, rows):
     current = runtime.parse_projects(snapshot.root)
-    routes = {r.flow_id: r.route for r in rows}
-    fresh = {f.table.id: runtime.candidate(f, current.policy, routes[f.table.id])
-             for f in current.flows if f.table.id in routes}
+    versions = {r.flow_id: r for r in rows}
+    fresh = {f.table.id: runtime.candidate(f, versions[f.table.id].route)
+             for f in current.flows if f.table.id in versions}
     if (current.env != snapshot.env or current.code != snapshot.code or any(
             r.flow_id not in fresh or fresh[r.flow_id].registration != r.registration for r in rows)):
         raise runtime.ConfigError("Во время регистрации изменилась конфигурация")
@@ -92,14 +92,14 @@ def _fresh(snapshot, rows):
 
 def _process(snapshot, flow, old, database, connect, operation):
     key, group = flow.table.id, flow.postgres
-    wanted = runtime.candidate(flow, snapshot.policy, old.route if old else None)
+    wanted = runtime.candidate(flow, old.route if old else None)
     phase = "ready" if flow.table.enabled else "disabled"
 
     def report(status, message, stage="registration"):
         return database.GroupResult(group, status, (f"{key} — {operation} / {stage} — {message}",))
 
     def perform(action):
-        result, = database.run_groups(action, snapshot.flows, snapshot.policy, connect,
+        result, = database.run_groups(action, snapshot.flows, connect,
                                       project=flow.project, postgres=group, ids={key})
         return result
 
@@ -110,9 +110,9 @@ def _process(snapshot, flow, old, database, connect, operation):
     uncertain = old and old.phase in _UNCERTAIN
     if old is None and operation != "check" and marker(flow.env, key):
         return report("rejected", "восстановите исходную регистрацию для сверки")
-    if old and (old.project != flow.project or old.database != wanted.database):
+    if old and old.project != flow.project:
         change(old, old if uncertain else replace(old, phase="blocked"))
-        return report("rejected", "смена проекта или БД требует отдельной миграции")
+        return report("rejected", "смена проекта требует отдельной миграции")
 
     same = old and old.registration == wanted.registration
     active = same and old.phase == phase
@@ -163,7 +163,7 @@ def _process(snapshot, flow, old, database, connect, operation):
             note = (f"{key} — check / registration — регистрация уже зафиксирована (COMMIT), сверка не пройдена. "
                     "Допуск не выдан. Устраните причину и повторите check.")
             return replace(checked, messages=(note, *checked.messages))
-    confirmed = runtime.candidate(flow, snapshot.policy, checked.confirmed[key])
+    confirmed = runtime.candidate(flow, checked.confirmed[key])
     approved = replace(confirmed, generation=row.generation, phase=phase)
     _fresh(snapshot, [approved])
     change(old if operation == "check" else row, approved)
@@ -208,7 +208,7 @@ def manage(snapshot, database, connect, *, operation="sync", project=None, flow_
             for name, item in sorted(broken.items()):
                 safe = name if re.fullmatch(r"[A-Za-z0-9_.-]+", name) else "metadata"
                 reports = rejection_messages(item, operation) or (
-                    ("metadata", ("группа — sync / policy — проверьте YAML и политику проекта",)),)
+                    ("metadata", ("группа — sync / config — проверьте YAML проекта",)),)
                 for database_name, messages in reports:
                     add(safe, database.GroupResult(database_name, "failed", messages))
             live = {f.table.id for f in snapshot.flows}
@@ -262,7 +262,7 @@ def _run(root, run_id):
             _report_cycle("sync", "failed", "dependencies", _dependency_message(managed=True))
             raise
     except Exception:
-        raise runtime.ConfigError("Проверьте среду, версию DagRun, политику, зависимости и доступ к метаданным") from None
+        raise runtime.ConfigError("Проверьте среду, версию DagRun, конфигурацию, зависимости и доступ к метаданным") from None
     try:
         results = manage(snapshot, database, _connect)
     except Exception:
@@ -281,7 +281,7 @@ def _external(root, run_id):
 
 
 def build_sync(dags_root):
-    """Создаёт минутный DAG. Отказ среды или политики исключает импорт."""
+    """Создаёт минутный DAG. Отказ среды исключает импорт."""
     from airflow import DAG
     from airflow.operators.python import ExternalPythonOperator
     from airflow.timetables.trigger import CronTriggerTimetable

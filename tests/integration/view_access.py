@@ -14,7 +14,7 @@ from fixtures import oracle_admin
 from load_progress import Guard, ProgressLab, one, wait_for
 from ora_pg_etl.core import runtime
 from ora_pg_etl.core.etl_load import LoadStopped, UncertainLoad, run_load
-from ora_pg_etl.core.scripts import access_policy, apply_config, config_db, project_config
+from ora_pg_etl.core.scripts import apply_config, config_db, project_config
 from ora_pg_etl.core.scripts.check_db import check_registered
 from ora_pg_etl.core.scripts.config import TableConfig
 from ora_pg_etl.core.scripts.diagnostics import Issue
@@ -37,9 +37,9 @@ class Registration:
 
     def __init__(self, lab):
         self.lab = lab
-        policy = project_config.read_policy(Path.cwd().parent / "etl/airflow_dags")
-        rule, = (r for r in policy if (r.env, r.project, r.postgres) == ("DEV", "crm", "dwh"))
-        self.rule = replace(rule, installation=lab.cluster)
+        flows = project_config.load_project("crm", "DEV", Path.cwd().parent / "etl/airflow_dags/crm/etl/config")
+        self.flow = flows[0]
+        self.rule = project_config.grant_for(self.flow).rule
         self.owner = lab.accounts["owner"][0]
         self.logins = []
 
@@ -50,13 +50,8 @@ class Registration:
         return self.lab.connect("owner")
 
     def grants(self, table):
-        """Разрешение на штатную цель берём из политики данной копии."""
-        r = self.rule
-        grant = access_policy.authorize(
-            (r,), project=r.project, env=r.env, postgres=r.postgres, conn_id=r.conn_id,
-            flow_id=table.id,
-            direction=table.direction, source=table.source, target=table.target,
-        )
+        """Строит маршрут из тех же имён, что и YAML."""
+        grant = project_config.grant_for(replace(self.flow, table=table))
         return {table.id: grant}
 
     def register(self, table, reason=None, *, write=False):
@@ -367,7 +362,7 @@ def _unknown(lab, admin):
     for error in (UncertainLoad, LoadStopped):
         try:
             run_load(connect, guard=guard, flow_id=VIEW.id, profile=VIEW.profile, base_direction=VIEW.direction,
-                     verify_session=lambda cur: runtime.verify_runner(cur, lab.grant),
+                     verify_session=runtime.verify_runner,
                      before_call=lambda cur: runtime.lock_runner(cur, VIEW.id))
         except LoadStopped as exc:
             assert type(exc) is error and guard.marker[1] == "COMMIT", exc
@@ -385,7 +380,6 @@ def _unknown(lab, admin):
 def _analyst_views(r, admin):
     # Схемы и роли созданы только на копии. У роли ядра нет доступа
     # ни к исходным таблицам, ни к промежуточному представлению.
-    r.rule = replace(r.rule, sources=(*r.rule.sources, "reporting"))
     table = replace(VIEW, id="crm__devices", source="reporting.v_devices")
     query = """WITH devices AS (SELECT * FROM analytics.v_devices)
                SELECT id, upper(label) AS label, updated_at FROM devices"""

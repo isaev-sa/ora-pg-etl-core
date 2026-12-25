@@ -7,11 +7,10 @@ services:
       test:
         - CMD-SHELL
         - |
-          cluster=$$(cat /var/lib/postgresql/etl-cluster-id) || exit 1
           for db in dwh analytics; do
             PGPASSWORD="$$POSTGRES_PASSWORD" psql -XqAt -h localhost -U postgres -d "$$db" -c \
-              "select current_database(), system_identifier from pg_catalog.pg_control_system() where
+              "select 1 where
                    exists (select from pg_extension where extname='oracle_fdw')
                and to_regclass(case when current_database()='dwh' then 'crm.orders' else 'billing.payments' end) is not null" |
-              grep -Fxq "$$db|$$cluster" || exit 1
+              grep -Fxq '1' || exit 1
           done

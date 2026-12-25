@@ -1,12 +1,5 @@
 \set lab_etl_login airflow_fdw
-SELECT current_database() = 'dwh' AS dwh,
-
-       current_database() <> :'db' OR system_identifier::text IS DISTINCT FROM :'installation' AS wrong_db
-FROM pg_catalog.pg_control_system()
-\gset
-\if :wrong_db
-  DO $$ BEGIN RAISE EXCEPTION 'Проверьте идентификатор установки и среду тома'; END $$;
-\endif
+SELECT current_database() = 'dwh' AS dwh \gset
 
 \if :dwh
   \getenv fixture_read READ_SERVER
@@ -19,14 +12,6 @@ FROM pg_catalog.pg_control_system()
   \if :project_server
     DO $$ BEGIN RAISE EXCEPTION 'READ_SERVER и WRITE_SERVER зарезервированы для тестовых объектов вне CRM и Billing'; END $$;
   \endif
-  SELECT json_build_array('crm_read','billing_read',:'fixture_read') AS read_servers,
-         json_build_array('crm_write','billing_write',:'fixture_write') AS write_servers,
-         json_build_array('filter_crm','filter_billing',:'fixture_filter') AS filter_schemas
-  \gset
-\else
-  \set read_servers '["billing_read"]'
-  \set write_servers '[]'
-  \set filter_schemas '["filter_billing"]'
 \endif
 
 \getenv app APP_SCHEMA

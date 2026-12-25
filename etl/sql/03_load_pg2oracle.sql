@@ -18,7 +18,6 @@ SELECT f.ftrelid AS oid, s.srvname::text AS server_name,
 FROM pg_foreign_table f
 JOIN pg_foreign_server s ON s.oid = f.ftserver
 JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
-JOIN etl.oracle_policy p ON s.srvname::text = ANY (p.write_servers)
 WHERE w.fdwname = 'oracle_fdw'
   AND etl.oracle_access(f.ftrelid, s.oid, (SELECT oid FROM pg_roles WHERE rolname = current_user), 0)
   AND has_any_column_privilege(f.ftrelid, 'INSERT')
@@ -31,7 +30,7 @@ WHERE w.fdwname = 'oracle_fdw'
 CREATE OR REPLACE VIEW etl.oracle_targets AS SELECT oid FROM etl.oracle_routes;
 
 -- После записи конфигурации в той же транзакции администратор передаёт
--- ожидаемое назначение из доверенной политики. Любое расхождение прерывает её.
+-- назначение из проверенного каталога. Любое расхождение прерывает её.
 CREATE OR REPLACE FUNCTION etl.confirm_oracle_target(
     p_id text, p_target oid, p_server text, p_schema text, p_table text
 )
@@ -50,7 +49,7 @@ BEGIN
     WHERE c.id = p_id AND c.direction = 'pg2oracle' AND r.oid = p_target
       AND r.server_name = p_server AND r.remote_schema = p_schema AND r.remote_table = p_table;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'Поток %: назначение oracle_fdw не совпадает с политикой', p_id
+        RAISE EXCEPTION 'Поток %: назначение oracle_fdw изменилось при регистрации', p_id
             USING CONSTRAINT = 'etl_oracle_binding';
     END IF;
     INSERT INTO etl.oracle_bindings AS b
@@ -155,8 +154,8 @@ RETURNS name LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
       AND has_function_privilege(p.oid, 'EXECUTE');
 $$;
 
--- Здесь формируются только проверка, блокировка цели и фиксированный
--- DELETE с проверкой счётчика.
+-- При регистрации достаточно локальных проверок. Загрузка блокирует цель
+-- до подсчёта и сверяет число удалённых строк в той же транзакции Oracle.
 CREATE OR REPLACE FUNCTION etl.oracle_bulk_execute(
     p_route etl.oracle_bulk_targets, p_lock boolean, p_deleted bigint DEFAULT NULL
 ) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -179,6 +178,9 @@ BEGIN
         RAISE EXCEPTION 'На foreign table включён триггер DELETE'
             USING CONSTRAINT = 'etl_bulk_trigger';
     END IF;
+    IF NOT p_lock AND p_deleted IS NULL THEN
+        RETURN;
+    END IF;
     SELECT srvname INTO STRICT v_server FROM pg_foreign_server WHERE oid = p_route.server_oid;
     -- Oracle использует прописные имена без кавычек. Экранируем даже
     -- идентификаторы из проверенного маршрута при построении команды.
@@ -191,57 +193,10 @@ BEGIN
         EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema)
             USING v_server, format('LOCK TABLE %s IN EXCLUSIVE MODE NOWAIT', v_target);
         -- Контрольная точка после LOCK позволяет перед DELETE убедиться, что
-        -- проверки словаря не завершили Oracle-транзакцию и её блокировка ещё действует.
+        -- подсчёт не сменил транзакцию и её блокировка ещё действует.
         EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema)
             USING v_server, 'SAVEPOINT etl_bulk_locked';
     END IF;
-    -- Словарь читается в отдельном контексте той же сессии: его внутренние
-    -- операции в Oracle не должны завершать транзакцию, которая держит LOCK.
-    v_command := format($oracle$
-        DECLARE
-            PRAGMA AUTONOMOUS_TRANSACTION;
-            v_owner CONSTANT VARCHAR2(128) := '%s';
-            v_table CONSTANT VARCHAR2(128) := '%s';
-            v_user CONSTANT VARCHAR2(128) := SYS_CONTEXT('USERENV', 'SESSION_USER');
-            v_found NUMBER;
-        BEGIN
-            IF v_user IS NULL THEN
-                RAISE_APPLICATION_ERROR(-20901, 'ETL bulk: missing Oracle session user');
-            END IF;
-            SELECT COUNT(*) INTO v_found
-            FROM SYS.ALL_OBJECTS o JOIN SYS.ALL_TABLES t ON (t.owner = o.owner AND t.table_name = o.object_name)
-            WHERE o.object_type = 'TABLE' AND o.subobject_name IS NULL
-              AND NLSSORT(o.owner, 'NLS_SORT=BINARY') = NLSSORT(v_owner, 'NLS_SORT=BINARY')
-              AND NLSSORT(o.object_name, 'NLS_SORT=BINARY') = NLSSORT(v_table, 'NLS_SORT=BINARY')
-              AND t.temporary = 'N' AND t.nested = 'NO'
-              AND NOT EXISTS (SELECT 1 FROM SYS.ALL_MVIEWS m WHERE m.owner = t.owner AND m.mview_name = t.table_name)
-              AND NOT EXISTS (SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES e WHERE e.owner = t.owner AND e.table_name = t.table_name);
-            IF v_found <> 1 THEN
-                RAISE_APPLICATION_ERROR(-20902, 'ETL bulk: physical table differs or is unsupported');
-            END IF;
-            SELECT COUNT(*) INTO v_found FROM SYS.DBA_TRIGGERS
-            WHERE table_owner = v_owner AND table_name = v_table
-              AND status = 'ENABLED' AND INSTR(triggering_event, 'DELETE') > 0;
-            IF v_found <> 0 THEN
-                RAISE_APPLICATION_ERROR(-20904, 'ETL bulk: enabled Oracle DELETE trigger');
-            END IF;
-            SELECT COUNT(*) INTO v_found FROM SYS.DBA_CONSTRAINTS child
-            JOIN SYS.DBA_CONSTRAINTS parent
-              ON parent.owner = child.r_owner AND parent.constraint_name = child.r_constraint_name
-            WHERE parent.owner = v_owner AND parent.table_name = v_table AND child.constraint_type = 'R'
-              AND child.status = 'ENABLED' AND child.delete_rule IN ('CASCADE', 'SET NULL');
-            IF v_found <> 0 THEN
-                RAISE_APPLICATION_ERROR(-20905, 'ETL bulk: incoming Oracle foreign key modifies child');
-            END IF;
-            SELECT COUNT(*) INTO v_found FROM SYS.DBA_POLICIES
-            WHERE object_owner = v_owner AND object_name = v_table AND enable = 'YES';
-            IF v_found <> 0 THEN
-                RAISE_APPLICATION_ERROR(-20906, 'ETL bulk: active Oracle row security policy');
-            END IF;
-            ROLLBACK;
-        END;
-    $oracle$, replace(p_route.remote_schema, '''', ''''''), replace(p_route.remote_table, '''', ''''''));
-    EXECUTE format('SELECT %I.oracle_execute($1::name, $2::text)', v_schema) USING v_server, v_command;
     IF p_deleted IS NOT NULL THEN
         v_command := format($delete$
             BEGIN
@@ -309,7 +264,6 @@ BEGIN
                 SELECT CASE
                     WHEN c.relkind <> 'f' THEN 'etl_target_kind'
                     WHEN w.fdwname <> 'oracle_fdw' THEN 'etl_fdw_kind'
-                    WHEN NOT s.srvname::text = ANY(p.write_servers) THEN 'etl_fdw_server'
                     WHEN EXISTS (SELECT FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'dblink')
                         THEN 'etl_fdw_dblink'
                     WHEN EXISTS (SELECT FROM pg_options_to_table(f.ftoptions) WHERE option_name = 'readonly'
@@ -321,7 +275,7 @@ BEGIN
                     WHEN NOT has_any_column_privilege(c.oid, 'SELECT') THEN 'etl_fdw_select'
                     WHEN NOT has_any_column_privilege(c.oid, 'INSERT') THEN 'etl_fdw_insert'
                 END
-                FROM pg_class c CROSS JOIN etl.oracle_policy p
+                FROM pg_class c
                 LEFT JOIN pg_foreign_table f ON f.ftrelid = c.oid
                 LEFT JOIN pg_foreign_server s ON s.oid = f.ftserver
                 LEFT JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw

@@ -11,7 +11,7 @@ import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import Json
 
-from .access_policy import PolicyError
+from .routes import RouteError
 from .config import KEY_CHECKS, TableConfig
 from .diagnostics import Issue, describe, lost_session, sql_issue
 
@@ -50,7 +50,7 @@ class Unknown(DatabaseError):
 
 
 def _verify(cur, rule):
-    from .access_policy import SESSION_SQL, PolicyError, verify_owner, verify_session
+    from .routes import SESSION_SQL, RouteError, verify_owner, verify_session
 
     cur.execute("""
         SET LOCAL search_path = pg_catalog, pg_temp;
@@ -61,10 +61,10 @@ def _verify(cur, rule):
     """)
     cur.execute(SESSION_SQL)
     facts = cur.fetchone()
-    verify_session(rule, facts)
+    verify_session(facts)
     try:
-        verify_owner(cur, facts[2])
-    except PolicyError:
+        verify_owner(cur, facts[0])
+    except RouteError:
         raise DatabaseError(Issue("session", "owner")) from None
 
 
@@ -72,7 +72,7 @@ def _verify(cur, rule):
 def transaction(*, connect, rule, readonly=True):
     """Выдаёт курсор владельца после проверки сеанса, версии БД и прав.
 
-    Требует правило политики и фабрику свежих подключений по ID.
+    Открывает свежее соединение по conn_id выбранной среды.
     DatabaseError различает занятость, подтверждённый откат и потерю
     ответа при завершении транзакции чтения или записи.
     """
@@ -86,11 +86,6 @@ def transaction(*, connect, rule, readonly=True):
         try:
             with conn.cursor() as cur:
                 _verify(cur, rule)
-                # Старое ядро с отключённой проверкой привязки нельзя
-                # регистрировать даже при совпадении объектов и подключений.
-                cur.execute("SELECT project_mode FROM etl.oracle_policy")
-                if cur.fetchall() != [(True,)]:
-                    raise DatabaseError(Issue("session", "installation"))
                 stage = "registration"
                 yield cur
         except Exception as exc:
@@ -230,45 +225,32 @@ def _relation(cur, name, field, *, table=None):
 
 
 def _binding(cur, row, src, dst, grant):
-    """Сверяет факты каталога с политикой для DDL, регистрации и последующего check."""
-    from .access_policy import Binding, policy_destination, verify_catalog
-
-    if grant.rule.current_fdw:
-        _require((grant.source, grant.target) == (src.strings, dst.strings),
-                 "policy", "catalog_binding")
-        return grant.local_route()
-    read = grant.direction == "oracle2pg"
-    field = "source" if read else "target"
+    """Получает снимок фактического маршрута прямой таблицы или её VIEW."""
+    field = "source" if grant.direction == "oracle2pg" else "target"
+    _require((grant.source, grant.target) == (src.strings, dst.strings), field, "catalog_binding")
     cur.execute("SELECT etl.flow_route(%s::oid, %s::oid, %s)", (row["source"], row["target"], grant.direction))
     route, = cur.fetchone()
-    _require(route and route["endpoint"], field, "fdw_route")
-    fact = Binding(tuple(route["relation"]), route["server"], route["schema"], route["table"])
-    destination = policy_destination(grant, fact)
-    _require(destination, field, "catalog_binding")
-    _, system, pdb = destination
-    verify_catalog(grant, source=src.strings, target=dst.strings, bindings=[fact],
-                   view=read and route["oid"] != row["source"])
-    # Метки старых политик сохраняют прежний формат допуска в Airflow.
-    return {**route, "system": system, "pdb": pdb}
+    _require(route and all(route.get(k) for k in ("endpoint", "server", "schema", "table")), field, "fdw_route")
+    return route
 
 
 def group_rule(tables, grants):
     """Возвращает единое правило группы или отклоняет смешение маршрутов."""
     if not tables or not grants or any(grants.get(table.id) is None for table in tables):
-        raise DatabaseError(Issue("policy", "policy"))
+        raise DatabaseError(Issue("config", "scope"))
     rule = grants[tables[0].id].rule
     for table in tables:
         grant = grants[table.id]
         if (grant.rule != rule or grant.flow_id != table.id or grant.direction != table.direction
                 or grant.retention != (table.retention_col is not None)):
-            raise DatabaseError(Issue("policy", "policy"))
+            raise DatabaseError(Issue("config", "scope"))
     return rule
 
 
-def expected_binding(grant, target):
-    """Возвращает поля приёмника Oracle из разрешения записи."""
-    route, = (b for b in grant.rule.writes if b.relation == grant.target)
-    return target, route.server, route.schema, route.table
+def expected_binding(row):
+    """Фиксирует цель записи по тому же снимку, что и registered_route."""
+    route = row["registered_route"]
+    return row["target"], route["server"], route["schema"], route["table"]
 
 
 def binding_issue(cur, grant, row) -> Issue | None:
@@ -286,9 +268,9 @@ def binding_issue(cur, grant, row) -> Issue | None:
         WHERE b.id = %s
     """, (row["source"], grant.flow_id))
     actual = cur.fetchone()
-    if grant.rule.current_fdw or grant.direction != "pg2oracle":
+    if grant.direction != "pg2oracle":
         return Issue("registration", "binding_unexpected") if actual else None
-    if not actual or actual[:4] != expected_binding(grant, row["target"]):
+    if not actual or actual[:4] != expected_binding(row):
         return Issue("registration", "binding_mismatch", "target")
     kind, schema, name, *binding = actual[4:]
     expected = [row["source"], *grant.source] if kind in ("v", "m") else [None, None, None]
@@ -412,7 +394,7 @@ def ddl_columns(cur, table: TableConfig, *, grant) -> tuple[sql.Identifier, dict
     with sql_stage("source", "source"):
         try:
             _binding(cur, row, src, dst, grant)
-        except PolicyError:
+        except RouteError:
             raise DatabaseError(Issue("source", "catalog_binding", "source")) from None
     _require(kind in (None, "r"), "target", "target_kind")
 
@@ -543,13 +525,11 @@ def _project(cur, table, ids, grant):
         values["source"], src = _relation(cur, table.source, "source", table=table)
     with sql_stage("target", "target"):
         values["target"], dst = _relation(cur, table.target, "target")
-    if grant.rule.current_fdw:
-        values["registered_route"] = grant.local_route()
     with sql_stage("registration"):
         cur.execute(_RECORD + "jsonb_populate_record(NULL::etl.table_config, %s) c", (Json(values),))
         row, profile = cur.fetchone()
     # При сверке по ключам load_columns планирует запрос через oracle_fdw.
-    # До планирования проверяем разрешение проекта на фактический маршрут.
+    # До планирования проверяем каталог и права на объекты маршрута.
     route = "source" if table.direction == "oracle2pg" else "target"
     with sql_stage("relations", route):
         cur.execute("""
@@ -626,11 +606,11 @@ def check_objects(cur, tables: list[TableConfig], *, grants) -> tuple[dict[str, 
         cur.execute("SAVEPOINT etl_check")
         try:
             project, profile = _project(cur, table, ids, grants[table.id])
-        except (DatabaseError, psycopg2.Error, PolicyError) as exc:
+        except (DatabaseError, psycopg2.Error, RouteError) as exc:
             if lost_session(exc):
                 raise
             cur.execute("ROLLBACK TO SAVEPOINT etl_check")
-            if isinstance(exc, PolicyError):
+            if isinstance(exc, RouteError):
                 # Только verify_catalog выполняется внутри этой точки сохранения.
                 route = "source" if table.direction == "oracle2pg" else "target"
                 issue = Issue(route, "catalog_binding", route)

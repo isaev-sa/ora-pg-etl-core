@@ -85,7 +85,7 @@ def boundaries():
     rejected("in", """
         -- При общем сервере приёмник с SELECT тоже может служить источником.
         -- Убираем допуск на чтение только на время отрицательной пробы.
-        UPDATE etl.oracle_policy SET read_servers=array_remove(read_servers, :'ws');
+        REVOKE USAGE ON FOREIGN SERVER :"ws" FROM :"owner";
         UPDATE etl.table_config SET source=format('%I.catalog_dst', :'dst')::regclass
         WHERE id='in';
     """, "oracle_fdw")

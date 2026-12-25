@@ -1,7 +1,7 @@
 """Наблюдение за CALL без Airflow, сервера БД и изменения часов машины."""
 
 from datetime import datetime, timezone
-from hashlib import md5, sha256
+from hashlib import md5
 import logging
 import socket
 from threading import Event, enumerate as threads
@@ -20,7 +20,7 @@ PID = 1350
 VXID = "10/123"
 QUERY = 1735689600000000
 TX = datetime(2024, 12, 31, 23, 59, tzinfo=timezone.utc)
-FACTS = ("1000", "dwh", "runner", "runner")
+FACTS = ("runner", "runner")
 # Вымышленный тестовый пароль. Метки проверяют отсутствие исходного текста в журнале.
 SECRET = "private-test-only"
 
@@ -139,14 +139,12 @@ class Observer(unittest.TestCase):
     def setUp(self):
         self.guard = Mock()
         self.guard.pending.return_value = False
-        self.rule = SimpleNamespace(identity=FACTS[:2],
-                                    login_sha256=sha256(FACTS[2].encode()).hexdigest())
         self.main, self.journal = Mock(), Mock()
         self.connect = Mock(side_effect=[self.main, self.journal])
         self.cursor = self.main.cursor.return_value
         for conn in (self.main, self.journal):
             conn.cursor.return_value.fetchone.side_effect = [FACTS, (True, TX)]
-            conn.cursor.return_value.fetchall.return_value = [(FACTS[2], True)]
+            conn.cursor.return_value.fetchall.return_value = [(FACTS[0], True)]
         # В песочнице запрещён getpeername даже для локальной пары сокетов.
         # Отдельно проверяем, что код обращается только к копии дескриптора.
         self.os = self.enterContext(patch.object(progress, "os"))
@@ -165,7 +163,7 @@ class Observer(unittest.TestCase):
         self.reader = self.observer.cursor.return_value.__enter__.return_value
         self.reader.connection = self.observer
         self.reader.fetchone.side_effect = [FACTS, (True, TX), ("on",)]
-        self.reader.fetchall.side_effect = [[(FACTS[2], True)], [row()], [confirmation(row())]]
+        self.reader.fetchall.side_effect = [[(FACTS[0], True)], [row()], [confirmation(row())]]
         self.open = self.enterContext(patch("psycopg2.connect", return_value=self.observer))
         self.enterContext(patch.object(progress, "START_DELAY", 0))
         self.ready = Event()
@@ -180,10 +178,9 @@ class Observer(unittest.TestCase):
                 raise self.failure
 
     def _load(self):
-        grant = SimpleNamespace(rule=self.rule)
         etl_load.run_load(self.connect, guard=self.guard, flow_id=FLOW, profile="State-replace",
                           base_direction="oracle2pg", before_call=Mock(),
-                          verify_session=lambda cursor: runtime.verify_runner(cursor, grant))
+                          verify_session=runtime.verify_runner)
 
     def tearDown(self):
         self.assertFalse(any(t.name == "etl_load_observer" for t in threads()))
@@ -291,7 +288,7 @@ class Observer(unittest.TestCase):
                 self.assertIn("default_transaction_read_only=on", params["options"])
 
     def test_rejected_observer_does_not_poll_and_releases_connection(self):
-        for fields in [(*FACTS[:i], SECRET, *FACTS[i + 1:]) for i in range(4)] + [FACTS]:
+        for fields in [(*FACTS[:i], SECRET, *FACTS[i + 1:]) for i in range(2)] + [FACTS]:
             with self.subTest(fields=fields):
                 self.observer.reset_mock()
                 self.reader.fetchone.side_effect = [fields, (True, TX), ("off",)]
@@ -304,7 +301,7 @@ class Observer(unittest.TestCase):
                 self.assertNotIn(SECRET, str(logs.output))
                 self.assertNotIn(call(progress._POLL, (PID, TX)), self.reader.execute.call_args_list)
                 self.observer.close.assert_called_once()
-        self.assertEqual(self.main.commit.call_count, 5)
+        self.assertEqual(self.main.commit.call_count, 3)
 
     def _wait_for_warning(self):
         warn = progress._warn

@@ -20,7 +20,7 @@ from psycopg2 import sql
 
 from etl.airflow_dags.ora_pg_etl.core import admin, runtime, sync
 from etl.airflow_dags.ora_pg_etl.core.scripts import apply_config, check_db, config_db, generate_ddl, project_db
-from etl.airflow_dags.ora_pg_etl.core.scripts.access_policy import PolicyError
+from etl.airflow_dags.ora_pg_etl.core.scripts.routes import RouteError
 from etl.airflow_dags.ora_pg_etl.core.scripts.config import TableConfig
 from etl.airflow_dags.ora_pg_etl.core.scripts.diagnostics import Issue, message, sql_issue
 
@@ -81,7 +81,6 @@ class Causes(unittest.TestCase):
 
     def test_same_state_has_distinct_stage_parameter_and_action(self):
         for origin, tag, stage, field, action in (
-            ("relations", "view_schema", "source", "source", "filter_schemas"),
             ("relations", "view_binding", "source", "source", "повторите регистрацию"),
             ("relations", "view_select", "source", "source", "SELECT"),
             ("relations", "view_unpopulated", "source", "source", "REFRESH"),
@@ -114,7 +113,8 @@ class Causes(unittest.TestCase):
         self.assertNotIn(MARKER, message("apply", issue, KEY))
 
     def test_only_nested_execute_marks_plan_failure(self):
-        for signature in ("etl.check_oracle_key_plan(text,integer)", '"etl"."check_oracle_key_plan"(text,integer)'):
+        for signature in ("etl.check_oracle_key_plan(text,integer)", "etl.oracle_key_scan(text,boolean)",
+                          '"etl"."validate_oracle_period_keys"("etl"."table_config")'):
             for name in ("etl_key_unique", "etl_delete_plan"):
                 context = f"{MARKER}\nPL/pgSQL function {signature} line 6 at EXECUTE\n{MARKER}"
                 failure = DriverFailure("P0001", name, context)
@@ -207,7 +207,7 @@ class Causes(unittest.TestCase):
     def test_savepoint_for_each_object_and_abort_for_broken_session(self):
         tables = [SimpleNamespace(id=key, direction="oracle2pg") for key in (KEY, "crm__other")]
         grants = {table.id: Mock() for table in tables}
-        for failures in ((PolicyError(MARKER), DriverFailure()), (DriverFailure(), PolicyError(MARKER))):
+        for failures in ((RouteError(MARKER), DriverFailure()), (DriverFailure(), RouteError(MARKER))):
             cur = MagicMock()
             with patch.object(config_db, "_project", side_effect=failures):
                 projects, issues = config_db.check_objects(cur, tables, grants=grants)
@@ -318,16 +318,16 @@ class Tasks(unittest.TestCase):
                 line, = self.failure("generate_ddl", flow_id=KEY)["messages"]
                 self.assertTrue(line.startswith(f"{KEY} — generate_ddl / load_cols — "), line)
                 self.assertIn("1600", line)
-                result, = project_db.run_groups("generate_ddl", [flow], self.snapshot.policy, Mock(),
+                result, = project_db.run_groups("generate_ddl", [flow], Mock(),
                                                 project="crm", flow_id=KEY)
                 self.assertEqual((result.status, result.failed_ids), ("failed", (KEY,)))
                 # Прямой вызов может получить запись в обход парсера YAML.
                 invalid = replace(table, id=f"crm__{MARKER} !")
                 rejected, = project_db.run_groups("generate_ddl", [replace(flow, table=invalid)],
-                                                  self.snapshot.policy, Mock(), project="crm", flow_id=invalid.id)
+                                                  Mock(), project="crm", flow_id=invalid.id)
                 self.assertNotIn(MARKER, repr(rejected))
-                self.assertEqual((rejected.status, rejected.failed_ids), ("failed", ()))
-                self.assertTrue(rejected.messages[0].startswith("группа — generate_ddl / load_cols — "))
+                self.assertEqual((rejected.status, rejected.failed_ids), ("rejected", ()))
+                self.assertTrue(rejected.messages[0].startswith("группа — generate_ddl / config — "))
                 projection.side_effect = config_db.DatabaseError(MARKER)
                 unknown, = self.failure("generate_ddl", flow_id=KEY)["messages"]
                 self.assertIn(f"{KEY} — generate_ddl / objects — причина не установлена", unknown)
@@ -388,7 +388,7 @@ class Tasks(unittest.TestCase):
                 with self.subTest(op=op, error=type(exc)):
                     conn = MagicMock()
                     cur = conn.cursor.return_value.__enter__.return_value
-                    cur.fetchall.side_effect = [[(True,)], []]
+                    cur.fetchall.return_value = []
                     with (patch.object(admin, "_connect", return_value=conn), patch.object(config_db, "_verify"),
                           patch.object(apply_config, "_lock"), patch.object(config_db, "_project", side_effect=exc)):
                         result = self.failure(op)
@@ -429,10 +429,10 @@ class Tasks(unittest.TestCase):
                     if end == "commit":
                         reader.commit.side_effect = ConnectionError(MARKER)
                     else:
-                        reader.cursor.return_value.__enter__.return_value.fetchall.side_effect = DriverFailure()
+                        reader.cursor.return_value.__enter__.return_value.execute.side_effect = DriverFailure()
                         reader.rollback.side_effect = DriverFailure("08006")
                     connections = [writer, reader, reader] if writing else [reader]
-                    with (patch.object(admin, "_connect", side_effect=connections), patch.object(config_db, "_verify"),
+                    with (patch.object(admin, "_connect", side_effect=connections), patch.object(config_db, "_verify", side_effect=lambda cur, rule: cur.execute("SELECT 1")),
                           patch.object(apply_config, "_lock"),
                           patch.object(apply_config, "_plan", return_value=({}, [], [])) as plan,
                           patch.object(check_db, "check_objects", return_value=({}, {})),
@@ -457,7 +457,7 @@ class Tasks(unittest.TestCase):
         other = replace(self.flow, dag_id="crm_load_other", table=replace(self.flow.table, id="crm__other"))
         rows = (self.flow, other)
         snapshot = replace(self.snapshot, projects=(replace(self.snapshot.projects[0], flows=rows),))
-        self.memory.update({f.table.id: replace(runtime.candidate(f, snapshot.policy, demo_route(f)), phase="ready") for f in rows})
+        self.memory.update({f.table.id: replace(runtime.candidate(f, demo_route(f)), phase="ready") for f in rows})
         rejected = project_db.GroupResult("dwh", "failed", ("группа — check / session",))
         with patch.object(project_db, "run_groups", return_value=(rejected,)):
             for flow in rows:

@@ -84,10 +84,9 @@ class AdminDDL(unittest.TestCase):
         self.cur.fetchone.side_effect = [SOURCE, (42,), (True,), TARGET, (route,), TARGET, (32,), (True,)]
         self.cur.fetchall.side_effect = [[(True,)]]
 
-    def test_substituted_oracle_schema(self):
-        self._catalog("CLIENTS", schema=MARKER)
-        self._run("failed", f"{KEY} — generate_ddl / source — привязка Oracle не соответствует "
-                  "разрешению проекта. Сверьте объект и маршрут FDW.")
+    def test_missing_oracle_schema(self):
+        self._catalog("CLIENTS", schema=None)
+        self._run("failed", f"{KEY} — generate_ddl / source — проверьте сервер oracle_fdw, схему, таблицу и права.")
 
     def _projection(self):
         self._catalog("CLIENTS")
@@ -119,8 +118,8 @@ class AdminDDL(unittest.TestCase):
 
     def test_session_lost_during_key_check(self):
         self._fail_key("08006")
-        self._run("failed", f"{KEY} — generate_ddl / session — проверьте подключение, "
-                  "идентичность БД и логины сеанса (SQLSTATE 08006).")
+        self._run("failed", f"{KEY} — generate_ddl / session — проверьте Connection и "
+                  "прямой вход владельца ядра (SQLSTATE 08006).")
 
     def test_allowed_ddl(self):
         self._projection()

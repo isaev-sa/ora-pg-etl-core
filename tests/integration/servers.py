@@ -110,6 +110,27 @@ def check_binding_errors():
     print("wrong table, column order, missing and false key, dblink and readonly rejected, YeS accepted")
 
 
+def check_reconfigured_flows():
+    """Повторный init сохраняет ручные маршруты и отклоняет смену схемы стенда до CREATE."""
+    name = "filter_" + uuid4().hex
+    pg("""
+        UPDATE etl.table_config SET source=format('%I.catalog_src', :'src')::regclass WHERE id='in';
+        UPDATE etl.table_config SET source=format('%I.state_src', :'src')::regclass WHERE id='in_state';
+    """)
+    try:
+        before = pg("SELECT xmin,id,source,registered_route FROM etl.table_config WHERE id IN ('in','in_state') ORDER BY id")
+        execute("postgres", "bash", "/docker-entrypoint-initdb.d/01_lab.sh")
+        error = execute("postgres", "env", f"FILTER_SCHEMA={name}", "bash",
+                        "/docker-entrypoint-initdb.d/01_lab.sh", failure=True)
+        assert "сохранённые маршруты" in error and pg(f"SELECT to_regnamespace('{name}') IS NULL") == "t"
+        assert pg("SELECT xmin,id,source,registered_route FROM etl.table_config WHERE id IN ('in','in_state') ORDER BY id") == before
+    finally:
+        pg("""
+            UPDATE etl.table_config SET source=format('%I.catalog', :'filt')::regclass WHERE id='in';
+            UPDATE etl.table_config SET source=format('%I.active_state', :'filt')::regclass WHERE id='in_state';
+        """)
+
+
 def check_oracle_users(setup):
     """Изменение имён в окружении не должно расширить права на заполненном томе."""
     grants = """
@@ -148,7 +169,7 @@ def check_servers(shared):
         SELECT s.srvname, f.ftrelid::regclass FROM pg_foreign_table f
         JOIN pg_foreign_server s ON s.oid=f.ftserver ORDER BY 1,2;
         SELECT oid,umserver,umuser,md5(umoptions::text) FROM pg_user_mapping ORDER BY oid;
-        SELECT * FROM etl.oracle_policy;
+        SELECT to_regclass('etl.oracle_policy') IS NULL;
         SELECT row_to_json(c) FROM etl.table_config c ORDER BY id;
         SELECT xmin, * FROM etl.oracle_bindings ORDER BY id;
     """
@@ -206,5 +227,6 @@ if __name__ == "__main__":
     shared = pg("SELECT :'rs' = :'ws';") == "t"
     check_oracle_users(setup)
     check_servers(shared)
+    check_reconfigured_flows()
     check_binding_errors()
     check_catalogs(shared)
