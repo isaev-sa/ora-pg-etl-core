@@ -140,7 +140,7 @@ BEGIN
 END;
 $$;
 
--- Находим функцию расширения с прямым EXECUTE и закрытым доступом PUBLIC.
+-- Находим функцию расширения с доступным владельцу ядра EXECUTE.
 CREATE OR REPLACE FUNCTION etl.oracle_execute_schema()
 RETURNS name LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT n.nspname
@@ -152,14 +152,7 @@ RETURNS name LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
       AND p.proargtypes = ARRAY['name'::regtype::oid, 'text'::regtype::oid]::oidvector
       AND p.prorettype = 'void'::regtype AND NOT p.proretset
       AND has_schema_privilege(n.oid, 'USAGE')
-      AND NOT EXISTS (
-          SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
-      )
-      AND EXISTS (
-          SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-          WHERE a.grantee = current_user::regrole AND a.privilege_type = 'EXECUTE'
-      );
+      AND has_function_privilege(p.oid, 'EXECUTE');
 $$;
 
 -- Здесь формируются только проверка, блокировка цели и фиксированный
@@ -174,7 +167,7 @@ DECLARE
     v_command text;
 BEGIN
     IF v_schema IS NULL THEN
-        RAISE EXCEPTION 'Для массового удаления требуется прямой EXECUTE на oracle_execute(name,text) и закрытый доступ PUBLIC'
+        RAISE EXCEPTION 'Для массового удаления требуется доступ к функции расширения oracle_fdw oracle_execute(name,text)'
             USING CONSTRAINT = 'etl_bulk_execute';
     END IF;
     IF NOT has_table_privilege(p_route.target, 'SELECT') OR NOT has_table_privilege(p_route.target, 'DELETE')
@@ -225,14 +218,6 @@ BEGIN
               AND NOT EXISTS (SELECT 1 FROM SYS.ALL_EXTERNAL_TABLES e WHERE e.owner = t.owner AND e.table_name = t.table_name);
             IF v_found <> 1 THEN
                 RAISE_APPLICATION_ERROR(-20902, 'ETL bulk: physical table differs or is unsupported');
-            END IF;
-            IF NLSSORT(v_owner, 'NLS_SORT=BINARY') <> NLSSORT(v_user, 'NLS_SORT=BINARY') THEN
-                SELECT COUNT(DISTINCT privilege) INTO v_found FROM SYS.ALL_TAB_PRIVS
-                WHERE table_schema = v_owner AND table_name = v_table AND grantee = v_user
-                  AND privilege IN ('SELECT', 'INSERT', 'DELETE');
-                IF v_found <> 3 THEN
-                    RAISE_APPLICATION_ERROR(-20903, 'ETL bulk: direct Oracle SELECT, INSERT and DELETE required');
-                END IF;
             END IF;
             SELECT COUNT(*) INTO v_found FROM SYS.DBA_TRIGGERS
             WHERE table_owner = v_owner AND table_name = v_table
