@@ -71,9 +71,10 @@ def _load_dag(parsed: runtime.Load, config_dir: Path):
         is_paused_upon_creation=True,
         auto_register=False,
     ) as dag:
+        runtime.publish_snapshot(dag, parsed.binding.env, {"load": parsed.binding.version})
         PythonOperator(
             task_id="load",
-            task_display_name=parsed.binding.task_display_name("load"),
+            task_display_name="load",
             python_callable=_execute_load,
             op_kwargs=dict(project=flow.project, flow_id=flow.table.id, config_dir=str(config_dir)),
             retries=2,

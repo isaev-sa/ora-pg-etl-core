@@ -37,7 +37,7 @@ class Binding:
     version: str
 
     def task_display_name(self, task_id: str) -> str:
-        """Метка исходного TaskInstance переживает повторный разбор DAG исполнителем."""
+        """Метка для проверки запусков прежней поставки."""
         return f"{task_id} [{self.env} {self.version}]"
 
 
@@ -52,6 +52,7 @@ class Run:
     run_id: str
     run_type: str
     conf: dict
+    snapshots: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,7 @@ class Queue(Binding):
     entries: list
 
     def labels(self, task_id):
-        """Разбивает снимок по границе task_display_name Airflow 2.9.3 (2000 символов)."""
+        """Представляет снимок в формате меток до появления служебной задачи snapshot."""
         payload = json.dumps(self.entries, separators=(",", ":"))
         chunks = [payload[n:n+1800] for n in range(0, len(payload), 1800)]
         header = super().task_display_name(task_id)
@@ -97,15 +98,26 @@ class Queue(Binding):
         """Возвращает заголовок исходного запуска с первой частью состава."""
         return self.labels(task_id)[task_id]
 
-    def publish(self, task_id):
-        """Добавляет при необходимости служебные задачи без исполнения на worker."""
-        labels = self.labels(task_id)
-        primary = labels.pop(task_id)
-        if labels:
-            from airflow.operators.empty import EmptyOperator
-            for key, name in labels.items():
-                EmptyOperator(task_id=key, task_display_name=name, retries=0, do_xcom_push=False)
-        return primary
+
+def publish_snapshot(dag, env, versions, *, entries=None):
+    """Фиксирует допуски DagRun в одной служебной задаче без исполнения на worker."""
+    from airflow.operators.empty import EmptyOperator
+
+    payload = {"dag_id": dag.dag_id, "env": env, "tasks": versions}
+    if entries is not None:
+        payload["entries"] = entries
+    # Clear обновляет executor_config из DAG. Версия в ID гарантирует, что
+    # задача с тем же ключом может содержать только прежний снимок.
+    # Пустая карта оставляет один TI с map_index=-1. Scheduler помечает его
+    # skipped без start_date: штатная db clean по start_date не удалит
+    # исходную привязку, даже когда рабочая задача долго стоит в очереди.
+    EmptyOperator.partial(
+        dag=dag, task_id="snapshot_" + digest(payload), task_display_name="snapshot",
+        executor_config={"ora_pg_etl": payload}, retries=0, do_xcom_push=False,
+        doc_md=("Служебная задача хранит исходную конфигурацию этого DagRun. "
+                "Её состоянием управляет scheduler. Если состояние snapshot меняли вручную "
+                "или удалили его метаданные, создайте новый DagRun для повторного запуска."),
+    ).expand_kwargs([])
 
 
 def _manifest(snapshot):
@@ -129,45 +141,82 @@ def _manifest(snapshot):
     return entries
 
 
+def _original_entries(run, names, snapshot, task_id):
+    binding = Binding(snapshot.env, snapshot.code)
+    scopes = []
+    if names[task_id] != task_id:
+        # До перехода на snapshot исходные данные хранились в подписи и scope_N.
+        prefix = binding.task_display_name(task_id) + " "
+        header = names[task_id]
+        if not header.startswith(prefix):
+            raise ValueError
+        count, expected, first = header[len(prefix):].split(" ", 2)
+        if set(names) != {task_id, *(f"scope_{n}" for n in range(1, len(names)))} or int(count) != len(names):
+            raise ValueError
+        payload = first + "".join(names[f"scope_{n}"] for n in range(1, len(names)))
+        if digest(payload) != expected:
+            raise ValueError
+        scopes.append(json.loads(payload))
+    elif set(names) != {task_id}:
+        raise ValueError
+    for saved in run.snapshots:
+        if saved["env"] != binding.env or saved["tasks"] != {task_id: binding.version}:
+            raise ValueError
+        scopes.append(saved["entries"])
+    if not scopes:
+        raise ValueError
+
+    # verify_integrity может добавить снимок к исходному. Очерёдность строк БД
+    # не определяет исходный: разрешаем только совпадения во всех снимках.
+    variants = {}
+    for scope in scopes:
+        seen = set()
+        for project, key, db, token in scope:
+            pair = project, key
+            if pair in seen:
+                raise ValueError
+            seen.add(pair)
+            variants.setdefault(pair, []).append((db, token))
+    agreed = {pair: values[0] for pair, values in variants.items()
+              if len(values) == len(scopes) and len(set(values)) == 1}
+    aliases = {pair: {db for db, _ in values} for pair, values in variants.items()}
+    return agreed, aliases
+
+
 def queued(snapshot, dag_id, task_id, run_id, allowed_conf):
     """Проверяет среду и код запуска, оставляет только неизменившиеся ID из очереди."""
     if not isinstance(run_id, str) or not run_id:
         raise ConfigError("Требуется исходный DagRun")
     try:
         run, names = _metadata(dag_id, run_id)
-        prefix = Binding(snapshot.env, snapshot.code).task_display_name(task_id) + " "
-        header = names[task_id]
-        if not header.startswith(prefix) or any(k != task_id and not re.fullmatch(r"scope_\d+", k) for k in names):
-            raise ValueError
-        count, expected, first = header[len(prefix):].split(" ", 2)
-        payload = first + "".join(names[f"scope_{n}"] for n in range(1, int(count)))
-        if digest(payload) != expected:
-            raise ValueError
-        original = {(project, key): (db, token) for project, key, db, token in json.loads(payload)}
+        agreed, aliases = _original_entries(run, names, snapshot, task_id)
     except Exception:
         raise ConfigError("Не удалось подтвердить исходный состав, среду или код DagRun") from None
     _check_conf(run, allowed_conf)
     current = {(project, key): (db, token) for project, key, db, token in _manifest(snapshot)}
     projects = []
     for item in snapshot.projects:
-        flows, errors, rejected = [], list(item.errors), list(item.rejections)
+        flows, errors, rejected = [], list(item.errors), []
+        # Для нечитаемого YAML используем все известные БД его ID. Ошибка
+        # останется в области этих БД, даже если между снимками изменился алиас.
+        for rejection in item.rejections:
+            databases = aliases.get((item.project, rejection.flow_id)) if rejection.postgres == "metadata" else None
+            rejected.extend(replace(rejection, postgres=db) for db in sorted(databases or {rejection.postgres}))
         for flow in item.flows:
             pair = item.project, flow.table.id
-            if original.get(pair) == current[pair]:
+            if agreed.get(pair) == current[pair]:
                 flows.append(flow)
             else:
                 errors.append(f"{flow.table.id}: изменён состав запуска")
-                db = original.get(pair, current[pair])[0]
-                rejected.append(config.Rejection(db, flow.table.id, config.Issue("config", "stale")))
-        for (project, key), (db, _) in original.items():
+                databases = aliases.get(pair, set()) | {flow.postgres}
+                rejected.extend(config.Rejection(db, flow.table.id, config.Issue("config", "stale"))
+                                for db in sorted(databases))
+        for (project, key), databases in aliases.items():
             if (project == item.project and (project, key) not in current
                     and not any(r.flow_id == key for r in rejected) and not item.unavailable):
                 errors.append(f"{key}: изменён состав запуска")
-                rejected.append(config.Rejection(db, key, config.Issue("config", "stale")))
-        # В очереди известен исходный алиас даже при нечитаемом YAML.
-        rejected = [replace(r, postgres=original[item.project, r.flow_id][0])
-                    if r.postgres == "metadata" and (item.project, r.flow_id) in original else r
-                    for r in rejected]
+                rejected.extend(config.Rejection(db, key, config.Issue("config", "stale"))
+                                for db in sorted(databases))
         projects.append(replace(item, flows=tuple(flows), errors=tuple(errors), rejections=tuple(rejected)))
     return replace(snapshot, projects=tuple(projects)), run
 
@@ -380,14 +429,30 @@ def _metadata(dag_id, run_id):
     from airflow.models import DagRun, TaskInstance
     from airflow.utils.session import create_session
 
-    # Airflow 2.9.3 может заменить dag_hash при verify_integrity. В штатном
-    # insert_mapping TaskInstance получает task_display_name из DAG при создании
-    # запуска. refresh_from_task не меняет это поле при импорте исполнителем.
+    # dag_hash меняется при verify_integrity. Читаем также удалённые TI:
+    # добавленный при новом разборе снимок не может расширить исходный допуск.
     with create_session() as session:
         dr = session.query(DagRun).filter_by(dag_id=dag_id, run_id=run_id).one()
-        tasks = session.query(TaskInstance).filter_by(dag_id=dag_id, run_id=run_id).all()
-        names = {ti.task_id: ti.task_display_name for ti in tasks}
-        return Run(dr.run_id, dr.run_type, dr.conf if dr.conf is not None else {}), names
+        tasks = session.query(TaskInstance).filter_by(dag_id=dag_id, run_id=run_id)
+        names, snapshots = {}, []
+        for ti in tasks:
+            if ti.task_id.startswith("snapshot_"):
+                saved = ti.executor_config["ora_pg_etl"]
+                if (ti.map_index != -1 or ti.start_date is not None or saved["dag_id"] != dag_id
+                        or ti.task_id != "snapshot_" + digest(saved)):
+                    raise ConfigError("Повреждён снимок DagRun")
+                snapshots.append(saved)
+            else:
+                # Свойство task_display_name подставляет task_id при SQL NULL.
+                # Такая подстановка не доказывает, в каком формате создан TI.
+                names[ti.task_id] = ti._task_display_property_value
+        return Run(dr.run_id, dr.run_type, dr.conf if dr.conf is not None else {}, tuple(snapshots)), names
+
+
+def verifies_task(run, binding, task_id):
+    """Проверяет допуск задачи по всем сохранённым снимкам DagRun."""
+    return all(saved["env"] == binding.env and saved["tasks"].get(task_id) == binding.version
+               for saved in run.snapshots)
 
 
 def _check_run(binding, dag_id, task_id, run_id, allowed_conf):
@@ -397,9 +462,9 @@ def _check_run(binding, dag_id, task_id, run_id, allowed_conf):
         run, names = _metadata(dag_id, run_id)
     except Exception:
         raise ConfigError("Не удалось подтвердить привязку DagRun в Airflow") from None
-    # Учитываем и удалённые задачи. При смене состава общей очистки scheduler
-    # может создать новые TaskInstance в старом запуске.
-    if task_id not in names or any(binding.task_display_name(key) != name for key, name in names.items()):
+    label = names.get(task_id)
+    if (set(names) != {task_id} or not verifies_task(run, binding, task_id)
+            or (label != binding.task_display_name(task_id) and not (run.snapshots and label == task_id))):
         raise ConfigError("Среда или версия поставки не совпадает с исходным DagRun")
     _check_conf(run, allowed_conf)
     return run
