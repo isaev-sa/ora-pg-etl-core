@@ -25,14 +25,19 @@ def _run(binding, task_id, run_id):
     if run.conf != {}:
         raise runtime.ConfigError("Очистка не принимает dag_run.conf")
 
-    # verify_integrity может добавить новую задачу в старый DagRun. Сравниваем
-    # состав двух исходных TaskInstance. Так новый владелец не получит допуск,
-    # а изменение чужой конфигурации не отменит уже назначенную очистку.
-    targets = names.get(_TARGETS)
-    if (not isinstance(targets, str)
-            or not re.fullmatch(rf"targets \[{binding.env} [0-9a-f]{{64}}\]", targets)
-            or names.get(task_id) != f"{binding.task_display_name(task_id)} {targets}"
-            or any(" targets [" not in (name or "") for key, name in names.items() if key != _TARGETS)):
+    if _TARGETS in names:
+        # Исходный запуск прежней поставки: позднее добавленная задача
+        # не может получить допуск только за счёт нового снимка.
+        targets = names[_TARGETS]
+        valid = (isinstance(targets, str)
+                 and re.fullmatch(rf"targets \[{binding.env} [0-9a-f]{{64}}\]", targets)
+                 and names.get(task_id) == f"{binding.task_display_name(task_id)} {targets}")
+    else:
+        # Старый targets мог быть очищен отдельно. Его отсутствие не делает
+        # сохранившиеся старые метки доказательством запуска новой поставки.
+        valid = (run.snapshots and task_id in names
+                 and all(label == _display_name(key) for key, label in names.items()))
+    if not valid or not runtime.verifies_task(run, binding, task_id):
         raise runtime.ConfigError("Состав задач, среда или версия очистки не совпадают с исходным DagRun")
     return run
 
@@ -103,6 +108,13 @@ def _error_id(project):
     return "invalid_project_" + sha256(project.encode()).hexdigest()
 
 
+def _display_name(task_id):
+    for prefix in ("invalid_project_", "error_task_"):
+        if re.fullmatch(prefix + "[0-9a-f]{64}", task_id):
+            return prefix.rstrip("_")
+    return task_id
+
+
 def build_retention(dags_root: str | Path):
     """Возвращает DAG очистки для выбранной среды, в том числе без целей.
 
@@ -110,7 +122,6 @@ def build_retention(dags_root: str | Path):
     дают независимые задачи, завершающие DagRun с ошибкой.
     """
     from airflow import DAG
-    from airflow.operators.empty import EmptyOperator
     from airflow.operators.python import PythonOperator
     from airflow.timetables.trigger import CronTriggerTimetable
     import pendulum
@@ -143,24 +154,25 @@ def build_retention(dags_root: str | Path):
     if not tasks:
         tasks["no_targets"] = service, partial(_report, root, "no_targets", ())
 
-    # У каждого запуска есть постоянная задача с отпечатком исходного состава.
-    targets = runtime.Binding(snapshot.env, runtime.digest(sorted(tasks))).task_display_name(_TARGETS)
-    EmptyOperator(dag=dag, task_id=_TARGETS, task_display_name=targets, retries=0, do_xcom_push=False)
+    versions = {}
     for task_id, (binding, action) in sorted(tasks.items()):
         try:
             PythonOperator(
                 dag=dag, task_id=task_id,
-                task_display_name=f"{binding.task_display_name(task_id)} {targets}",
+                task_display_name=_display_name(task_id),
                 python_callable=action, retries=0, do_xcom_push=False,
             )
+            versions[task_id] = binding.version
         except Exception:
             # Остальные задачи не зависят от диагностической ветки.
             logging.getLogger(__name__).error("Не удалось создать задачу %s", task_id)
             failure = "error_task_" + sha256(task_id.encode()).hexdigest()
             PythonOperator(
                 dag=dag, task_id=failure,
-                task_display_name=f"{service.task_display_name(failure)} {targets}",
+                task_display_name=_display_name(failure),
                 python_callable=partial(_report, root, failure, (f"Ошибка задачи {task_id}",)),
                 retries=0, do_xcom_push=False,
             )
+            versions[failure] = service.version
+    runtime.publish_snapshot(dag, snapshot.env, versions)
     return dag

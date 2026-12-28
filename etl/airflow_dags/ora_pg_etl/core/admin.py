@@ -223,8 +223,9 @@ def build_admin(dags_root):
         is_paused_upon_creation=False,
         access_control={"Admin": {"can_read", "can_edit"}},
     ) as dag:
+        runtime.publish_snapshot(dag, parsed.env, {_TASK: parsed.code}, entries=parsed.binding.entries)
         ExternalPythonOperator(
-            task_id=_TASK, task_display_name=parsed.binding.publish(_TASK),
+            task_id=_TASK, task_display_name=_TASK,
             python=runtime.admin_python(),
             python_callable=_external, op_args=[root], retries=0, do_xcom_push=False,
             show_return_value_in_logs=False,

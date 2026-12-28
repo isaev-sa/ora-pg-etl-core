@@ -296,8 +296,9 @@ def build_sync(dags_root):
         auto_register=False, tags=["etl", "sync"],
         access_control={"Admin": {"can_read", "can_edit"}},
     ) as dag:
+        runtime.publish_snapshot(dag, snapshot.env, {"sync": snapshot.code}, entries=snapshot.binding.entries)
         ExternalPythonOperator(
-            task_id="sync", task_display_name=snapshot.binding.publish("sync"),
+            task_id="sync", task_display_name="sync",
             python=runtime.admin_python(),
             python_callable=_external, op_args=[str(root)], retries=0,
             do_xcom_push=False, show_return_value_in_logs=False,
