@@ -22,6 +22,7 @@ class GroupResult:
     messages: tuple[str, ...]
     failed_ids: tuple[str, ...] = ()
     confirmed: dict | None = None
+    changed_sources: tuple[str, ...] = ()
 
     @property
     def ok(self):
@@ -87,7 +88,10 @@ def _execute(operation, postgres, tables, grants, connect):
                 else:
                     messages.append(f"{key} — check / pushdown — OK, передача условий подтверждена.")
             failed = tuple(key for key, issues in errors.items() if issues)
-            return GroupResult(postgres, "failed" if failed else "ok", tuple(messages), failed, confirmed)
+            source_mismatch = Issue("registration", "registration_mismatch", "source")
+            changed_sources = tuple(key for key in failed if source_mismatch in errors[key])
+            return GroupResult(postgres, "failed" if failed else "ok", tuple(messages), failed,
+                               confirmed, changed_sources)
         preview = operation == "preview"
         report = apply(tables, dry_run=preview, connect=connect, grants=grants)
         return GroupResult(postgres, "ok" if preview else "committed", tuple(report))

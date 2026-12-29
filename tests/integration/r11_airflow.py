@@ -264,9 +264,17 @@ def flow_suite():
     log("removed", state=state)
 
 
+def _parsed_snapshot(dag):
+    # Короткое имя рабочей задачи одинаково для разных поколений DagRun.
+    expected = probe("crm_snapshots")[dag]
+    wait("parsed snapshot " + dag, lambda: meta(
+        "SELECT EXISTS (SELECT FROM serialized_dag, json_array_elements(data->'dag'->'tasks') t "
+        f"WHERE dag_id='{dag}' AND t->>'task_id'='{expected}')") == "t")
+
+
 def views():
     """Проверяет импорт, смену регистрации и выгрузку VIEW на свежей копии."""
-    from r11_faults import _results
+    from r11_faults import _results, _task_log
 
     flow, dag = "crm__export_results", "crm_load_export_results"
     previous = version(flow)
@@ -296,7 +304,7 @@ def views():
     del export["key_cols"]
     write(CRM, rows)
     generation = version(flow, previous=previous)
-    parsed(dag, expected=probe("crm_labels")[dag])
+    _parsed_snapshot(dag)
     assert meta("SELECT count(*) FROM import_error") == "0"
     assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
     assert pg(f"""SELECT view_schema, view_name, view_source='reporting.devices'::regclass
@@ -322,14 +330,87 @@ def views():
     pause(SYNC)
     wait("sync idle", lambda: meta(f"""SELECT count(*) FROM dag_run WHERE dag_id='{SYNC}'
                                       AND state='running'""") == "0")
+    queued = trigger(dag, queued=True)
+    pg("""
+        SET ROLE report_author;
+        DROP VIEW reporting.devices;
+        CREATE VIEW reporting.devices AS SELECT * FROM crm.approved;
+        GRANT SELECT ON reporting.devices TO :"owner";
+    """)
+    trigger(ADMIN, dict(operation="apply", project="crm", flow_id=flow))
+    generation = version(flow, previous=generation)
+    _parsed_snapshot(dag)
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
+    assert _results() == expected[1:]
+    pause(dag, False)
+    try:
+        finished(dag, queued, "failed")
+        assert "версия" in _task_log(dag, queued, "load")
+        trigger(dag)
+        assert _results() == expected
+    finally:
+        pause(dag)
+    before = pg(snapshot)
     write(CRM, original)
-    parsed(ADMIN, expected=probe("crm_labels")[ADMIN])
+    _parsed_snapshot(ADMIN)
     run = trigger(ADMIN, dict(operation="apply", project="crm", flow_id=flow), queued=True)
     finished(ADMIN, run, expected="failed")
     assert record(flow)["phase"] == "pending"
     assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
-    assert pg(snapshot) == before and _results() == expected[1:]
+    assert pg(snapshot) == before and _results() == expected
     log("local VIEW and state verified", generation=generation)
+    _repair_filter_after_commit()
+
+
+def _repair_filter_after_commit():
+    # На этом этапе sync уже на паузе. Проверяем только явные действия оператора.
+    key, dag = "crm__repair", "crm_load_repair"
+    operation = dict(operation="apply", project="crm", flow_id=key)
+    pg("""
+        SET ROLE app_owner;
+        CREATE TABLE crm.repair (LIKE crm.clients INCLUDING ALL);
+        GRANT SELECT, INSERT, DELETE ON crm.repair TO :"owner";
+        RESET ROLE;
+        SET ROLE :"owner";
+        CREATE VIEW filter_crm.repair AS SELECT * FROM oracle_crm.clients WHERE id > 0;
+    """)
+    write(CRM / (key + ".yaml"), dict(postgres="dwh", source="filter_crm.repair", target="crm.repair",
+                                      direction="oracle2pg", profile="State-replace", enabled=True,
+                                      schedule="0 8 * * *", timezone="Europe/Moscow"))
+    _parsed_snapshot(ADMIN)
+    trigger(ADMIN, operation)
+    version(key)
+    _parsed_snapshot(dag)
+    pause(dag, False)
+    trigger(dag)
+    pause(dag)
+    ids = "SELECT array_agg(id ORDER BY id) FROM crm.repair;"
+    assert pg(ids) == "{1,2}"
+
+    def recreate(predicate):
+        pg(f"""SET ROLE :"owner"; DROP VIEW filter_crm.repair;
+               CREATE VIEW filter_crm.repair AS SELECT * FROM oracle_crm.clients WHERE {predicate};""")
+
+    recreate("length(label) > 0")
+    failed = trigger(ADMIN, operation, queued=True)
+    finished(ADMIN, failed, "failed")
+    committed = version(key, "verify")
+    bound = f"SELECT source='filter_crm.repair'::regclass FROM etl.table_config WHERE id='{key}';"
+    assert pg(bound) == "t" and pg(ids) == "{1,2}"
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
+    recreate("id = 2")
+    assert pg(bound) == "f"
+    trigger(ADMIN, operation)
+    version(key, previous=committed)
+    _parsed_snapshot(dag)
+    assert pg(bound) == "t" and pg(ids) == "{1,2}"
+    assert meta(f"SELECT is_paused FROM dag WHERE dag_id='{dag}'") == "t"
+    pause(dag, False)
+    try:
+        trigger(dag)
+        assert pg(ids) == "{2}"
+    finally:
+        pause(dag)
 
 
 def deletions():

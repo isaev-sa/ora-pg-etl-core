@@ -149,16 +149,22 @@ def _process(snapshot, flow, old, database, connect, operation):
     if _running([row]) or marker(row.env, key):
         return report("busy", "Дождитесь завершения операции или сверки загрузки", "transaction")
     _fresh(snapshot, [row])
-    if operation != "check" and not verifying:
-        row = change(row, replace(row, phase="applying"))
-        applied = perform("apply")
-        if not applied.ok:
-            change(row, replace(row, phase="unknown" if applied.status == "unknown" else "pending"))
-            return applied
-        row = change(row, replace(row, phase="verify"))
-
     if operation != "check":
-        checked = perform("check")
+        if verifying:
+            checked = perform("check")
+            # После подтверждённого COMMIT оператор мог ещё раз пересоздать VIEW.
+            # Решение о допустимости нового OID принимает штатная регистрация.
+            if operation == "apply" and flow.table.profile == "State-replace" and key in checked.changed_sources:
+                row = change(row, wanted)
+                verifying = False
+        if not verifying:
+            row = change(row, replace(row, phase="applying"))
+            applied = perform("apply")
+            if not applied.ok:
+                change(row, replace(row, phase="unknown" if applied.status == "unknown" else "pending"))
+                return applied
+            row = change(row, replace(row, phase="verify"))
+            checked = perform("check")
         if not checked.ok:
             note = (f"{key} — check / registration — регистрация уже зафиксирована (COMMIT), сверка не пройдена. "
                     "Допуск не выдан. Устраните причину и повторите check.")

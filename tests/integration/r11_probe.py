@@ -142,6 +142,16 @@ def crm_labels():
         RESULT[load.flow.dag_id] = load.binding.task_display_name("load")
 
 
+def crm_snapshots():
+    """Возвращает ID снимков из свежего разбора DAG для сверки с результатом scheduler."""
+    bag = DagBag(dag_folder=str(ROOT), include_examples=False)
+    assert not bag.import_errors, bag.import_errors
+    for dag_id, dag in bag.dags.items():
+        if dag_id == "ora_pg_etl_admin" or dag_id.startswith("crm_load_"):
+            snapshot, = (task for task in dag.task_ids if task.startswith("snapshot_"))
+            RESULT[dag_id] = snapshot
+
+
 def parse():
     """Измеряет полный DagBag и каждую фабрику с запретом подключаться к ETL."""
     original = Path.read_text
@@ -212,5 +222,6 @@ if __name__ == "__main__":
     {"writer": writer, "unknown": unknown, "payments": lambda: unknown("billing__payments"),
      "registration": lambda: registration(lose_response=True),
      "verify_registration": lambda: registration(lose_response=False),
-     "parse": parse, "measure": measure, "busy": busy, "crm_labels": crm_labels}[sys.argv[1]]()
+     "parse": parse, "measure": measure, "busy": busy, "crm_labels": crm_labels,
+     "crm_snapshots": crm_snapshots}[sys.argv[1]]()
     print("RESULT", json.dumps(RESULT))

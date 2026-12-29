@@ -53,11 +53,37 @@ def _state_errors(previous, row):
     return [Issue("state", "state_change", field) for field in changed]
 
 
+def _same_snapshot_view(cur, previous, row, grant):
+    """Сверяет прежний источник полного снимка после проверки нового объекта под блокировкой."""
+    if row["profile"] != "State-replace":
+        return False
+    # Маршрут из каталога содержит отдельные OID представления и foreign table.
+    # Сравнение всего снимка исключает также неполные регистрации старого формата.
+    route = row["registered_route"]
+    if previous["registered_route"] != dict(route, source_oid=previous["source"]):
+        return False
+    if grant.direction == "oracle2pg":
+        return route["oid"] not in (previous["source"], row["source"])
+
+    # Для локальных VIEW и MATERIALIZED VIEW имя закреплено в oracle_bindings.
+    # У локальной таблицы поле source в маршруте содержит её имя.
+    if route["source"] is not None:
+        return False
+    cur.execute("""
+        SELECT EXISTS (SELECT FROM etl.oracle_bindings
+            WHERE id = %s AND view_source = %s AND view_schema COLLATE "C" = %s
+              AND view_name COLLATE "C" = %s AND target = %s
+              AND server_name = %s AND remote_schema = %s AND remote_table = %s)
+    """, (row["id"], previous["source"], *grant.source, *expected_binding(row)))
+    return cur.fetchone()[0]
+
+
 def _plan(cur, tables, grants, *, dry_run):
     projects, failures = check_objects(cur, tables, grants=grants)
     errors = {key: [issue] for key, issue in failures.items()}
     previous = registered(cur, projects)
     bindings = {key: binding_issue(cur, grants[key], project.row) for key, project in projects.items()}
+    recreated_views = set()
     # Начинаем с выбранных id. У осиротевшего состояния строки config нет.
     cur.execute("""
         SELECT id FROM unnest(%s::text[]) AS t(id) WHERE
@@ -67,9 +93,12 @@ def _plan(cur, tables, grants, *, dry_run):
     for key, in cur.fetchall():
         row = projects[key].row
         issues = _state_errors(previous.get(key), row)
+        if (issues == [Issue("state", "state_change", "source")]
+                and _same_snapshot_view(cur, previous[key], row, grants[key])):
+            issues.clear()
+            recreated_views.add(key)
         # ALTER FOREIGN TABLE меняет удалённый объект без смены OID.
         # Без прежней привязки перенос watermark тоже нельзя обосновать.
-        # Допуск VIEW можно восстановить при прежнем OID и том же приёмнике.
         before = (previous.get(key) or {}).get("registered_route")
         legacy_local = before and before.get("mode") == "current_fdw"
         if not issues and not legacy_local and bindings[key] and bindings[key].reason == "binding_mismatch":
@@ -100,7 +129,9 @@ def _plan(cur, tables, grants, *, dry_run):
         else:
             status = "изменение"
         details = [status]
-        if bindings[key]:
+        if key in recreated_views:
+            details.append("Повторная регистрация пересозданного представления")
+        elif bindings[key]:
             if bindings[key].reason == "view_binding":
                 details.append("Требуется подтверждение локального источника")
             else:
